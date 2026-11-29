@@ -29,11 +29,22 @@ here or by the session, in Python, where it is tested. The page never re-derives
   the page appends only new ones.
 - ``ledger``: the provider usage ledger's intent and result rows.
 - ``reports``: the real ``orqestra job status``, ``job summary`` and ``job usage``
-  documents, condensed as the demo prints them, with the demo's oracle checks; None
-  until they have been read.
+  documents, condensed as the demo prints them, with the oracle checks the run ends with
+  (no task lost, no result duplicated, the summary and usage as expected), each a tick
+  or a cross; None until they have been read.
 - ``actions``: for each button, whether it may be pressed now and, if not, why.
 - ``caps``: ``benchmarks.dashboard.CAPS``, for the form.
-- ``invoice_delay`` and ``honesty``: the slow motion and the line the page always shows.
+- ``provider``: the run's ``Provider`` (double, live or replay); ``model``: the model's
+  name for a live or replayed run, None for the double; ``live_available``: whether a
+  live run may be started (a key is set in the Codespace). The key itself is never here.
+- ``invoice_delay``: the slow motion, ``INVOICE_DELAY`` for the double and 0 otherwise
+  (a real model's own latency is slow enough to watch); ``honesty``: the line the page
+  always shows, ``honesty_line(provider, model)``.
+- ``sample``: the sample company and its documents, as the visitor sees them before a
+  run (``Sample``), or None when the run uses synthetic invoices only.
+- ``results``: what the run made of each sample document (``Results``): the expected and
+  extracted value of every field, the status, the calls, latency and cost, and the run's
+  and the session's call counts against their caps; None until a sample run has begun.
 
 ``validate_snapshot`` checks a snapshot against all of this at run time: the fixture in
 ``tests/fixtures/dashboard_snapshot.json`` and every snapshot the session builds.
@@ -47,7 +58,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any, TypedDict, Union, get_args, get_origin, get_type_hints
 
-from benchmarks.dashboard import CAPS, HONESTY, INVOICE_DELAY
+from benchmarks.dashboard import CAPS, INVOICE_DELAY, Provider, honesty_line
 from orqestra.domain.states import AttemptState, TaskState
 
 SNAPSHOT_VERSION = 1
@@ -102,6 +113,21 @@ class EventKind(StrEnum):
     RESET = "reset"
     FAILED_START = "failed_start"
     REPORTS = "reports"
+    DOCUMENT_DONE = "document_done"
+    CALL_CAP_REACHED = "call_cap_reached"
+    DATABASE_CUT = "database_cut"  # every worker connection cut at the proxy (drill d3a)
+    DATABASE_BACK = "database_back"  # the proxy accepts connections again
+    COMPLETED_AFTER_CUT = "completed_after_cut"  # the first task completed after the outage
+
+
+class DocumentStatus(StrEnum):
+    """A sample document's outcome, as the extraction workload records it."""
+
+    PENDING = "pending"  # not processed yet
+    VERIFIED = "verified"
+    NEEDS_REVIEW = "needs_review"
+    REJECTED = "rejected"
+    MALFORMED = "malformed"
 
 
 class Tile(TypedDict):
@@ -171,6 +197,7 @@ class Actions(TypedDict):
     start: Action
     kill: Action
     freeze: Action
+    cut_database: Action  # cut every worker's database connection for a few seconds
     add_worker: Action
     stop: Action
     reset: Action
@@ -192,6 +219,56 @@ class CapsView(TypedDict):
     batch_default: int
     workers_default: int
 
+    calls_run_max: int
+    calls_session_max: int
+    sample_documents_max: int
+
+
+class Company(TypedDict):
+    name: str
+    description: str
+
+
+class SampleDocument(TypedDict):
+    id: str
+    supplier: str
+    title: str
+    text: str  # the full document, as the model reads it
+    broken: str | None  # "broken because ...", for a deliberately broken document
+    expected_status: DocumentStatus
+
+
+class Sample(TypedDict):
+    company: Company
+    documents: list[SampleDocument]
+
+
+class FieldResult(TypedDict):
+    name: str
+    expected: str | None
+    extracted: str | None
+    match: bool
+
+
+class DocumentResult(TypedDict):
+    id: str
+    status: DocumentStatus
+    expected_status: DocumentStatus
+    exact: bool  # every field and the status as expected
+    fields: list[FieldResult]
+    calls: int
+    latency_ms: int | None
+    cost: str | None  # USD, as benchmarks.report.usd shows it
+
+
+class Results(TypedDict):
+    documents: list[DocumentResult]
+    calls_run: int
+    calls_session: int
+    cost_run: str | None  # USD, as benchmarks.report.usd shows it
+    exact: int
+    processed: int
+
 
 class Snapshot(TypedDict):
     version: int
@@ -206,8 +283,13 @@ class Snapshot(TypedDict):
     reports: Reports | None
     actions: Actions
     caps: CapsView
+    provider: Provider
+    model: str | None
+    live_available: bool
     invoice_delay: float
     honesty: str
+    sample: Sample | None
+    results: Results | None
 
 
 # --- the rules --------------------------------------------------------------------------
@@ -243,8 +325,12 @@ def validate_snapshot(snapshot: object) -> None:
     its declared type (an ``int`` is accepted for a ``float``, a ``bool`` never for a
     number) and every enum value must be a member. Beyond the types: ``version`` is
     ``SNAPSHOT_VERSION``, there are at most ``CAPS.tasks_max`` tiles and ``MAX_EVENTS``
-    events, event ids rise, and ``caps``, ``invoice_delay`` and ``honesty`` are the
-    dashboard's own values.
+    events, event ids rise, ``caps`` are the dashboard's own, and the provider's rules
+    hold: the double names no model and waits ``INVOICE_DELAY``, a live or replayed run
+    names its model and waits nothing, a live run needs ``live_available``, and
+    ``honesty`` is ``honesty_line`` for them. A sample has at most
+    ``CAPS.sample_documents_max`` documents with unique ids, results name only those,
+    and the call counts stay within ``calls_run_max`` and ``calls_session_max``.
     """
     _check(snapshot, Snapshot, "snapshot")
     assert isinstance(snapshot, Mapping)
@@ -260,10 +346,49 @@ def validate_snapshot(snapshot: object) -> None:
         _fail("snapshot.events", "event ids must rise")
     if snapshot["caps"] != asdict(CAPS):
         _fail("snapshot.caps", "must be the dashboard's CAPS")
-    if snapshot["invoice_delay"] != INVOICE_DELAY:
-        _fail("snapshot.invoice_delay", f"must be {INVOICE_DELAY:g}")
-    if snapshot["honesty"] != HONESTY:
-        _fail("snapshot.honesty", "must be the dashboard's HONESTY line")
+    _check_provider(snapshot)
+    _check_sample(snapshot)
+
+
+def _check_provider(snapshot: Mapping[str, Any]) -> None:
+    provider, model = Provider(snapshot["provider"]), snapshot["model"]
+    if provider is Provider.DOUBLE:
+        if model is not None:
+            _fail("snapshot.model", "the double names no model")
+        if snapshot["invoice_delay"] != INVOICE_DELAY:
+            _fail("snapshot.invoice_delay", f"must be {INVOICE_DELAY:g} for the double")
+    else:
+        if not model:
+            _fail("snapshot.model", f"a {provider.value} run names its model")
+        if snapshot["invoice_delay"] != 0:
+            _fail("snapshot.invoice_delay", f"must be 0 for a {provider.value} run")
+    if provider is Provider.LIVE and not snapshot["live_available"]:
+        _fail("snapshot.live_available", "a live run needs live_available")
+    if snapshot["honesty"] != honesty_line(provider, model):
+        _fail("snapshot.honesty", "must be the dashboard's line for this provider")
+
+
+def _check_sample(snapshot: Mapping[str, Any]) -> None:
+    sample, results = snapshot["sample"], snapshot["results"]
+    ids: set[str] = set()
+    if sample is not None:
+        documents = sample["documents"]
+        if len(documents) > CAPS.sample_documents_max:
+            _fail("snapshot.sample.documents", f"more than {CAPS.sample_documents_max}")
+        ids = {document["id"] for document in documents}
+        if len(ids) != len(documents):
+            _fail("snapshot.sample.documents", "document ids must be unique")
+    if results is None:
+        return
+    if sample is None:
+        _fail("snapshot.results", "results need the sample they are about")
+    for index, result in enumerate(results["documents"]):
+        if result["id"] not in ids:
+            _fail(f"snapshot.results.documents[{index}].id", "not a sample document")
+    if results["calls_run"] > CAPS.calls_run_max:
+        _fail("snapshot.results.calls_run", f"more than {CAPS.calls_run_max}")
+    if not results["calls_run"] <= results["calls_session"] <= CAPS.calls_session_max:
+        _fail("snapshot.results.calls_session", "must be calls_run .. calls_session_max")
 
 
 def _fail(path: str, problem: str) -> None:

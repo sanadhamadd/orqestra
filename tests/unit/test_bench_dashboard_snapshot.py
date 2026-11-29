@@ -14,7 +14,14 @@ from typing import Any
 
 import pytest
 
-from benchmarks.dashboard import CAPS, DASHBOARD_SETTINGS, HONESTY, INVOICE_DELAY
+from benchmarks.dashboard import (
+    CAPS,
+    DASHBOARD_SETTINGS,
+    HONESTY,
+    INVOICE_DELAY,
+    Provider,
+    honesty_line,
+)
 from benchmarks.dashboard.snapshot import (
     MAX_EVENTS,
     CardState,
@@ -27,19 +34,42 @@ from benchmarks.run import bench_settings
 
 pytestmark = pytest.mark.unit
 
-FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "dashboard_snapshot.json"
+FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
+FIXTURE = FIXTURES / "dashboard_snapshot.json"  # the engine on the double, mid-run
+LIVE_FIXTURE = FIXTURES / "dashboard_snapshot_live.json"  # the sample, read live
+MODEL = "vendor/model-a"
 
 
-def fixture() -> dict[str, Any]:
-    loaded: dict[str, Any] = json.loads(FIXTURE.read_text(encoding="utf-8"))
+def fixture(path: Path = FIXTURE) -> dict[str, Any]:
+    loaded: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
     return loaded
 
 
 # --- the fixture D4 renders ----------------------------------------------------------------
 
 
-def test_the_fixture_keeps_to_the_contract() -> None:
-    validate_snapshot(fixture())
+@pytest.mark.parametrize("path", [FIXTURE, LIVE_FIXTURE], ids=["double", "live"])
+def test_the_fixtures_keep_to_the_contract(path: Path) -> None:
+    validate_snapshot(fixture(path))
+
+
+def test_the_live_fixture_shows_the_sample_and_what_the_model_made_of_it() -> None:
+    snapshot = fixture(LIVE_FIXTURE)
+    assert snapshot["provider"] == "live"
+    assert snapshot["model"] == MODEL
+    sample = snapshot["sample"]
+    assert sample["company"]["name"]
+    broken = [d for d in sample["documents"] if d["broken"]]
+    assert broken
+    assert all(d["broken"].startswith("broken because ") for d in broken)
+    assert all(d["text"] for d in sample["documents"])
+    results = snapshot["results"]
+    statuses = {r["status"] for r in results["documents"]}
+    assert {"verified", "rejected", "needs_review", "pending"} <= statuses
+    mismatch = [f for r in results["documents"] for f in r["fields"] if not f["match"]]
+    assert mismatch
+    assert all(f["expected"] != f["extracted"] for f in mismatch)
+    assert results["processed"] == sum(r["status"] != "pending" for r in results["documents"])
 
 
 def test_the_fixture_shows_every_tile_state_and_the_moments_the_demo_is_about() -> None:
@@ -83,6 +113,9 @@ def _broken(change: Any) -> dict[str, Any]:
         (lambda s: s["events"][2].update(id=1), "event ids must rise"),
         (lambda s: s.update(honesty="Fast and live."), "snapshot.honesty"),
         (lambda s: s.update(invoice_delay=0.0), "snapshot.invoice_delay"),
+        (lambda s: s.update(model=MODEL), "the double names no model"),
+        (lambda s: s.update(provider="cloud"), "snapshot.provider"),
+        (lambda s: s.update(results=fixture(LIVE_FIXTURE)["results"]), "results need the sample"),
         (lambda s: s["caps"].update(workers_max=64), "snapshot.caps"),
     ],
 )
@@ -91,6 +124,36 @@ def test_a_snapshot_that_breaks_the_contract_is_refused_with_its_path(
 ) -> None:
     with pytest.raises(ValueError, match=path):
         validate_snapshot(_broken(change))
+
+
+@pytest.mark.parametrize(
+    ("change", "path"),
+    [
+        (lambda s: s.update(live_available=False), "a live run needs live_available"),
+        (lambda s: s.update(model=None), "a live run names its model"),
+        (lambda s: s.update(invoice_delay=INVOICE_DELAY), "must be 0 for a live run"),
+        (lambda s: s.update(honesty=HONESTY), "snapshot.honesty"),
+        (lambda s: s["sample"]["documents"][1].update(id="doc-001"), "ids must be unique"),
+        (lambda s: s["results"]["documents"][0].update(id="doc-999"), "not a sample document"),
+        (lambda s: s["results"].update(calls_run=101, calls_session=101), "more than 100"),
+        (lambda s: s["results"].update(calls_session=301), "calls_session"),
+        (lambda s: s["results"].update(calls_session=3), "calls_session"),
+        (lambda s: s["results"]["documents"][0].update(status="lost"), "status"),
+        (lambda s: s["sample"]["documents"][0].pop("broken"), "missing broken"),
+    ],
+)
+def test_a_live_snapshot_that_breaks_its_rules_is_refused(change: Any, path: str) -> None:
+    snapshot = copy.deepcopy(fixture(LIVE_FIXTURE))
+    change(snapshot)
+    with pytest.raises(ValueError, match=path):
+        validate_snapshot(snapshot)
+
+
+def test_a_replayed_run_names_its_model_and_is_not_live() -> None:
+    snapshot = copy.deepcopy(fixture(LIVE_FIXTURE))
+    snapshot.update(provider="replay", live_available=False)
+    snapshot.update(honesty=honesty_line(Provider.REPLAY, MODEL))
+    validate_snapshot(snapshot)
 
 
 def test_too_many_events_are_refused() -> None:
@@ -174,7 +237,24 @@ def test_the_caps_are_consistent() -> None:
 
 
 def test_the_honesty_line_says_what_the_visitor_is_watching() -> None:
+    assert honesty_line(Provider.DOUBLE) == HONESTY
     assert "offline double" in HONESTY
     assert "no model is called" in HONESTY
     assert f"each invoice waits {INVOICE_DELAY:g} s" in HONESTY
     assert INVOICE_DELAY == 0.2  # the owner's decision
+    live = honesty_line(Provider.LIVE, MODEL)
+    assert f"Provider: {MODEL}, called live" in live
+    assert f"at most {CAPS.calls_run_max} a run and {CAPS.calls_session_max} a session" in live
+    replay = honesty_line(Provider.REPLAY, MODEL)
+    assert f"recorded from {MODEL}" in replay
+    assert "no model is called now" in replay
+
+
+@pytest.mark.parametrize("provider", [Provider.LIVE, Provider.REPLAY])
+def test_a_real_model_run_must_name_its_model(provider: Provider) -> None:
+    with pytest.raises(ValueError, match="names its model"):
+        honesty_line(provider)
+
+
+def test_the_call_caps_are_the_owners() -> None:
+    assert (CAPS.calls_run_max, CAPS.calls_session_max) == (100, 300)

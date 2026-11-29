@@ -12,11 +12,17 @@ provider is always the offline ``SeparatorReader`` double, so no model is called
 workers are slowed down (``--invoice-delay``) so the run can be watched; the page says
 both at all times (``HONESTY``).
 
+The run's provider is a ``Provider``: the offline double (the default, slowed down), a
+live model behind the extraction workload when its key is set in the Codespace (a
+later task), or a replay of answers recorded from that model. Each has its own honesty
+line (``honesty_line``), and the key itself never reaches the page.
+
 This module holds the values every part of the dashboard shares. The snapshot the page
 renders is ``benchmarks.dashboard.snapshot``.
 """
 
 from dataclasses import dataclass
+from enum import StrEnum
 
 # The workers' timing: the drill tests' shape (lease 12 s, heartbeat 6 s, database bound
 # 3 s), valid under DEC-070: heartbeat 6 + bound 3 + margin 1 < lease 12, and heartbeat
@@ -60,12 +66,44 @@ class Caps:
     invoices_default: int = 1_000
     batch_default: int = 25
     workers_default: int = 4
+    calls_run_max: int = 100  # live model calls per run
+    calls_session_max: int = 300  # live model calls per dashboard session
+    sample_documents_max: int = 200
 
 
 CAPS = Caps()
 
-HONESTY = (
-    "Real engine, real PostgreSQL, real worker processes. Provider: an offline double, "
-    "no model is called. Slowed for visibility: each invoice waits "
-    f"{INVOICE_DELAY:g} s inside the handler."
-)
+
+class Provider(StrEnum):
+    """What answers the workers' provider calls in a run."""
+
+    DOUBLE = "double"  # the offline SeparatorReader double: no model is called
+    LIVE = "live"  # a real model, called now, within the call caps
+    REPLAY = "replay"  # a real model's recorded answers and latencies, replayed: no call now
+
+
+_ENGINE = "Real engine, real PostgreSQL, real worker processes."
+
+
+def honesty_line(provider: Provider, model: str | None = None) -> str:
+    """The line the page always shows for a run with ``provider`` (and its ``model``)."""
+    if provider is Provider.DOUBLE:
+        return (
+            f"{_ENGINE} Provider: an offline double, no model is called. Slowed for "
+            f"visibility: each invoice waits {INVOICE_DELAY:g} s inside the handler."
+        )
+    if not model:
+        msg = f"a {provider.value} run names its model"
+        raise ValueError(msg)
+    if provider is Provider.LIVE:
+        return (
+            f"{_ENGINE} Provider: {model}, called live for each document; every call is "
+            f"counted, at most {CAPS.calls_run_max} a run and {CAPS.calls_session_max} a session."
+        )
+    return (
+        f"{_ENGINE} Provider: answers recorded from {model}, replayed with their recorded "
+        "latency; no model is called now."
+    )
+
+
+HONESTY = honesty_line(Provider.DOUBLE)  # the offline double's line, the default

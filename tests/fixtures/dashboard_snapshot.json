@@ -471,6 +471,10 @@
       "allowed": false,
       "reason": "a freeze is in progress: one drill at a time"
     },
+    "cut_database": {
+      "allowed": false,
+      "reason": "a freeze is in progress: one drill at a time"
+    },
     "add_worker": {
       "allowed": true,
       "reason": null
@@ -501,8 +505,16 @@
     "run_seconds_max": 900,
     "invoices_default": 1000,
     "batch_default": 25,
-    "workers_default": 4
+    "workers_default": 4,
+    "calls_run_max": 100,
+    "calls_session_max": 300,
+    "sample_documents_max": 200
   },
+  "provider": "double",
+  "model": null,
+  "live_available": false,
   "invoice_delay": 0.2,
-  "honesty": "Real engine, real PostgreSQL, real worker processes. Provider: an offline double, no model is called. Slowed for visibility: each invoice waits 0.2 s inside the handler."
+  "honesty": "Real engine, real PostgreSQL, real worker processes. Provider: an offline double, no model is called. Slowed for visibility: each invoice waits 0.2 s inside the handler.",
+  "sample": null,
+  "results": null
 }
