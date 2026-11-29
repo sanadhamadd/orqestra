@@ -123,11 +123,42 @@ exits. The event log marks the cut, the moment connections are accepted again an
 
 ## Running with a real model
 
-The provider is the offline double by default. To have a real model read the sample company's documents, add your own
-OpenRouter key to your Codespace as a secret named `ORQESTRA_OPENROUTER_API_KEY` (GitHub: Settings, Codespaces,
-Secrets) and restart the Codespace. The page never asks for the key, shows it or sends it anywhere: the server reads
-it from its environment, and the page only learns that live mode is available. Live runs are capped at 100 model calls
-a run and 300 a session, every call is counted, and the page shows the cost the ledger records.
+Without a key, a sample run replays the recorded Claude Haiku 5.5 answers once they are committed, and otherwise uses
+the offline double. No model is called either way (docs/demo-recordings.md).
+
+To have a real model read the sample company's documents there and then, use **your own** OpenRouter key:
+- Add it as a **user-level** Codespaces secret named `ORQESTRA_OPENROUTER_API_KEY` (GitHub: Settings, Codespaces,
+  Secrets, available to this repository), then restart the Codespace.
+- **Never set a key as a repository-level secret.** Whoever has a shell in a Codespace can read its processes'
+  environment, so a key set there is, in effect, that Codespace user's
+  ([docs/demo-recordings.md](demo-recordings.md), "Live mode: your own key, in your own Codespace").
+
+The page never asks for the key, shows it or sends it anywhere: the server reads it from its environment, and the page
+only learns that live mode is available. Live runs are capped at 100 model calls a run and 300 a session, every call is
+counted, and the page shows the cost the ledger records.
+
+## The router preview: a planned feature
+
+**Orqestra has no model router.** The page's "Router preview" section is labelled "Simulation of a planned feature"
+and shows what one would have done. It answers one question: had a router sent the sample's 18 hard documents to
+Claude Sonnet 5.5 and the 82 clean ones to Claude Haiku 5.5, instead of all 100 to Haiku, what would the model calls
+have cost, how long would they have taken, and how many documents would have been read exactly right?
+
+**How it is worked out.** Nothing runs: no worker, no engine job and no model call. The figures are arithmetic over the
+two committed recordings (docs/demo-recordings.md) and the sample's known answers
+(`python -m benchmarks.dashboard.router_preview --write`, kept in step by a test):
+- **Each reply** is read and judged as the extraction workload does. A document is exactly right when its status is the
+  expected one and every field is right, the same rule as the sample's results.
+- **Cost** is the sum of the costs the recordings report.
+- **Model time** is the sum of the recorded latencies. A real run overlaps calls across workers, so its wall-clock time
+  would be shorter, for both runs alike.
+
+**Its limit.** The simulation routes each document by its known kind: clean documents to Haiku, every other kind to
+Sonnet. A real router would have to tell hard documents apart itself. The page says so beside the figures.
+
+**Until the recordings are committed,** the section shows its label and why there are no figures, and nothing else. The
+design can still be seen in fixture mode (`?fixture=live`), which shows figures worked out from made-up answers,
+labelled "Fixture: made-up answers to show the design, not recordings". The real page never shows them.
 
 ## The look
 

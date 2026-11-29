@@ -1,0 +1,353 @@
+{
+ "available": true,
+ "difference": {
+  "as_expected": 4,
+  "cost": "0.0666",
+  "exact": 5,
+  "model_ms": 50400
+ },
+ "documents": 100,
+ "hard": [
+  {
+   "expected_status": "needs_review",
+   "hard_reader": {
+    "cost": "0.0040",
+    "exact": true,
+    "latency_ms": 5200,
+    "status": "needs_review"
+   },
+   "id": "sample-004",
+   "kind": "missing_field",
+   "reader": {
+    "cost": "0.0003",
+    "exact": false,
+    "latency_ms": 2400,
+    "status": "verified"
+   }
+  },
+  {
+   "expected_status": "rejected",
+   "hard_reader": {
+    "cost": "0.0040",
+    "exact": true,
+    "latency_ms": 5200,
+    "status": "rejected"
+   },
+   "id": "sample-018",
+   "kind": "wrong_total",
+   "reader": {
+    "cost": "0.0003",
+    "exact": false,
+    "latency_ms": 2400,
+    "status": "verified"
+   }
+  },
+  {
+   "expected_status": "verified",
+   "hard_reader": {
+    "cost": "0.0040",
+    "exact": true,
+    "latency_ms": 5200,
+    "status": "verified"
+   },
+   "id": "sample-030",
+   "kind": "odd_numbers",
+   "reader": {
+    "cost": "0.0003",
+    "exact": false,
+    "latency_ms": 2400,
+    "status": "rejected"
+   }
+  },
+  {
+   "expected_status": "verified",
+   "hard_reader": {
+    "cost": "0.0040",
+    "exact": true,
+    "latency_ms": 5200,
+    "status": "verified"
+   },
+   "id": "sample-042",
+   "kind": "odd_dates",
+   "reader": {
+    "cost": "0.0003",
+    "exact": false,
+    "latency_ms": 2400,
+    "status": "verified"
+   }
+  },
+  {
+   "expected_status": "verified",
+   "hard_reader": {
+    "cost": "0.0040",
+    "exact": true,
+    "latency_ms": 5200,
+    "status": "verified"
+   },
+   "id": "sample-048",
+   "kind": "noise",
+   "reader": {
+    "cost": "0.0003",
+    "exact": false,
+    "latency_ms": 2400,
+    "status": "rejected"
+   }
+  },
+  {
+   "expected_status": "needs_review",
+   "hard_reader": {
+    "cost": "0.0040",
+    "exact": true,
+    "latency_ms": 5200,
+    "status": "needs_review"
+   },
+   "id": "sample-054",
+   "kind": "missing_field",
+   "reader": {
+    "cost": "0.0003",
+    "exact": true,
+    "latency_ms": 2400,
+    "status": "needs_review"
+   }
+  },
+  {
+   "expected_status": "rejected",
+   "hard_reader": {
+    "cost": "0.0040",
+    "exact": true,
+    "latency_ms": 5200,
+    "status": "rejected"
+   },
+   "id": "sample-068",
+   "kind": "wrong_total",
+   "reader": {
+    "cost": "0.0003",
+    "exact": true,
+    "latency_ms": 2400,
+    "status": "rejected"
+   }
+  },
+  {
+   "expected_status": "verified",
+   "hard_reader": {
+    "cost": "0.0040",
+    "exact": true,
+    "latency_ms": 5200,
+    "status": "verified"
+   },
+   "id": "sample-080",
+   "kind": "odd_numbers",
+   "reader": {
+    "cost": "0.0003",
+    "exact": true,
+    "latency_ms": 2400,
+    "status": "verified"
+   }
+  },
+  {
+   "expected_status": "verified",
+   "hard_reader": {
+    "cost": "0.0040",
+    "exact": true,
+    "latency_ms": 5200,
+    "status": "verified"
+   },
+   "id": "sample-091",
+   "kind": "odd_dates",
+   "reader": {
+    "cost": "0.0003",
+    "exact": true,
+    "latency_ms": 2400,
+    "status": "verified"
+   }
+  },
+  {
+   "expected_status": "verified",
+   "hard_reader": {
+    "cost": "0.0040",
+    "exact": true,
+    "latency_ms": 5200,
+    "status": "verified"
+   },
+   "id": "sample-092",
+   "kind": "noise",
+   "reader": {
+    "cost": "0.0003",
+    "exact": true,
+    "latency_ms": 2400,
+    "status": "verified"
+   }
+  },
+  {
+   "expected_status": "needs_review",
+   "hard_reader": {
+    "cost": "0.0040",
+    "exact": true,
+    "latency_ms": 5200,
+    "status": "needs_review"
+   },
+   "id": "sample-093",
+   "kind": "missing_field",
+   "reader": {
+    "cost": "0.0003",
+    "exact": true,
+    "latency_ms": 2400,
+    "status": "needs_review"
+   }
+  },
+  {
+   "expected_status": "rejected",
+   "hard_reader": {
+    "cost": "0.0040",
+    "exact": true,
+    "latency_ms": 5200,
+    "status": "rejected"
+   },
+   "id": "sample-094",
+   "kind": "wrong_total",
+   "reader": {
+    "cost": "0.0003",
+    "exact": true,
+    "latency_ms": 2400,
+    "status": "rejected"
+   }
+  },
+  {
+   "expected_status": "verified",
+   "hard_reader": {
+    "cost": "0.0040",
+    "exact": true,
+    "latency_ms": 5200,
+    "status": "verified"
+   },
+   "id": "sample-095",
+   "kind": "odd_numbers",
+   "reader": {
+    "cost": "0.0003",
+    "exact": true,
+    "latency_ms": 2400,
+    "status": "verified"
+   }
+  },
+  {
+   "expected_status": "verified",
+   "hard_reader": {
+    "cost": "0.0040",
+    "exact": true,
+    "latency_ms": 5200,
+    "status": "verified"
+   },
+   "id": "sample-096",
+   "kind": "odd_dates",
+   "reader": {
+    "cost": "0.0003",
+    "exact": true,
+    "latency_ms": 2400,
+    "status": "verified"
+   }
+  },
+  {
+   "expected_status": "verified",
+   "hard_reader": {
+    "cost": "0.0040",
+    "exact": true,
+    "latency_ms": 5200,
+    "status": "verified"
+   },
+   "id": "sample-097",
+   "kind": "noise",
+   "reader": {
+    "cost": "0.0003",
+    "exact": true,
+    "latency_ms": 2400,
+    "status": "verified"
+   }
+  },
+  {
+   "expected_status": "needs_review",
+   "hard_reader": {
+    "cost": "0.0040",
+    "exact": true,
+    "latency_ms": 5200,
+    "status": "needs_review"
+   },
+   "id": "sample-098",
+   "kind": "missing_field",
+   "reader": {
+    "cost": "0.0003",
+    "exact": true,
+    "latency_ms": 2400,
+    "status": "needs_review"
+   }
+  },
+  {
+   "expected_status": "rejected",
+   "hard_reader": {
+    "cost": "0.0040",
+    "exact": true,
+    "latency_ms": 5200,
+    "status": "rejected"
+   },
+   "id": "sample-099",
+   "kind": "wrong_total",
+   "reader": {
+    "cost": "0.0003",
+    "exact": true,
+    "latency_ms": 2400,
+    "status": "rejected"
+   }
+  },
+  {
+   "expected_status": "verified",
+   "hard_reader": {
+    "cost": "0.0040",
+    "exact": true,
+    "latency_ms": 5200,
+    "status": "verified"
+   },
+   "id": "sample-100",
+   "kind": "odd_numbers",
+   "reader": {
+    "cost": "0.0003",
+    "exact": true,
+    "latency_ms": 2400,
+    "status": "verified"
+   }
+  }
+ ],
+ "hard_documents": 18,
+ "label": "Simulation of a planned feature",
+ "models": {
+  "hard_reader": {
+   "id": "fixture/hard_reader",
+   "name": "Claude Sonnet 5.5",
+   "recorded_on": "2026-01-01"
+  },
+  "reader": {
+   "id": "fixture/reader",
+   "name": "Claude Haiku 5.5",
+   "recorded_on": "2026-01-01"
+  }
+ },
+ "note": "Fixture: made-up answers to show the design, not recordings.",
+ "prompt_version": "extract-invoice.v2",
+ "rule": "Routed by each document's known kind: clean documents to the reader, every other kind to the hard reader. A real router would have to tell hard documents apart itself.",
+ "runs": {
+  "all_reader": {
+   "as_expected": 96,
+   "calls": 100,
+   "cost": "0.0300",
+   "exact": 95,
+   "model_ms": 240000
+  },
+  "routed": {
+   "as_expected": 100,
+   "calls": 100,
+   "cost": "0.0966",
+   "exact": 100,
+   "model_ms": 290400
+  }
+ },
+ "sample_sha256": "7f9404af3b49601f26461ca5e93ad53ea14e5348611acba4aec73740a37f24bc",
+ "source": "fixture"
+}
