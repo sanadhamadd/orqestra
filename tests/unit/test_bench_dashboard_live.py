@@ -383,3 +383,33 @@ def test_a_snapshot_with_a_key_shaped_string_is_never_published(tmp_path: Path) 
     assert after["phase"] == Phase.FAILED
     assert KEY not in json.dumps(after)
     assert after["events"] == good["events"]
+
+
+def test_a_server_that_dies_mid_run_leaves_the_whole_allowance_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(API_KEY_ENV, KEY)
+    session, _, build = _sample_session(tmp_path, key=True)
+    add_session_calls(build / live.SESSION_CALLS_FILE, 250)
+    assert session.request(Start(provider=Provider.LIVE, batch=10, workers=2)) is None
+    session.tick()  # running, with 50 calls allowed
+    assert session.snapshot()["phase"] == Phase.RUNNING
+    # The server dies here: no stop order, no correction. A new server reads the count.
+    assert read_session_calls(build / live.SESSION_CALLS_FILE) == 300
+    restarted = Session("postgresql:///x", lambda: None, build, parts=session._parts)
+    assert restarted.request(Start(provider=Provider.LIVE)) == (
+        "this Codespace's 300 live calls are spent"
+    )
+
+
+def test_a_failed_live_start_gives_back_what_it_never_spent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(API_KEY_ENV, KEY)
+    session, world, build = _sample_session(tmp_path, key=True)
+    add_session_calls(build / live.SESSION_CALLS_FILE, 100)
+    world.fail_start_at = 2  # the second worker cannot start
+    assert session.request(Start(provider=Provider.LIVE, batch=10, workers=2)) is None
+    session.tick()
+    assert session.snapshot()["phase"] == Phase.FAILED
+    assert read_session_calls(build / live.SESSION_CALLS_FILE) == 100  # none reserved

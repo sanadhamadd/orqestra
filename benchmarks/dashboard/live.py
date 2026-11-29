@@ -35,7 +35,10 @@ It never prints, logs or writes the key, a request, a prompt or a reply.
 only when the key is in the server's environment. Each run gets its own ``CallBudget`` of
 ``run_allowance`` calls: at most ``CAPS.calls_run_max``, and no more than the session has
 left of ``CAPS.calls_session_max``, counted in ``build/dashboard/live-calls`` so that a
-restarted server in the same Codespace still counts what was spent.
+restarted server in the same Codespace still counts what was spent. The count is fail
+closed by construction: a run's whole allowance is counted before its first worker
+starts, and corrected to the calls it actually reserved only once it has stopped, so a
+server that dies mid-run leaves the whole allowance counted as spent.
 """
 
 import argparse
@@ -156,6 +159,12 @@ def add_session_calls(path: Path, calls: int) -> int:
     path.parent.mkdir(parents=True, exist_ok=True)
     filelock.publish(path, f"{total}\n")
     return total
+
+
+def set_session_calls(path: Path, total: int) -> None:
+    """Replace the session's count with ``total``, atomically."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    filelock.publish(path, f"{max(total, 0)}\n")
 
 
 def run_allowance(session_calls: int) -> int:

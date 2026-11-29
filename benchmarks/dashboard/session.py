@@ -80,12 +80,12 @@ from benchmarks.dashboard import (
 from benchmarks.dashboard.live import (
     LIVE_CALL_TIMEOUT,
     SESSION_CALLS_FILE,
-    add_session_calls,
     live_available,
     live_choice,
     live_command,
     read_session_calls,
     run_allowance,
+    set_session_calls,
 )
 from benchmarks.dashboard.replay import (
     READER,
@@ -1359,6 +1359,10 @@ class Session:
                 session_calls_before=job.session_calls_before,
                 command=command_line,
             )
+            if job.budget_file is not None:
+                # Counted as spent before any worker starts: a server that dies mid-run
+                # never gives these calls back (A, D7 review). Corrected at the run's end.
+                set_session_calls(self._calls_path, job.session_calls_before + job.budget_max)
             for _ in range(command.workers):
                 fleet.start()
             self._write_pids(run)
@@ -1370,6 +1374,12 @@ class Session:
                     fleet.settle()
                 with contextlib.suppress(Exception):
                     fleet.stop(timeout=settings.shutdown_timeout.total_seconds() + 10.0)
+            if job.budget_file is not None:  # its workers are stopped: count what they took
+                with contextlib.suppress(Exception):
+                    reserved = read_budget_file(job.budget_file)
+                    set_session_calls(
+                        self._calls_path, job.session_calls_before + min(reserved, job.budget_max)
+                    )
             for thing in reversed(opened):
                 with contextlib.suppress(Exception):
                     thing.close()
@@ -1792,16 +1802,19 @@ class Session:
         return len(rows.calls)
 
     def _count_live_calls(self, run: Run) -> None:
-        """Add a finished live run's reserved calls to the session's count, once, so a
-        restarted server still counts them (A, D7 plan)."""
+        """Once a live run has stopped, correct the session's count from the whole
+        allowance counted at launch to the calls the run actually reserved. If its counter
+        cannot be read, the whole allowance stays counted (fail closed)."""
         if run.budget_file is None or run.counted:
             return
         run.counted = True
         try:
             reserved = read_budget_file(run.budget_file)
         except (OSError, ValueError):
-            reserved = run.budget_max  # fail closed: the whole allowance counts as spent
-        add_session_calls(self._calls_path, reserved)
+            return
+        set_session_calls(
+            self._calls_path, run.session_calls_before + min(reserved, run.budget_max)
+        )
 
     def _write_pids(self, run: Run) -> None:
         write_pid_file(
