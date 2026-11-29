@@ -11,8 +11,13 @@
 # Local helpers, not run by CI:
 #   make db-up   start the Docker Compose PostgreSQL and wait until it is healthy
 #   make demo    the end-to-end demonstration; needs ORQESTRA_BENCH_DATABASE_URL
+#   make dashboard        the live dashboard on http://127.0.0.1:8765/ (docs/dashboard.md)
+#   make dashboard-bg     the same in the background, its log in build/dashboard/server.log
+#   make dashboard-smoke  start it as a Codespace does, check it over HTTP, stop it
 .PHONY: sync fmt lint type test check require-test-db test-all package-check verify \
-	db-up require-bench-db demo
+	db-up require-bench-db demo dashboard dashboard-bg dashboard-smoke
+
+DASHBOARD_PORT ?= 8765
 
 sync:
 	uv sync --frozen
@@ -67,3 +72,20 @@ require-bench-db:
 # The end-to-end demonstration (docs/demo.md).
 demo: require-bench-db
 	uv run python -m benchmarks.demo
+
+# The live dashboard (docs/dashboard.md), on 127.0.0.1 only. The Codespace starts it in the
+# background on every start (.devcontainer/devcontainer.json); a second start exits at
+# once, since one server at a time holds build/dashboard/server.lock.
+dashboard: require-bench-db
+	uv run python -m benchmarks.dashboard --port $(DASHBOARD_PORT)
+
+dashboard-bg: require-bench-db
+	@mkdir -p build/dashboard
+	@nohup uv run python -m benchmarks.dashboard --port $(DASHBOARD_PORT) \
+		>> build/dashboard/server.log 2>&1 < /dev/null &
+	@echo "dashboard starting on http://127.0.0.1:$(DASHBOARD_PORT)/ (log: build/dashboard/server.log)"
+
+# Start the dashboard as a Codespace does, check it over HTTP, then stop it (no suite lane:
+# it needs the orqestra_bench database).
+dashboard-smoke: require-bench-db
+	uv run python -m benchmarks.dashboard.smoke

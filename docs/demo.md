@@ -44,6 +44,10 @@ it connects (`benchmarks/worker.py`). It is not packaged and is registered nowhe
 
 ## Setup
 
+The same demonstration runs in a browser as the live dashboard (`make dashboard`, or by
+itself in a Codespace: [the README](../README.md#try-orqestra-in-your-own-codespace) and
+[dashboard.md](dashboard.md)), where you kill, freeze and cut the database yourself.
+
 The demo needs a clone with `uv sync` done, and a local PostgreSQL database named
 `orqestra_bench`. On a server on the host:
 
