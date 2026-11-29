@@ -154,17 +154,48 @@ def read_session_calls(path: Path) -> int:
 
 
 def add_session_calls(path: Path, calls: int) -> int:
-    """Add a finished live run's reserved calls to the count, atomically; the new count."""
-    total = read_session_calls(path) + max(calls, 0)
+    """Add ``calls`` to the count under its lock; the new count."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    filelock.publish(path, f"{total}\n")
+    with filelock.locked(path):
+        total = read_session_calls(path) + max(calls, 0)
+        filelock.publish(path, f"{total}\n")
     return total
 
 
-def set_session_calls(path: Path, total: int) -> None:
-    """Replace the session's count with ``total``, atomically."""
+def reserve_session_calls(path: Path) -> tuple[int, int]:
+    """Reserve the next live run's whole allowance in the session's count; the count
+    before it and the allowance (0: no live run).
+
+    The count is read and replaced under its lock, so two servers starting at once never
+    both reserve from the same count. The whole allowance is counted before any worker
+    starts: a server that dies mid-run never gives it back (fail closed).
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    filelock.publish(path, f"{max(total, 0)}\n")
+    with filelock.locked(path):
+        before = read_session_calls(path)
+        allowance = run_allowance(before)
+        if allowance > 0:
+            filelock.publish(path, f"{before + allowance}\n")
+    return before, allowance
+
+
+def settle_session_calls(path: Path, allowance: int, reserved: int) -> None:
+    """Give back the part of a stopped run's ``allowance`` it never ``reserved``.
+
+    Under the count's lock, and relative to the count as it is now, so another server's
+    reservation made meanwhile is kept.
+    """
+    unused = allowance - min(max(reserved, 0), allowance)
+    if unused <= 0:
+        return
+    with filelock.locked(path):
+        try:
+            text = path.read_text(encoding="ascii").strip()
+        except FileNotFoundError:
+            return
+        if not text.isdigit():
+            return  # an unreadable count stays fully spent: nothing is given back
+        filelock.publish(path, f"{max(int(text) - unused, 0)}\n")
 
 
 def run_allowance(session_calls: int) -> int:

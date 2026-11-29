@@ -84,8 +84,9 @@ from benchmarks.dashboard.live import (
     live_choice,
     live_command,
     read_session_calls,
+    reserve_session_calls,
     run_allowance,
-    set_session_calls,
+    settle_session_calls,
 )
 from benchmarks.dashboard.replay import (
     READER,
@@ -1300,6 +1301,17 @@ class Session:
         cli_env = allowed_environment(process_environment(self._url, {}))
         self._parts.migrate(self._url, raw_dir, lambda tag, text: None, env=cli_env)
         job = self._job_plan(command, provider, raw_dir)
+        try:
+            return self._launch_job(command, job, run_id, raw_dir, cli_env)
+        except BaseException:
+            # Its workers, if any started, are stopped: give back what they never reserved.
+            if job.budget_file is not None:
+                self._settle(job.budget_file, job.budget_max)
+            raise
+
+    def _launch_job(
+        self, command: Start, job: JobPlan, run_id: str, raw_dir: Path, cli_env: dict[str, str]
+    ) -> Run:
         submitted = self._parts.submit(
             self._url,
             [
@@ -1350,7 +1362,7 @@ class Session:
                 quiet=freeze_window(settings.db_operation_timeout),
                 lease=settings.lease.total_seconds(),
                 shutdown=settings.shutdown_timeout.total_seconds(),
-                provider=provider,
+                provider=job.provider,
                 model=job.model,
                 cap=job.cap,
                 documents=job.documents,
@@ -1359,10 +1371,6 @@ class Session:
                 session_calls_before=job.session_calls_before,
                 command=command_line,
             )
-            if job.budget_file is not None:
-                # Counted as spent before any worker starts: a server that dies mid-run
-                # never gives these calls back (A, D7 review). Corrected at the run's end.
-                set_session_calls(self._calls_path, job.session_calls_before + job.budget_max)
             for _ in range(command.workers):
                 fleet.start()
             self._write_pids(run)
@@ -1374,12 +1382,6 @@ class Session:
                     fleet.settle()
                 with contextlib.suppress(Exception):
                     fleet.stop(timeout=settings.shutdown_timeout.total_seconds() + 10.0)
-            if job.budget_file is not None:  # its workers are stopped: count what they took
-                with contextlib.suppress(Exception):
-                    reserved = read_budget_file(job.budget_file)
-                    set_session_calls(
-                        self._calls_path, job.session_calls_before + min(reserved, job.budget_max)
-                    )
             for thing in reversed(opened):
                 with contextlib.suppress(Exception):
                     thing.close()
@@ -1442,12 +1444,15 @@ class Session:
         )
         if live:
             assert self._models is not None
-            spent = read_session_calls(self._calls_path)
-            allowance = run_allowance(spent)
+            spent, allowance = reserve_session_calls(self._calls_path)
             if allowance <= 0:
                 msg = f"this Codespace's {CAPS.calls_session_max} live calls are spent"
                 raise ValueError(msg)
-            budget_file = create_budget_file(raw_dir / BUDGET_FILE_NAME)
+            try:
+                budget_file = create_budget_file(raw_dir / BUDGET_FILE_NAME)
+            except BaseException:
+                settle_session_calls(self._calls_path, allowance, 0)  # no worker, no call
+                raise
             return replace(
                 plan,
                 model=self._models[READER].id,
@@ -1802,19 +1807,21 @@ class Session:
         return len(rows.calls)
 
     def _count_live_calls(self, run: Run) -> None:
-        """Once a live run has stopped, correct the session's count from the whole
-        allowance counted at launch to the calls the run actually reserved. If its counter
-        cannot be read, the whole allowance stays counted (fail closed)."""
+        """Once a live run has stopped, give back the part of the allowance reserved at
+        launch that it never reserved itself, once."""
         if run.budget_file is None or run.counted:
             return
         run.counted = True
+        self._settle(run.budget_file, run.budget_max)
+
+    def _settle(self, budget_file: Path, allowance: int) -> None:
+        """Give back what a stopped live run never reserved; keep it all if its counter
+        cannot be read (fail closed)."""
         try:
-            reserved = read_budget_file(run.budget_file)
+            reserved = read_budget_file(budget_file)
         except (OSError, ValueError):
             return
-        set_session_calls(
-            self._calls_path, run.session_calls_before + min(reserved, run.budget_max)
-        )
+        settle_session_calls(self._calls_path, allowance, reserved)
 
     def _write_pids(self, run: Run) -> None:
         write_pid_file(

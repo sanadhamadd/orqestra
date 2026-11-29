@@ -26,12 +26,15 @@ from benchmarks.dashboard.live import (
     live_command,
     read_session_calls,
     record,
+    reserve_session_calls,
     run_allowance,
+    settle_session_calls,
 )
 from benchmarks.dashboard.replay import HARD_READER, READER, load_recording, recording_path
 from benchmarks.dashboard.sample import sample_documents
 from benchmarks.dashboard.session import CallRow, Rows, Session, Start, Stop
 from benchmarks.dashboard.snapshot import EventKind, Phase, validate_snapshot
+from benchmarks.demo import CliResult
 from benchmarks.live import API_KEY_ENV, CannedExchange, CannedTransport, document_key
 from benchmarks.run import process_environment
 from orqestra.providers.openrouter import OpenRouterProvider
@@ -413,3 +416,74 @@ def test_a_failed_live_start_gives_back_what_it_never_spent(
     session.tick()
     assert session.snapshot()["phase"] == Phase.FAILED
     assert read_session_calls(build / live.SESSION_CALLS_FILE) == 100  # none reserved
+
+
+def test_concurrent_reservations_never_share_a_count(tmp_path: Path) -> None:
+    import threading
+
+    path = tmp_path / live.SESSION_CALLS_FILE
+    allowances: list[int] = []
+    gate = threading.Barrier(8)
+
+    def reserve() -> None:
+        gate.wait()
+        allowances.append(reserve_session_calls(path)[1])
+
+    threads = [threading.Thread(target=reserve) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert sorted(allowances, reverse=True) == [100, 100, 100, 0, 0, 0, 0, 0]
+    assert read_session_calls(path) == 300
+
+
+def test_settling_keeps_another_servers_reservation(tmp_path: Path) -> None:
+    path = tmp_path / live.SESSION_CALLS_FILE
+    assert reserve_session_calls(path) == (0, 100)  # server A
+    assert reserve_session_calls(path) == (100, 100)  # server B, meanwhile
+    settle_session_calls(path, 100, 10)  # A stops having reserved 10
+    assert read_session_calls(path) == 110  # B's whole allowance is still counted
+    settle_session_calls(path, 100, 100)  # B spent all of it: nothing to give back
+    assert read_session_calls(path) == 110
+
+
+def test_two_servers_starting_live_runs_at_once_count_both(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(API_KEY_ENV, KEY)
+    first, _, build = _sample_session(tmp_path, key=True)
+    second = Session("postgresql:///x", lambda: None, build, parts=first._parts)
+    assert first.request(Start(provider=Provider.LIVE, batch=10, workers=1)) is None
+    assert second.request(Start(provider=Provider.LIVE, batch=10, workers=1)) is None
+    first.tick()
+    second.tick()
+    assert read_session_calls(build / live.SESSION_CALLS_FILE) == 200
+    third = Session("postgresql:///x", lambda: None, build, parts=first._parts)
+    assert third.request(Start(provider=Provider.LIVE)) is None  # 100 are left
+    third.tick()
+    assert read_session_calls(build / live.SESSION_CALLS_FILE) == 300
+
+
+def test_a_live_start_whose_submit_fails_gives_its_allowance_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(API_KEY_ENV, KEY)
+    session, _, build = _sample_session(tmp_path, key=True)
+    failing = replace(
+        session._parts,
+        submit=lambda url, args, cwd, name, **kw: CliResult(1, {}, cwd / "submit.log"),
+    )
+    session = Session("postgresql:///x", lambda: None, build, parts=failing)
+    assert session.request(Start(provider=Provider.LIVE, batch=10, workers=1)) is None
+    session.tick()
+    assert session.snapshot()["phase"] == Phase.FAILED
+    assert read_session_calls(build / live.SESSION_CALLS_FILE) == 0
+
+
+def test_settling_never_turns_an_unreadable_count_back_into_calls(tmp_path: Path) -> None:
+    path = tmp_path / live.SESSION_CALLS_FILE
+    path.write_text("garbage\n")
+    settle_session_calls(path, 100, 0)
+    assert read_session_calls(path) == CAPS.calls_session_max
+    assert reserve_session_calls(path) == (CAPS.calls_session_max, 0)
