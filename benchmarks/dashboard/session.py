@@ -1267,7 +1267,15 @@ class Session:
         if row.state == "running" or (row.state == "revoked" and not succeeded):
             return  # not over yet
         armed.worded = True
-        self._event(*freeze_wording(handle.exited["exit_code"], row.state, row.number, succeeded))
+        self._event(
+            *freeze_wording(
+                handle.exited["exit_code"],
+                row.state,
+                row.number,
+                succeeded,
+                stopped_by_session=run.stopped_by_session,
+            )
+        )
 
     # --- arming a drill ---
 
@@ -1820,9 +1828,20 @@ def exit_event(number: int, pid: int, code: int) -> tuple[EventKind, str]:
 
 
 def freeze_wording(
-    code: int, state: str, number: int, succeeded: Sequence[int]
+    code: int,
+    state: str,
+    number: int,
+    succeeded: Sequence[int],
+    *,
+    stopped_by_session: bool = False,
 ) -> tuple[EventKind, str]:
-    """What the freeze showed, from the measured exit and the rows (A 1.3)."""
+    """What the freeze showed, from the measured exit and the rows (A 1.3).
+
+    A thawed worker stops itself at its own fence (exit 3) or bound (exit 4) when it gets
+    there first; when it does not, it goes on, the database refuses its stale write, and it
+    stops with the run (exit 0). Each is told as measured; the rows say whether the stale
+    result was recorded.
+    """
     kept = len(succeeded) == 1 and succeeded[0] > number
     if state == "revoked" and kept and code in (3, 4):
         why = (
@@ -1835,6 +1854,13 @@ def freeze_wording(
             EventKind.FENCED if code == 3 else EventKind.STALLED,
             f"The frozen worker woke after its lease had run out. {why} The database kept the "
             f"replacement's result: attempt {number} revoked, attempt {succeeded[0]} succeeded.",
+        )
+    if state == "revoked" and kept and stopped_by_session and code in (0, -15):
+        return (
+            EventKind.THAWED,
+            f"The frozen worker woke after its lease had run out and went on running. Its "
+            f"result was never recorded: attempt {number} revoked, attempt {succeeded[0]} "
+            f"succeeded. It stopped with the run (exit {code}).",
         )
     return (
         EventKind.THAWED,

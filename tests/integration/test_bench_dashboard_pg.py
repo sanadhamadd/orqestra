@@ -204,12 +204,18 @@ def test_a_frozen_worker_never_records_a_stale_completion(dash: Dash) -> None:
     kinds = _kinds(snapshot)
     assert EventKind.THAWED in kinds
     assert EventKind.LEASE_EXPIRED in kinds
+    # How the thawed worker ends is measured, not predicted: at its own fence (exit 3) or
+    # bound (exit 4) if it gets there first, otherwise it goes on, the database refuses its
+    # stale write, and it stops with the run (exit 0). Its result is never recorded.
     victim = next(c for c in snapshot["cards"] if c["reason"] and "frozen" in c["reason"])
-    assert victim["exit_code"] in (3, 4)
-    assert victim["state"] in ("fenced", "stalled")
+    expected = {3: "fenced", 4: "stalled", 0: "stopped", -15: "stopped"}
+    assert victim["exit_code"] in expected, victim
+    assert victim["state"] == expected[victim["exit_code"]]
     worded = [e["text"] for e in snapshot["events"] if e["text"].startswith("The frozen worker")]
-    assert len(worded) == 1
+    assert len(worded) == 1, worded
     assert "woke after its lease had run out" in worded[0]
+    assert f"(exit {victim['exit_code']})" in worded[0]
+    assert "revoked, attempt 2 succeeded" in worded[0]
 
 
 def test_cutting_the_database_shows_the_outage_and_loses_nothing(dash: Dash) -> None:

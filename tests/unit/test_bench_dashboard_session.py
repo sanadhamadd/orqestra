@@ -749,6 +749,13 @@ def test_the_freeze_is_worded_from_what_was_measured() -> None:
     kind, text = freeze_wording(4, "revoked", 1, [2])
     assert kind is EventKind.STALLED
     assert "(exit 4)" in text
+    kind, text = freeze_wording(0, "revoked", 1, [2], stopped_by_session=True)
+    assert kind is EventKind.THAWED
+    assert text == (
+        "The frozen worker woke after its lease had run out and went on running. Its result "
+        "was never recorded: attempt 1 revoked, attempt 2 succeeded. It stopped with the run "
+        "(exit 0)."
+    )
     kind, text = freeze_wording(0, "succeeded", 1, [1])  # not what a freeze should show
     assert kind is EventKind.THAWED
     assert text == (
