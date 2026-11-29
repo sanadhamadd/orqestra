@@ -4,7 +4,8 @@
 # See AI_POLICY.md.
 
 """The dashboard page (benchmarks/dashboard/static): the film's look, no external request,
-no HTML sink, a style for every state of the snapshot contract, and only contract fields read.
+no HTML sink, a style for every state of the snapshot contract, only contract fields read,
+and the sample shown as D6 built it: its notice, its kinds and its texts fetched on their own.
 
 The page itself is plain HTML, CSS and JavaScript with no test runner here, so these checks
 read its source. Rendering is checked by hand in fixture mode (docs/dashboard.md).
@@ -23,10 +24,13 @@ import pytest
 
 from benchmarks.dashboard import HONESTY, Provider
 from benchmarks.dashboard import snapshot as contract
+from benchmarks.dashboard.sample import KINDS, SAMPLE_JSON, sample_view
+from benchmarks.dashboard.sample.company import COMPANY, SUPPLIERS
 from benchmarks.dashboard.snapshot import (
     CardState,
     DocumentStatus,
     Phase,
+    SampleKind,
     TileState,
     validate_snapshot,
 )
@@ -42,6 +46,7 @@ FIXTURES = [
     ROOT / "tests" / "fixtures" / name
     for name in ("dashboard_snapshot.json", "dashboard_snapshot_live.json")
 ]
+LIVE_FIXTURE = FIXTURES[1]
 HEADER = "Copyright (c) 2026 Sanad Hamad. All rights reserved. Part of Orqestra."
 
 # The explainer film's palette: background, accent, text and lines.
@@ -71,7 +76,12 @@ STATE_CLASSES: list[tuple[type[StrEnum], str]] = [
     (DocumentStatus, "status"),
     (Phase, "phase"),
     (Provider, "provider"),
+    (SampleKind, "kind"),
 ]
+
+# Fields the contract no longer has, which the page must not read: a sample document's text is
+# fetched on its own (GET /api/sample/<id>), never sent with the snapshot.
+REMOVED_FIELDS = [(contract.SampleDocument, "doc", "text")]
 
 # The script names each variable holding a contract object after its type.
 TYPED_NAMES: dict[str, Any] = {
@@ -189,6 +199,8 @@ def test_every_state_in_the_fixtures_is_drawn() -> None:
         states |= {f"phase--{fixture['phase']}", f"provider--{fixture['provider']}"}
         if fixture["results"] is not None:
             states |= {f"status--{doc['status']}" for doc in fixture["results"]["documents"]}
+        if fixture["sample"] is not None:
+            states |= {f"kind--{doc['kind']}" for doc in fixture["sample"]["documents"]}
         for state in states:
             assert f".{state}" in css, (path.name, state)
 
@@ -274,7 +286,8 @@ def _resolve(hint: Any) -> Any:
 
 def test_the_script_reads_only_fields_of_the_contract() -> None:
     names = "|".join(TYPED_NAMES)
-    paths = set(re.findall(rf"\b({names})\.([a-z_]+(?:\.[a-z_]+)*)", script_code()))
+    # Not after "/" or ".": a path such as "../sample/sample.json" or a property is not a name.
+    paths = set(re.findall(rf"(?<![\w./])({names})\.([a-z_]+(?:\.[a-z_]+)*)", script_code()))
     assert paths, "the script reads no contract field"
     for name, path in paths:
         current: Any = TYPED_NAMES[name]
@@ -286,6 +299,13 @@ def test_the_script_reads_only_fields_of_the_contract() -> None:
                 f"{name}.{path}: {segment} is not a field of {current.__name__}"
             )
             current = _resolve(hints[segment])
+
+
+def test_the_script_reads_no_field_the_contract_removed() -> None:
+    code = script_code()
+    for typed_dict, name, field in REMOVED_FIELDS:
+        assert field not in get_type_hints(typed_dict), f"{typed_dict.__name__}.{field} is back"
+        assert not re.search(rf"(?<![\w./]){name}\.{field}\b", code), f"{name}.{field}"
 
 
 def test_the_fixture_mode_points_at_the_contract_s_fixtures() -> None:
@@ -308,15 +328,80 @@ def test_the_page_uses_the_agreed_server_interface() -> None:
         "/api/stop",
         "/api/reset",
         "/api/reports",
+        "/api/sample/",
     ):
         assert f'"{endpoint}"' in code, endpoint
     assert 'TOKEN_HEADER = "X-Orqestra-Token"' in code
+    # Every action is a POST, reading the reports too (it runs three CLI commands): no GET.
+    assert 'method: "POST"' in code
+    assert '"GET"' not in code
+    # A document's text is fetched by its id, escaped, with the token.
+    assert "API.sample + encodeURIComponent(id)" in code
     assert '<meta name="orqestra-token" content="">' in text(PAGE)
     # Every button maps to an endpoint, and every action of the contract has a button.
     buttons = {
         attrs.get("data-action") for _, attrs in page_tags().tags if attrs.get("data-action")
     }
     assert buttons == set(get_type_hints(contract.Actions))
+
+
+# --- the sample, as D6 built it ----------------------------------------------------------------
+
+
+def _kinds_in_script() -> dict[str, tuple[str, str]]:
+    block = re.search(r"const KINDS = {(.*?)\n};", script_code(), re.DOTALL)
+    assert block is not None
+    return {
+        kind: (title, why)
+        for kind, title, why in re.findall(r'(\w+): \["([^"]+)", "([^"]+)"\]', block.group(1))
+    }
+
+
+def test_the_page_groups_the_gallery_by_every_kind_with_d6_s_words() -> None:
+    kinds = _kinds_in_script()
+    assert set(kinds) == {kind.value for kind in SampleKind}
+    assert kinds == {kind.value: words for kind, words in KINDS.items()}
+    # The deliberately broken kinds come first, the clean ones last.
+    assert list(kinds)[:2] == ["missing_field", "wrong_total"]
+    assert list(kinds)[-1] == "clean"
+    assert "groups.get(doc.kind)" in script_code()
+
+
+def test_the_fictional_company_notice_is_on_every_view_of_the_sample() -> None:
+    ids = {attrs.get("id") for _, attrs in page_tags().tags}
+    assert {"sample-notice", "document-notice"} <= ids
+    code = script_code()
+    assert 'setText("sample-notice", sample.notice);' in code
+    assert 'setText("document-notice", view.notice || "");' in code
+
+
+def test_fixture_mode_reads_document_texts_from_d6_s_preview_data() -> None:
+    match = re.search(r'PREVIEW_DATA = "([^"]+)"', script_code())
+    assert match is not None
+    assert (STATIC / match.group(1)).resolve() == SAMPLE_JSON.resolve()
+    preview_ids = {entry["id"] for entry in json.loads(text(SAMPLE_JSON))["documents"]}
+    documents = json.loads(text(LIVE_FIXTURE))["sample"]["documents"]
+    assert {doc["id"] for doc in documents} <= preview_ids
+
+
+def test_the_live_fixture_is_a_slice_of_d6_s_sample() -> None:
+    sample = json.loads(text(LIVE_FIXTURE))["sample"]
+    view = json.loads(json.dumps(sample_view()))  # the enums as their JSON values
+    assert sample["company"] == view["company"]
+    assert sample["notice"] == view["notice"]
+    by_id = {doc["id"]: doc for doc in view["documents"]}
+    for doc in sample["documents"]:
+        assert doc == by_id[doc["id"]], doc["id"]
+
+
+def test_the_live_fixture_names_only_the_fictional_sample_s_parties() -> None:
+    fixture = json.loads(text(LIVE_FIXTURE))
+    parties = {COMPANY.name} | {party.name for party in SUPPLIERS.values()}
+    assert {doc["supplier"] for doc in fixture["sample"]["documents"]} <= parties
+    for result in fixture["results"]["documents"]:
+        for field in result["fields"]:
+            if field["name"] == "vendor_name":
+                assert {field["expected"], field["extracted"]} <= parties
 
 
 @pytest.mark.parametrize(
