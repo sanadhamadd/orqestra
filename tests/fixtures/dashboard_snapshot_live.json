@@ -1,0 +1,456 @@
+{
+  "version": 1,
+  "run_id": "9d41be20",
+  "phase": "running",
+  "db_now": "2026-11-29T10:00:30.000000+00:00",
+  "job": {
+    "id": "1f6e3b8a-0c2d-4e7f-9a1b-2c3d4e5f6a7b",
+    "status": "running",
+    "counts": {
+      "queued": 1,
+      "running": 2,
+      "succeeded": 1,
+      "failed": 0,
+      "cancelled": 0
+    },
+    "tasks": 4,
+    "invoices": 6,
+    "batch": 2
+  },
+  "tiles": [
+    {
+      "key": "batch-0",
+      "index": 0,
+      "state": "succeeded",
+      "generation": 1,
+      "worker": null
+    },
+    {
+      "key": "batch-1",
+      "index": 1,
+      "state": "running",
+      "generation": 1,
+      "worker": 1
+    },
+    {
+      "key": "batch-2",
+      "index": 2,
+      "state": "running",
+      "generation": 1,
+      "worker": 2
+    },
+    {
+      "key": "batch-3",
+      "index": 3,
+      "state": "queued",
+      "generation": 0,
+      "worker": null
+    }
+  ],
+  "cards": [
+    {
+      "number": 1,
+      "pid": 52101,
+      "state": "running",
+      "task_key": "batch-1",
+      "attempt": 1,
+      "lease": {
+        "seconds_left": 8.6,
+        "lease_seconds": 12.0
+      },
+      "exit_code": null,
+      "reason": null
+    },
+    {
+      "number": 2,
+      "pid": 52102,
+      "state": "running",
+      "task_key": "batch-2",
+      "attempt": 1,
+      "lease": {
+        "seconds_left": 10.9,
+        "lease_seconds": 12.0
+      },
+      "exit_code": null,
+      "reason": null
+    }
+  ],
+  "events": [
+    {
+      "id": 1,
+      "at": "2026-11-29T11:00:00.200000+00:00",
+      "kind": "submitted",
+      "text": "job submitted: 6 sample documents in 3 batches of 2, read live by vendor/model-a"
+    },
+    {
+      "id": 2,
+      "at": "2026-11-29T11:00:02.650000+00:00",
+      "kind": "document_done",
+      "text": "doc-001 verified, every field as expected (1 call, 2.3 s)"
+    },
+    {
+      "id": 3,
+      "at": "2026-11-29T11:00:05.180000+00:00",
+      "kind": "document_done",
+      "text": "doc-003 rejected: the total does not add up, as built (1 call, 2.5 s)"
+    },
+    {
+      "id": 4,
+      "at": "2026-11-29T11:00:07.420000+00:00",
+      "kind": "document_done",
+      "text": "doc-004 needs review: no due date, as built (1 call, 2.2 s)"
+    }
+  ],
+  "ledger": {
+    "intents": 4,
+    "results": 3
+  },
+  "reports": null,
+  "actions": {
+    "start": {
+      "allowed": false,
+      "reason": "a run is in progress"
+    },
+    "kill": {
+      "allowed": true,
+      "reason": null
+    },
+    "freeze": {
+      "allowed": true,
+      "reason": null
+    },
+    "cut_database": {
+      "allowed": true,
+      "reason": null
+    },
+    "add_worker": {
+      "allowed": true,
+      "reason": null
+    },
+    "stop": {
+      "allowed": true,
+      "reason": null
+    },
+    "reset": {
+      "allowed": true,
+      "reason": null
+    },
+    "reports": {
+      "allowed": false,
+      "reason": "the reports are read once the job has ended"
+    }
+  },
+  "caps": {
+    "invoices_min": 100,
+    "invoices_max": 3000,
+    "batch_min": 10,
+    "batch_max": 200,
+    "tasks_max": 200,
+    "workers_min": 1,
+    "workers_max": 6,
+    "workers_alive_max": 8,
+    "workers_started_max": 16,
+    "run_seconds_max": 900,
+    "invoices_default": 1000,
+    "batch_default": 25,
+    "workers_default": 4,
+    "calls_run_max": 100,
+    "calls_session_max": 300,
+    "sample_documents_max": 200
+  },
+  "provider": "live",
+  "model": "vendor/model-a",
+  "live_available": true,
+  "invoice_delay": 0,
+  "honesty": "Real engine, real PostgreSQL, real worker processes. Provider: vendor/model-a, called live for each document; every call is counted, at most 100 a run and 300 a session.",
+  "sample": {
+    "company": {
+      "name": "Example Trading Ltd",
+      "description": "A fictional wholesaler; these are invoices from its suppliers."
+    },
+    "documents": [
+      {
+        "id": "doc-001",
+        "supplier": "Harbourside Paper Co.",
+        "title": "Invoice HP-2041",
+        "text": "Harbourside Paper Co.\nInvoice HP-2041\nIssued 2026-10-02, due 2026-11-01\nCopier paper A4, 40 boxes at 18.50 EUR\nSubtotal 740.00 EUR\nVAT 20%: 148.00 EUR\nTotal 888.00 EUR",
+        "broken": null,
+        "expected_status": "verified"
+      },
+      {
+        "id": "doc-002",
+        "supplier": "Greenfield Couriers",
+        "title": "Invoice GC-7713",
+        "text": "Greenfield Couriers\nInvoice GC-7713\nIssued 2026-10-05, due 2026-10-19\nSame-day deliveries, 12 at 24.00 EUR\nSubtotal 288.00 EUR\nVAT 20%: 57.60 EUR\nTotal 345.60 EUR",
+        "broken": null,
+        "expected_status": "verified"
+      },
+      {
+        "id": "doc-003",
+        "supplier": "Northbank Office Furniture",
+        "title": "Invoice NOF-118",
+        "text": "Northbank Office Furniture\nInvoice NOF-118\nIssued 2026-10-07, due 2026-11-06\nDesk chairs, 6 at 145.00 EUR\nSubtotal 870.00 EUR\nVAT 20%: 174.00 EUR\nTotal 1,174.00 EUR",
+        "broken": "broken because the total does not add up: 870.00 + 174.00 is 1,044.00",
+        "expected_status": "rejected"
+      },
+      {
+        "id": "doc-004",
+        "supplier": "Lindqvist Catering",
+        "title": "Invoice LC-0907",
+        "text": "Lindqvist Catering\nInvoice LC-0907\nIssued 2026-10-09\nLunch for 30, 30 at 14.00 EUR\nSubtotal 420.00 EUR\nVAT 20%: 84.00 EUR\nTotal 504.00 EUR",
+        "broken": "broken because it has no due date",
+        "expected_status": "needs_review"
+      },
+      {
+        "id": "doc-005",
+        "supplier": "Cobalt Cloud Hosting",
+        "title": "Invoice CCH-5521",
+        "text": "Cobalt Cloud Hosting\nInvoice CCH-5521\nIssued 2026-10-10, due 2026-10-31\nVirtual servers, October, 3 at 60.00 EUR\nSubtotal 180.00 EUR\nVAT 20%: 36.00 EUR\nTotal 216.00 EUR",
+        "broken": null,
+        "expected_status": "verified"
+      },
+      {
+        "id": "doc-006",
+        "supplier": "Marsh & Reed Legal",
+        "title": "Invoice MRL-3302",
+        "text": "Marsh & Reed Legal\nInvoice MRL-3302\nIssued 2026-10-12, due 2026-11-11\nContract review, 4 hours at 210.00 EUR\nSubtotal 840.00 EUR\nVAT 20%: 168.00 EUR\nTotal 1,008.00 EUR",
+        "broken": null,
+        "expected_status": "verified"
+      }
+    ]
+  },
+  "results": {
+    "documents": [
+      {
+        "id": "doc-001",
+        "status": "verified",
+        "expected_status": "verified",
+        "exact": true,
+        "calls": 1,
+        "latency_ms": 2310,
+        "cost": "0.0003",
+        "fields": [
+          {
+            "name": "invoice_number",
+            "expected": "HP-2041",
+            "extracted": "HP-2041",
+            "match": true
+          },
+          {
+            "name": "vendor_name",
+            "expected": "Harbourside Paper Co.",
+            "extracted": "Harbourside Paper Co.",
+            "match": true
+          },
+          {
+            "name": "issue_date",
+            "expected": "2026-10-02",
+            "extracted": "2026-10-02",
+            "match": true
+          },
+          {
+            "name": "due_date",
+            "expected": "2026-11-01",
+            "extracted": "2026-11-01",
+            "match": true
+          },
+          {
+            "name": "currency",
+            "expected": "EUR",
+            "extracted": "EUR",
+            "match": true
+          },
+          {
+            "name": "subtotal",
+            "expected": "740.00",
+            "extracted": "740.00",
+            "match": true
+          },
+          {
+            "name": "tax",
+            "expected": "148.00",
+            "extracted": "148.00",
+            "match": true
+          },
+          {
+            "name": "total",
+            "expected": "888.00",
+            "extracted": "888.00",
+            "match": true
+          },
+          {
+            "name": "line_items",
+            "expected": "1 item",
+            "extracted": "1 item",
+            "match": true
+          }
+        ]
+      },
+      {
+        "id": "doc-003",
+        "status": "rejected",
+        "expected_status": "rejected",
+        "exact": true,
+        "calls": 1,
+        "latency_ms": 2475,
+        "cost": "0.0003",
+        "fields": [
+          {
+            "name": "invoice_number",
+            "expected": "NOF-118",
+            "extracted": "NOF-118",
+            "match": true
+          },
+          {
+            "name": "vendor_name",
+            "expected": "Northbank Office Furniture",
+            "extracted": "Northbank Office Furniture",
+            "match": true
+          },
+          {
+            "name": "issue_date",
+            "expected": "2026-10-07",
+            "extracted": "2026-10-07",
+            "match": true
+          },
+          {
+            "name": "due_date",
+            "expected": "2026-11-06",
+            "extracted": "2026-11-06",
+            "match": true
+          },
+          {
+            "name": "currency",
+            "expected": "EUR",
+            "extracted": "EUR",
+            "match": true
+          },
+          {
+            "name": "subtotal",
+            "expected": "870.00",
+            "extracted": "870.00",
+            "match": true
+          },
+          {
+            "name": "tax",
+            "expected": "174.00",
+            "extracted": "174.00",
+            "match": true
+          },
+          {
+            "name": "total",
+            "expected": "1174.00",
+            "extracted": "1174.00",
+            "match": true
+          },
+          {
+            "name": "line_items",
+            "expected": "1 item",
+            "extracted": "1 item",
+            "match": true
+          }
+        ]
+      },
+      {
+        "id": "doc-004",
+        "status": "needs_review",
+        "expected_status": "needs_review",
+        "exact": false,
+        "calls": 1,
+        "latency_ms": 2198,
+        "cost": "0.0003",
+        "fields": [
+          {
+            "name": "invoice_number",
+            "expected": "LC-0907",
+            "extracted": "LC-0907",
+            "match": true
+          },
+          {
+            "name": "vendor_name",
+            "expected": "Lindqvist Catering",
+            "extracted": "Lindqvist Catering",
+            "match": true
+          },
+          {
+            "name": "issue_date",
+            "expected": "2026-10-09",
+            "extracted": "2026-10-09",
+            "match": true
+          },
+          {
+            "name": "due_date",
+            "expected": null,
+            "extracted": "2026-10-09",
+            "match": false
+          },
+          {
+            "name": "currency",
+            "expected": "EUR",
+            "extracted": "EUR",
+            "match": true
+          },
+          {
+            "name": "subtotal",
+            "expected": "420.00",
+            "extracted": "420.00",
+            "match": true
+          },
+          {
+            "name": "tax",
+            "expected": "84.00",
+            "extracted": "84.00",
+            "match": true
+          },
+          {
+            "name": "total",
+            "expected": "504.00",
+            "extracted": "504.00",
+            "match": true
+          },
+          {
+            "name": "line_items",
+            "expected": "1 item",
+            "extracted": "1 item",
+            "match": true
+          }
+        ]
+      },
+      {
+        "id": "doc-002",
+        "status": "pending",
+        "expected_status": "verified",
+        "exact": false,
+        "calls": 0,
+        "latency_ms": null,
+        "cost": null,
+        "fields": []
+      },
+      {
+        "id": "doc-005",
+        "status": "pending",
+        "expected_status": "verified",
+        "exact": false,
+        "calls": 0,
+        "latency_ms": null,
+        "cost": null,
+        "fields": []
+      },
+      {
+        "id": "doc-006",
+        "status": "pending",
+        "expected_status": "verified",
+        "exact": false,
+        "calls": 0,
+        "latency_ms": null,
+        "cost": null,
+        "fields": []
+      }
+    ],
+    "calls_run": 4,
+    "calls_session": 4,
+    "cost_run": "0.0012",
+    "exact": 2,
+    "processed": 3
+  }
+}

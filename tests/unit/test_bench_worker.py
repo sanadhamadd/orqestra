@@ -7,6 +7,9 @@
 and wired to the canned transport for a dry run. No test makes a live call."""
 
 import json
+import threading
+import time
+import uuid
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -24,8 +27,12 @@ from benchmarks.live import (
     create_budget_file,
 )
 from benchmarks.run import BENCH_WORKER_SETTINGS
+from orqestra.domain.jobs import JsonValue
 from orqestra.providers import stdlib_transport
+from orqestra.worker.handlers import CancellationSignal, TaskContext
+from orqestra.worker.runtime import Worker
 from orqestra.worker.settings import WorkerSettings
+from orqestra.workloads.invoice.handler import JOB_KIND
 
 pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("no_network")]
 
@@ -250,3 +257,175 @@ def test_the_mix_workload_is_never_paced(tmp_path: Path) -> None:
             call_timeout=benchmarks.worker.parse_duration("PT0.1S"),
             pace=benchmarks.ratelimit.RateLimiter(tmp_path / "pace", 10.0),
         )
+
+
+# --- the dashboard's slow motion: --invoice-delay --------------------------------------------
+
+
+@pytest.mark.usefixtures("bench_settings")
+@pytest.mark.parametrize("delay", ["-0.1", "nan", "inf", "1.5"])
+def test_an_invoice_delay_out_of_range_is_refused(
+    capsys: pytest.CaptureFixture[str], delay: str
+) -> None:
+    assert benchmarks.worker.main(["--invoice-delay", delay]) == 1
+    assert "--invoice-delay must be between 0 and 1" in _error(capsys)
+
+
+@pytest.mark.usefixtures("bench_settings")
+def test_an_invoice_delay_applies_to_the_mix_only(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    budget = create_budget_file(tmp_path / "budget")
+    assert benchmarks.worker.main(_extract_dry(budget, "--invoice-delay", "0.2")) == 1
+    assert "applies only to --workload mix" in _error(capsys)
+
+
+@pytest.mark.usefixtures("bench_settings")
+@pytest.mark.parametrize("delay", ["0", "0.2", "1"])
+def test_an_invoice_delay_in_range_gets_as_far_as_the_database_url(
+    capsys: pytest.CaptureFixture[str], delay: str
+) -> None:
+    assert benchmarks.worker.main(["--invoice-delay", delay]) == 1
+    assert "ORQESTRA_DATABASE_URL is not set" in _error(capsys)
+
+
+def _built(delay: float) -> Worker:
+    return benchmarks.worker.build_worker(
+        "postgresql:///never-connected",
+        WorkerSettings(_env_file=None),
+        cap=16,
+        call_timeout=benchmarks.worker.parse_duration("PT0.1S"),
+        invoice_delay=delay,
+    )
+
+
+def _handler_name(worker: Worker) -> str:
+    return str(worker._registry[JOB_KIND].__qualname__)
+
+
+@pytest.mark.usefixtures("bench_settings")
+def test_no_invoice_delay_builds_the_plain_worker_and_handler() -> None:
+    worker = _built(0.0)
+    assert type(worker) is Worker  # not the slow-motion subclass
+    assert _handler_name(worker).startswith("invoice_verification_handler.")
+
+
+@pytest.mark.usefixtures("bench_settings")
+def test_an_invoice_delay_slows_the_handler_and_its_stop_ends_the_wait() -> None:
+    worker = _built(0.2)
+    assert isinstance(worker, benchmarks.worker._SlowMotionWorker)
+    assert _handler_name(worker) == "slowed.<locals>.run"
+    assert worker._stopping.requested is False
+    worker.request_stop()
+    assert worker._stopping.requested is True
+
+
+@pytest.mark.usefixtures("bench_settings")
+def test_the_extract_workload_is_never_slowed() -> None:
+    with pytest.raises(ValueError, match="only the mix workload"):
+        benchmarks.worker.build_worker(
+            "postgresql:///never-connected",
+            WorkerSettings(_env_file=None),
+            cap=16,
+            call_timeout=benchmarks.worker.parse_duration("PT0.1S"),
+            workload=benchmarks.worker.WorkloadName.EXTRACT,
+            invoice_delay=0.2,
+        )
+
+
+class _Inner:
+    """A handler that records when it was called and whether cancellation was set."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[float, bool]] = []
+
+    def __call__(self, context: TaskContext, payload: JsonValue) -> JsonValue:
+        self.calls.append((time.monotonic(), context.cancellation.is_set()))
+        return payload
+
+
+def _context(event: threading.Event) -> TaskContext:
+    return TaskContext(uuid.uuid4(), uuid.uuid4(), 1, JOB_KIND, CancellationSignal(event))
+
+
+def _batch(items: int) -> JsonValue:
+    return {"offset": 0, "items": [{"n": n} for n in range(items)]}
+
+
+def _timed(handler: Any, context: TaskContext, payload: JsonValue) -> float:
+    began = time.monotonic()
+    handler(context, payload)
+    return time.monotonic() - began
+
+
+def test_slowed_waits_its_delay_per_invoice_then_calls_the_handler() -> None:
+    inner = _Inner()
+    slowed = benchmarks.worker.slowed(inner, 0.01, benchmarks.worker.StopFlag())
+    took = _timed(slowed, _context(threading.Event()), _batch(20))
+    assert took >= 0.2
+    assert took < 2.0  # a bound on scheduling, not an expectation
+    assert len(inner.calls) == 1
+
+
+def test_slowed_ends_its_wait_at_once_on_cancellation() -> None:
+    inner = _Inner()
+    cancelled = threading.Event()
+    stopping = benchmarks.worker.StopFlag()
+    slowed = benchmarks.worker.slowed(inner, 1.0, stopping)  # 20 s if not interrupted
+    threading.Timer(0.1, cancelled.set).start()
+    took = _timed(slowed, _context(cancelled), _batch(20))
+    assert took < 0.1 + 0.5
+    assert inner.calls[0][1] is True  # the handler sees the cancellation and handles it
+
+
+def test_slowed_ends_its_wait_at_once_on_a_stop() -> None:
+    inner = _Inner()
+    stopping = benchmarks.worker.StopFlag()
+    slowed = benchmarks.worker.slowed(inner, 1.0, stopping)
+
+    def stop() -> None:
+        stopping.requested = True
+
+    threading.Timer(0.1, stop).start()
+    took = _timed(slowed, _context(threading.Event()), _batch(20))
+    assert took < 0.1 + 0.5
+    assert inner.calls[0][1] is False  # not cancelled: the task finishes at full speed
+
+
+def test_slowed_passes_a_payload_that_is_not_a_batch_straight_through() -> None:
+    inner = _Inner()
+    slowed = benchmarks.worker.slowed(inner, 1.0, benchmarks.worker.StopFlag())
+    assert _timed(slowed, _context(threading.Event()), {"message": "not a batch"}) < 0.5
+    assert len(inner.calls) == 1
+
+
+@pytest.mark.usefixtures("bench_settings")
+@pytest.mark.parametrize(("delay", "labelled"), [("0", False), ("0.2", True)])
+def test_a_slowed_worker_says_so_in_its_log(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    delay: str,
+    labelled: bool,
+) -> None:
+    monkeypatch.setenv("ORQESTRA_DATABASE_URL", "postgresql:///never-connected")
+    monkeypatch.setattr(benchmarks.worker, "run_until_signalled", lambda worker: None)
+    assert benchmarks.worker.main(["--invoice-delay", delay]) == 0
+    assert ('"event": "slow_motion"' in capsys.readouterr().err) is labelled
+
+
+@pytest.mark.usefixtures("bench_settings")
+def test_a_stop_request_sets_a_lock_free_flag_and_ends_a_running_wait_within_a_step() -> None:
+    # request_stop runs inside the signal handler, which must take no lock (DEC-049). The
+    # flag is one plain slot: no Event, no Condition, nothing that can block.
+    worker = _built(1.0)
+    assert isinstance(worker, benchmarks.worker._SlowMotionWorker)
+    stopping = worker._stopping
+    assert type(stopping) is benchmarks.worker.StopFlag
+    assert benchmarks.worker.StopFlag.__slots__ == ("requested",)
+    inner = _Inner()
+    slowed = benchmarks.worker.slowed(inner, 1.0, stopping)  # 20 s if not interrupted
+    threading.Timer(0.1, worker.request_stop).start()
+    took = _timed(slowed, _context(threading.Event()), _batch(20))
+    assert stopping.requested is True
+    assert took < 0.1 + benchmarks.worker.DELAY_STEP + 0.3  # within a step of the stop
+    assert inner.calls[0][1] is False  # not cancelled: the task finishes at full speed

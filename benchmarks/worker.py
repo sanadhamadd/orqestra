@@ -52,12 +52,16 @@ usage handoffs fit in the execution timeout, and exits 1 if they do not.
 import argparse
 import functools
 import json
+import logging
+import math
 import os
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from datetime import timedelta
 from enum import StrEnum
 from pathlib import Path
+from typing import Any
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -77,8 +81,9 @@ from benchmarks.provider import SeparatorReader
 from orqestra.calls.provider import Provider
 from orqestra.calls.recording import ProviderCallRecorder
 from orqestra.calls.routing import RouteOption
+from orqestra.domain.jobs import JsonValue
 from orqestra.logging import configure_logging
-from orqestra.worker.handlers import Handler, HandlerRegistry
+from orqestra.worker.handlers import Handler, HandlerRegistry, TaskContext
 from orqestra.worker.runtime import Worker, connect_supervisor
 from orqestra.worker.settings import WorkerSettings
 from orqestra.worker.shutdown import run_until_signalled
@@ -92,6 +97,9 @@ PROVIDER = "bench-double"
 PROMPT_VERSION = "bench-v1"
 DEFAULT_CAP = 16
 DEFAULT_CALL_TIMEOUT = "PT0.1S"
+INVOICE_DELAY_MAX = 1.0  # seconds per invoice: the dashboard uses 0.2
+DELAY_STEP = 0.1  # the slow-motion wait checks cancellation and stopping this often
+logger = logging.getLogger("benchmarks.worker")
 
 
 class WorkloadName(StrEnum):
@@ -165,6 +173,13 @@ def _parser() -> argparse.ArgumentParser:
         type=Path,
         help="extract: the cell's shared pace file, created on first use",
     )
+    parser.add_argument(
+        "--invoice-delay",
+        type=float,
+        default=0.0,
+        help="mix: seconds each invoice waits before it is verified, for the dashboard's slow "
+        f"motion (0 to {INVOICE_DELAY_MAX:g}; default 0, no wait)",
+    )
     return parser
 
 
@@ -229,6 +244,71 @@ def rate_limit_refusal(
     return None
 
 
+def invoice_delay_refusal(workload: WorkloadName, delay: float) -> str | None:
+    """Why ``--invoice-delay`` may not run, or ``None``."""
+    if not math.isfinite(delay) or not 0 <= delay <= INVOICE_DELAY_MAX:
+        return f"--invoice-delay must be between 0 and {INVOICE_DELAY_MAX:g} seconds"
+    if delay > 0 and workload is not WorkloadName.MIX:
+        return "--invoice-delay applies only to --workload mix"
+    return None
+
+
+class StopFlag:
+    """A stop request the slow-motion wait reads, set without taking any lock.
+
+    ``request_stop`` runs inside the signal handler, which must take no lock (DEC-049,
+    ``orqestra.worker.shutdown``): a ``threading.Event`` would take its condition's lock
+    when set. One attribute assignment takes none, and the wait reads the flag at least
+    every ``DELAY_STEP`` seconds.
+    """
+
+    __slots__ = ("requested",)
+
+    def __init__(self) -> None:
+        self.requested = False
+
+
+def slowed(handler: Handler, delay: float, stopping: StopFlag) -> Handler:
+    """``handler``, after a wait of ``delay`` seconds per invoice of a batch payload.
+
+    The dashboard's slow motion: the wait runs on the handler thread, inside the attempt,
+    while the supervisor keeps renewing the lease. It is checked every ``DELAY_STEP``
+    seconds and ends at once when the task's cancellation is observed (the unchanged
+    handler then raises ``HandlerCancelled``) or the worker is asked to stop (the task
+    then finishes at full speed within the drain, DEC-049). A payload that is not a batch
+    is passed straight through, so the handler still judges it.
+    """
+
+    def run(context: TaskContext, payload: JsonValue) -> JsonValue:
+        items = payload.get("items") if isinstance(payload, dict) else None
+        if isinstance(items, list):
+            deadline = time.monotonic() + delay * len(items)
+            while not stopping.requested:
+                left = deadline - time.monotonic()
+                if left <= 0 or context.cancellation.wait(min(DELAY_STEP, left)):
+                    break
+        return handler(context, payload)
+
+    return run
+
+
+class _SlowMotionWorker(Worker):
+    """A worker whose stop request also ends its handler's slow-motion wait.
+
+    Handlers are not told about shutdown (DEC-049), so this is how ``slowed`` learns of
+    one: ``stop_on_signal`` calls ``request_stop``, which sets ``stopping`` first. Like
+    ``Worker.request_stop`` it takes no lock: it only assigns the flag.
+    """
+
+    def __init__(self, *, stopping: StopFlag, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._stopping = stopping
+
+    def request_stop(self) -> None:
+        self._stopping.requested = True
+        super().request_stop()
+
+
 def attempt_time(settings: WorkerSettings, call_timeout: timedelta) -> extract.AttemptTime:
     """What one attempt's calls may use: the execution timeout less the fence margin and
     one handoff bound (the claim), each call its timeout and two handoffs (DEC-073)."""
@@ -253,6 +333,7 @@ def build_worker(
     documents: int | None = None,
     seed: int | None = None,
     pace: ratelimit.RateLimiter | None = None,
+    invoice_delay: float = 0.0,
 ) -> Worker:
     """A worker running one job kind, its provider behind a ``UsageSink``.
 
@@ -261,8 +342,13 @@ def build_worker(
     ``budget_file``; the wiring is appended to ``wiring`` when given, so the caller
     can read a dry run's request count. The ``extract`` workload runs only
     ``invoice_extraction`` on OpenRouter (``workload_refusal`` has been checked), with
-    the per-document retry and, given ``pace``, the cell's shared pace.
+    the per-document retry and, given ``pace``, the cell's shared pace. With an
+    ``invoice_delay`` above 0 (the mix only), the handler is ``slowed`` and the worker can
+    end that wait on a stop; at 0, the default, both are exactly as without the option.
     """
+    if invoice_delay and workload is not WorkloadName.MIX:
+        msg = "only the mix workload is slowed"
+        raise ValueError(msg)
     if workload is WorkloadName.EXTRACT:
         return _extract_worker(
             url,
@@ -309,10 +395,20 @@ def build_worker(
         max_provider_calls_per_attempt=cap,
         recorder=recorder,
     )
-    return Worker(
-        registry=HandlerRegistry({JOB_KIND: handler}),
+    connect = functools.partial(connect_supervisor, url, settings)
+    if invoice_delay <= 0:
+        return Worker(
+            registry=HandlerRegistry({JOB_KIND: handler}),
+            settings=settings,
+            connect=connect,
+            usage=sink,
+        )
+    stopping = StopFlag()
+    return _SlowMotionWorker(
+        stopping=stopping,
+        registry=HandlerRegistry({JOB_KIND: slowed(handler, invoice_delay, stopping)}),
         settings=settings,
-        connect=functools.partial(connect_supervisor, url, settings),
+        connect=connect,
         usage=sink,
     )
 
@@ -381,6 +477,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         provider_refusal(choice, args.budget_file, os.environ)
         or workload_refusal(args.workload, choice, args.documents, args.seed)
         or rate_limit_refusal(args.workload, args.rate_limit_per_s, args.rate_limit_file)
+        or invoice_delay_refusal(args.workload, args.invoice_delay)
     )
     if refusal is not None:
         return _refuse(refusal)
@@ -416,7 +513,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         pace=None
         if args.rate_limit_file is None
         else ratelimit.RateLimiter(args.rate_limit_file, args.rate_limit_per_s),
+        invoice_delay=args.invoice_delay,
     )
+    if args.invoice_delay > 0:
+        logger.info(
+            f"slow_motion: each invoice waits {args.invoice_delay:g} s before it is verified",
+            extra={"event": "slow_motion"},
+        )
     run_until_signalled(worker)  # until a signal stops it, or the process ends
     for wired in wiring:
         line = canned_requests_line(wired.canned)

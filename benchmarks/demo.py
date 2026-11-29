@@ -437,7 +437,8 @@ class VictimWatch:
         ]
 
 
-def _condensed(document: Mapping[str, Any], names: Sequence[str]) -> dict[str, Any]:
+def condensed(document: Mapping[str, Any], names: Sequence[str]) -> dict[str, Any]:
+    """The ``names`` of a CLI document, in order; shared with ``benchmarks.dashboard``."""
     return {name: document.get(name) for name in names}
 
 
@@ -456,8 +457,8 @@ def run_demo(
     """Run the demonstration against the empty schema ``url``; write and return its record."""
     run_id = run_id or uuid.uuid4().hex[:12]
     raw_dir.mkdir(parents=True, exist_ok=True)
-    checks: list[Check] = [_migrate(url, raw_dir, emit)]
-    prepared = _demo_tasks(config, raw_dir, emit)
+    checks: list[Check] = [migrate(url, raw_dir, emit)]
+    prepared = demo_tasks(config, raw_dir, emit)
     job_id, submit_seconds, submitted = _submit_twice(
         url, config, prepared.task_file, raw_dir, emit
     )
@@ -506,8 +507,11 @@ _SUMMARY_KEYS = (
 )
 
 
-def _migrate(url: str, raw_dir: Path, emit: Emit) -> Check:
-    """Run ``orqestra migrate``; its check, or ``DemoAbortedError`` if it failed."""
+def migrate(url: str, raw_dir: Path, emit: Emit) -> Check:
+    """Run ``orqestra migrate``; its check, or ``DemoAbortedError`` if it failed.
+
+    Shared with ``benchmarks.dashboard``, which reports the error rather than raising it.
+    """
     migrated = cli(url, ["migrate"], raw_dir, "migrate")
     ok = migrated.returncode == 0 and migrated.document.get("status") == "ok"
     check = _check("migrated", ok, {"exit": migrated.returncode})
@@ -519,7 +523,7 @@ def _migrate(url: str, raw_dir: Path, emit: Emit) -> Check:
 
 
 @dataclass(frozen=True, slots=True)
-class _DemoTasks:
+class DemoTasks:
     """The demo's job: its tasks, the oracle's expected outcome and the call bound."""
 
     tasks: list[dict[str, Any]]
@@ -528,8 +532,11 @@ class _DemoTasks:
     task_file: Path
 
 
-def _demo_tasks(config: DemoConfig, raw_dir: Path, emit: Emit) -> _DemoTasks:
-    """Generate the invoices, build and write the tasks, and say what is expected."""
+def demo_tasks(config: DemoConfig, raw_dir: Path, emit: Emit) -> DemoTasks:
+    """Generate the invoices, build and write the tasks, and say what is expected.
+
+    Shared with ``benchmarks.dashboard``.
+    """
     invoices = generate_invoices(config.invoices, config.seed)
     tasks = build_tasks(invoices, config.batch, MAX_ATTEMPTS)
     expected = expected_outcome(invoices, config.batch, DEFAULT_CAP)
@@ -543,7 +550,7 @@ def _demo_tasks(config: DemoConfig, raw_dir: Path, emit: Emit) -> _DemoTasks:
     )
     emit("expected", expected_text(expected))
     emit("bound", f"at most {bound} provider calls: cap {DEFAULT_CAP} x sum of max_attempts")
-    return _DemoTasks(tasks, expected, bound, task_file)
+    return DemoTasks(tasks, expected, bound, task_file)
 
 
 def _submit_twice(
@@ -739,7 +746,7 @@ def _demo_reports(
         f"{status_doc.get('job_status')}, tasks {json.dumps(status_doc.get('task_counts'))}; "
         f"attempts {json.dumps(failures['attempts_by_state'], sort_keys=True)}",
     )
-    emit("summary", json.dumps(_condensed(summary_doc, _SUMMARY_KEYS)))
+    emit("summary", json.dumps(condensed(summary_doc, _SUMMARY_KEYS)))
     budget = usage_doc.get("budget") or {}
     emit(
         "usage",
@@ -759,7 +766,7 @@ def _demo_gate(
     conn: psycopg.Connection[Any],
     job_id: uuid.UUID,
     config: DemoConfig,
-    prepared: _DemoTasks,
+    prepared: DemoTasks,
     run: _DemoRun,
     reports: _Reports,
     checks: list[Check],
@@ -790,7 +797,7 @@ def _demo_record(
     run_id: str,
     config: DemoConfig,
     worker_settings: Mapping[str, str],
-    prepared: _DemoTasks,
+    prepared: DemoTasks,
     run: _DemoRun,
     reports: _Reports,
     gate: list[Check],
@@ -844,8 +851,8 @@ def _demo_record(
             "idempotency_key": config.idempotency_key,
             "call_bound": prepared.bound,
             "cli": {
-                "status": _condensed(reports.status_doc, ("job_status", "task_counts")),
-                "summary": _condensed(reports.summary_doc, _SUMMARY_KEYS),
+                "status": condensed(reports.status_doc, ("job_status", "task_counts")),
+                "summary": condensed(reports.summary_doc, _SUMMARY_KEYS),
                 "usage": {"finality": reports.usage_doc.get("finality"), "budget": reports.budget},
             },
         },
