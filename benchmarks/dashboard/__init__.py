@@ -26,12 +26,14 @@ from enum import StrEnum
 
 # The workers' timing: the drill tests' shape (lease 12 s, heartbeat 6 s, database bound
 # 3 s), valid under DEC-070: heartbeat 6 + bound 3 + margin 1 < lease 12, and heartbeat
-# 6 >= 2 x bound 3. The execution timeout covers the largest batch at the slow-motion
-# delay (200 invoices x 0.2 s = 40 s) with room to spare, and a stopping worker has 5 s to
-# finish its task at full speed (DEC-049).
+# 6 >= 2 x bound 3. The execution timeout is what the worker's own start-up check needs
+# (``check_provider_call_budget``): its 16 calls, each 0.1 s plus two usage handoffs of
+# three database bounds (2 x 9 s), and the 1 s fence margin, 290.6 s, so PT5M; it also
+# covers the largest batch at the slow-motion delay (200 invoices x 0.2 s = 40 s). A
+# stopping worker has 5 s to finish its task at full speed (DEC-049).
 DASHBOARD_SETTINGS: dict[str, str] = {
     "ORQESTRA_WORKER_LEASE": "PT12S",
-    "ORQESTRA_WORKER_EXECUTION_TIMEOUT": "PT2M",
+    "ORQESTRA_WORKER_EXECUTION_TIMEOUT": "PT5M",
     "ORQESTRA_WORKER_HEARTBEAT_INTERVAL": "PT6S",
     "ORQESTRA_WORKER_DB_OPERATION_TIMEOUT": "PT3S",
     "ORQESTRA_WORKER_LOCK_TIMEOUT": "PT1.5S",

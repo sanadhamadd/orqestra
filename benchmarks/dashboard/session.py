@@ -65,6 +65,7 @@ from typing import Any, cast
 
 import psycopg
 from psycopg import IsolationLevel
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from benchmarks.dashboard import CAPS, DASHBOARD_SETTINGS, HONESTY, INVOICE_DELAY, Provider
 from benchmarks.dashboard.snapshot import (
@@ -143,7 +144,9 @@ TICK = 0.1  # the conductor's period, in seconds
 REPORTS_TIMEOUT = 30.0  # each read-only CLI command of the reports thread
 STATEMENT_TIMEOUT_MS = 2_000  # the conductor's reads
 CLOSE_JOIN = 60.0  # how long close() waits for each thread
+REPORTS_AWAIT = 3 * REPORTS_TIMEOUT + 10.0  # a reset waits this long for a reports run
 PID_FILE = "pids"
+PS_ENVIRONMENT = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "TZ": "UTC"}
 
 # What a worker or a CLI process may inherit: nothing else of this process's environment
 # (a Codespace's GITHUB_TOKEN, a user's secrets) ever reaches one.
@@ -193,12 +196,15 @@ def dashboard_worker_command() -> list[str]:
 def process_identity(pid: int) -> tuple[str, str] | None:
     """``pid``'s start time and command line as ``ps`` shows them, or None if it is gone.
 
-    ``ps -o lstart=`` and ``ps -ww -o args=`` work alike on Linux and macOS.
+    ``ps -o lstart=`` and ``ps -ww -o args=`` work alike on Linux and macOS. ``ps`` runs
+    with ``PS_ENVIRONMENT`` (the C locale, UTC), so a server started later with another
+    locale or time zone reads the same start time for the same process.
     """
     shown = []
     for column in ("lstart=", "args="):
         completed = subprocess.run(  # a fixed command
             ["ps", "-ww", "-o", column, "-p", str(pid)],
+            env=PS_ENVIRONMENT,
             capture_output=True,
             text=True,
             check=False,
@@ -408,14 +414,13 @@ class Rows:
 
 def read_only_connection(url: str) -> Conn:
     """A direct connection whose transactions are read-only by default, each statement
-    bounded by ``STATEMENT_TIMEOUT_MS``."""
+    bounded by ``STATEMENT_TIMEOUT_MS``, keeping ``url``'s own options (the run schema's
+    ``search_path``)."""
+    own = conninfo_to_dict(url).get("options") or ""
+    bounds = f"-c default_transaction_read_only=on -c statement_timeout={STATEMENT_TIMEOUT_MS}"
+    # Added to the URL's own options (its search_path), never in place of them.
     return psycopg.connect(
-        url,
-        autocommit=True,
-        connect_timeout=5,
-        options=(
-            f"-c default_transaction_read_only=on -c statement_timeout={STATEMENT_TIMEOUT_MS}"
-        ),
+        make_conninfo(url, options=f"{own} {bounds}".strip()), autocommit=True, connect_timeout=5
     )
 
 
@@ -572,6 +577,7 @@ def prepare_tasks(invoices: int, batch: int, raw_dir: Path) -> DemoTasks:
 class ReportRequest:
     """What the reports thread needs to read one run's reports."""
 
+    run_id: str  # a result is published only while this run is the session's
     url: str
     job_id: uuid.UUID
     raw_dir: Path
@@ -853,6 +859,8 @@ class Session:
         self._used = False  # the schema has had a run: reset it before the next
         self._reports: Reports | None = None
         self._reports_busy = False
+        self._reports_idle = threading.Event()
+        self._reports_idle.set()
         self._last_now: datetime | None = None
         self._closing = threading.Event()
         self._threads: list[threading.Thread] = []
@@ -878,7 +886,7 @@ class Session:
             refusal = start_refusal(command)
             if refusal is not None:
                 return refusal
-        action = self.snapshot()["actions"][_ACTION_OF[type(command)]]  # type: ignore[literal-required]
+        action = self._actions()[_ACTION_OF[type(command)]]  # type: ignore[literal-required]
         if not action["allowed"]:
             return action["reason"] or "not now"
         self._commands.put(command)
@@ -980,6 +988,8 @@ class Session:
 
     def _launch(self, command: Start) -> Run:
         if self._used:
+            self._run = None  # no reports result of the last run is shown with this one
+            self._await_reports()
             self._reset()
         self._used = True
         run_id = uuid.uuid4().hex[:12]
@@ -1394,10 +1404,11 @@ class Session:
         if run is not None:
             self._end_run(Phase.IDLE, None, report=False)
             shutil.rmtree(run.raw_dir, ignore_errors=True)
+        self._run = None  # from here on, no reports result of that run is shown
         if self._used:
+            self._await_reports()
             self._reset()
         self._used = False
-        self._run = None
         self._reports = None
         self._phase = Phase.IDLE
         self._event(EventKind.RESET, "reset: the run's schema is fresh and its files removed")
@@ -1419,6 +1430,7 @@ class Session:
             self._reports_busy = True
         self._report_jobs.put(
             ReportRequest(
+                run.run_id,
                 self._url,
                 run.job_id,
                 run.raw_dir,
@@ -1431,19 +1443,46 @@ class Session:
             )
         )
 
+    def _await_reports(self) -> None:
+        """Before a schema is reset: drop queued reports runs and wait for the one in
+        progress, so no CLI process still reads the schema the callback drops."""
+        closing = False
+        while True:
+            try:
+                job = self._report_jobs.get_nowait()
+            except queue.Empty:
+                break
+            closing = closing or job is None
+        if closing:
+            self._report_jobs.put(None)
+        if not self._reports_idle.wait(REPORTS_AWAIT):
+            logger.warning("a reports run outlived %s s before a reset", REPORTS_AWAIT)
+        with self._lock:
+            self._reports_busy = False
+
+    def _current(self, run_id: str) -> bool:
+        run = self._run
+        return run is not None and run.run_id == run_id
+
     def _report(self) -> None:
         while True:
             job = self._report_jobs.get()
             if job is None:
                 return
+            self._reports_idle.clear()
             try:
                 reports = self._parts.reports(job)
             except Exception as exc:
                 logger.exception("dashboard reports error")
-                self._event(EventKind.REPORTS, f"the reports could not be read: {_first(exc)}")
+                if self._current(job.run_id):
+                    self._event(EventKind.REPORTS, f"the reports could not be read: {_first(exc)}")
                 with self._lock:
                     self._reports_busy = False
                 continue
+            finally:
+                self._reports_idle.set()
+            if not self._current(job.run_id):
+                continue  # a reset or a new run since: never shown with another run
             with self._lock:
                 self._reports = reports
                 self._reports_busy = False
@@ -1482,8 +1521,11 @@ class Session:
         try:
             validate_snapshot(snapshot)
         except ValueError:
+            # A bug: the page keeps the last good snapshot, marked failed. The conductor
+            # goes on as before, so Stop, Reset and the time limit still end the run.
             logger.exception("dashboard snapshot breaks the contract")
-            self._phase = Phase.FAILED
+            with self._lock:
+                self._published = {**self._published, "phase": Phase.FAILED}
             return
         with self._lock:
             self._published = snapshot

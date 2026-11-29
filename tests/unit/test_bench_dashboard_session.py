@@ -18,10 +18,12 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
+import psycopg
 import pytest
+from psycopg.conninfo import conninfo_to_dict
 
 import benchmarks.dashboard.session as session_module
-from benchmarks.dashboard import CAPS, INVOICE_DELAY
+from benchmarks.dashboard import CAPS, DASHBOARD_SETTINGS, INVOICE_DELAY
 from benchmarks.dashboard.session import (
     AddWorker,
     AttemptRow,
@@ -58,9 +60,11 @@ from benchmarks.dashboard.snapshot import (
 )
 from benchmarks.demo import CliResult, VictimWatch, cli
 from benchmarks.drills import FreezeDrill, KillDrill, Poll, Victim
-from benchmarks.run import ORQESTRA
+from benchmarks.run import ORQESTRA, bench_settings
+from benchmarks.worker import parse_duration
 from orqestra.domain.jobs import JobProgress, derive_job_status
 from orqestra.domain.states import TaskState
+from orqestra.worker.usage import check_provider_call_budget
 
 pytestmark = pytest.mark.unit
 
@@ -98,6 +102,7 @@ class World:
     stop_raises: bool = False
     cut_seconds: float = 0.0
     reports_threads: list[str] = field(default_factory=list)
+    reports_gate: threading.Event | None = None
     reports_checks: list[bool] = field(default_factory=list)
     fleet: "FakeFleet | None" = None
     proxy: "FakeProxy | None" = None
@@ -265,6 +270,10 @@ def _submit(world: World) -> Callable[..., CliResult]:
 def _reports(world: World) -> Callable[[ReportRequest], Reports]:
     def read(request: ReportRequest) -> Reports:
         world.reports_threads.append(threading.current_thread().name)
+        if world.reports_gate is not None:
+            world.log.append("reports.begin")
+            assert world.reports_gate.wait(10.0)
+            world.log.append("reports.end")
         world.reports_checks.append(request.with_checks)
         checks: list[OracleCheck] = (
             [{"name": "no_lost_tasks", "passed": True}] if request.with_checks else []
@@ -788,3 +797,98 @@ def test_the_conductor_issues_only_select_statements() -> None:
             query,
             re.IGNORECASE,
         ), name
+
+
+def test_a_reset_waits_for_a_reports_run_and_never_shows_its_result(tmp_path: Path) -> None:
+    gate = threading.Event()
+    world = World(reports_gate=gate)
+    session = _session(tmp_path, world)
+    session.open()
+    try:
+        assert session.request(Start(invoices=100, batch=25, workers=2)) is None
+        _wait(lambda: session.snapshot()["phase"] == Phase.RUNNING)
+        assert session.request(RefreshReports()) is None
+        _wait(lambda: "reports.begin" in world.log)
+        assert session.request(Reset()) is None
+        time.sleep(0.3)
+        assert "reset" not in world.log  # the CLI still reads the schema
+        gate.set()
+        _wait(lambda: "reset" in world.log)
+        _wait(lambda: session.snapshot()["phase"] == Phase.IDLE)
+        time.sleep(0.2)
+    finally:
+        session.close()
+    assert world.log.index("reports.end") < world.log.index("reset")
+    assert session.snapshot()["reports"] is None  # the old run's result is never shown
+    assert EventKind.REPORTS not in _kinds(session)
+
+
+def test_ps_reads_a_start_time_in_one_locale_and_time_zone(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[dict[str, str]] = []
+
+    def run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append(kwargs["env"])
+        return subprocess.CompletedProcess(command, 0, "x\n", "")
+
+    monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
+    monkeypatch.setenv("TZ", "Europe/Berlin")
+    monkeypatch.setattr(subprocess, "run", run)
+    assert process_identity(1) == ("x", "x")
+    assert seen
+    assert all(env["LC_ALL"] == "C" and env["TZ"] == "UTC" for env in seen)
+
+
+def test_a_snapshot_that_breaks_the_contract_leaves_the_run_controlled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = World()
+    session = _with_a_freeze(tmp_path, world)
+
+    def broken(snapshot: object) -> None:
+        raise ValueError("snapshot.tiles: a bug")
+
+    monkeypatch.setattr(session_module, "validate_snapshot", broken)
+    session.tick()
+    assert session.snapshot()["phase"] == Phase.FAILED  # shown, the last good snapshot kept
+    world.clock += CAPS.run_seconds_max  # the time limit still fires
+    session.tick()
+    assert world.log == ORDER
+
+
+def test_stop_is_honoured_after_a_snapshot_breaks_the_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = World()
+    session = _with_a_freeze(tmp_path, world)
+    monkeypatch.setattr(
+        session_module, "validate_snapshot", lambda s: (_ for _ in ()).throw(ValueError("bug"))
+    )
+    session.tick()
+    assert session.request(Stop()) is None
+    session.tick()
+    assert world.log == ORDER
+
+
+def test_the_read_only_connection_keeps_the_urls_search_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[str] = []
+    monkeypatch.setattr(psycopg, "connect", lambda conninfo, **kwargs: seen.append(conninfo))
+    session_module.read_only_connection("dbname=orqestra_test options='-c search_path=orq_test_x'")
+    options = conninfo_to_dict(seen[0])["options"]
+    assert options == (
+        "-c search_path=orq_test_x -c default_transaction_read_only=on -c statement_timeout=2000"
+    )
+
+
+def test_a_dashboard_worker_passes_its_own_start_up_budget_check() -> None:
+    # The worker refuses to start (exit 1) unless its calls and their usage handoffs fit in
+    # the execution timeout; these are the dashboard's own command and settings.
+    command = dashboard_worker_command()
+    cap = int(command[command.index("--cap") + 1])
+    call_timeout = parse_duration(command[command.index("--call-timeout") + 1])
+    check_provider_call_budget(
+        bench_settings(DASHBOARD_SETTINGS),
+        max_provider_calls_per_attempt=cap,
+        provider_call_timeout=call_timeout,
+    )
