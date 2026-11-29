@@ -1,0 +1,520 @@
+{
+  "version": 1,
+  "run_id": "f3a91c07",
+  "phase": "running",
+  "db_now": "2026-11-29T10:00:30.000000+00:00",
+  "job": {
+    "id": "6c0b7a2e-58f1-4d4b-9a3e-1f2d3c4b5a69",
+    "status": "running",
+    "counts": {
+      "queued": 15,
+      "running": 3,
+      "succeeded": 20,
+      "failed": 1,
+      "cancelled": 1
+    },
+    "tasks": 40,
+    "invoices": 1000,
+    "batch": 25
+  },
+  "tiles": [
+    {
+      "key": "batch-0",
+      "index": 0,
+      "state": "succeeded",
+      "generation": 1,
+      "worker": null
+    },
+    {
+      "key": "batch-1",
+      "index": 1,
+      "state": "succeeded",
+      "generation": 1,
+      "worker": null
+    },
+    {
+      "key": "batch-2",
+      "index": 2,
+      "state": "succeeded",
+      "generation": 1,
+      "worker": null
+    },
+    {
+      "key": "batch-3",
+      "index": 3,
+      "state": "succeeded",
+      "generation": 1,
+      "worker": null
+    },
+    {
+      "key": "batch-4",
+      "index": 4,
+      "state": "succeeded",
+      "generation": 1,
+      "worker": null
+    },
+    {
+      "key": "batch-5",
+      "index": 5,
+      "state": "succeeded",
+      "generation": 1,
+      "worker": null
+    },
+    {
+      "key": "batch-6",
+      "index": 6,
+      "state": "succeeded",
+      "generation": 1,
+      "worker": null
+    },
+    {
+      "key": "batch-7",
+      "index": 7,
+      "state": "running",
+      "generation": 2,
+      "worker": 2
+    },
+    {
+      "key": "batch-8",
+      "index": 8,
+      "state": "succeeded",
+      "generation": 1,
+      "worker": null
+    },
+    {
+      "key": "batch-9",
+      "index": 9,
+      "state": "succeeded",
+      "generation": 1,
+      "worker": null
+    },
+    {
+      "key": "batch-10",
+      "index": 10,
+      "state": "succeeded",
+      "generation": 1,
+      "worker": null
+    },
+    {
+      "key": "batch-11",
+      "index": 11,
+      "state": "succeeded",
+      "generation": 1,
+      "worker": null
+    },
+    {
+      "key": "batch-12",
+      "index": 12,
+      "state": "requeued",
+      "generation": 1,
+      "worker": null
+    },
+    {
+      "key": "batch-13",
+      "index": 13,
+      "state": "succeeded",
+      "generation": 1,
+      "worker": null
+    },
+    {
+      "key": "batch-14",
+      "index": 14,
+      "state": "succeeded",
+      "generation": 1,
+      "worker": null
+    },
+    {
+      "key": "batch-15",
+      "index": 15,
+      "state": "succeeded",
+      "generation": 1,
+      "worker": null
+    },
+    {
+      "key": "batch-16",
+      "index": 16,
+      "state": "succeeded",
+      "generation": 1,
+      "worker": null
+    },
+    {
+      "key": "batch-17",
+      "index": 17,
+      "state": "succeeded",
+      "generation": 1,
+      "worker": null
+    },
+    {
+      "key": "batch-18",
+      "index": 18,
+      "state": "succeeded",
+      "generation": 1,
+      "worker": null
+    },
+    {
+      "key": "batch-19",
+      "index": 19,
+      "state": "succeeded",
+      "generation": 1,
+      "worker": null
+    },
+    {
+      "key": "batch-20",
+      "index": 20,
+      "state": "succeeded",
+      "generation": 1,
+      "worker": null
+    },
+    {
+      "key": "batch-21",
+      "index": 21,
+      "state": "succeeded",
+      "generation": 1,
+      "worker": null
+    },
+    {
+      "key": "batch-22",
+      "index": 22,
+      "state": "running",
+      "generation": 1,
+      "worker": 5
+    },
+    {
+      "key": "batch-23",
+      "index": 23,
+      "state": "running",
+      "generation": 1,
+      "worker": 3
+    },
+    {
+      "key": "batch-24",
+      "index": 24,
+      "state": "queued",
+      "generation": 0,
+      "worker": null
+    },
+    {
+      "key": "batch-25",
+      "index": 25,
+      "state": "queued",
+      "generation": 0,
+      "worker": null
+    },
+    {
+      "key": "batch-26",
+      "index": 26,
+      "state": "queued",
+      "generation": 0,
+      "worker": null
+    },
+    {
+      "key": "batch-27",
+      "index": 27,
+      "state": "queued",
+      "generation": 0,
+      "worker": null
+    },
+    {
+      "key": "batch-28",
+      "index": 28,
+      "state": "queued",
+      "generation": 0,
+      "worker": null
+    },
+    {
+      "key": "batch-29",
+      "index": 29,
+      "state": "queued",
+      "generation": 0,
+      "worker": null
+    },
+    {
+      "key": "batch-30",
+      "index": 30,
+      "state": "failed",
+      "generation": 3,
+      "worker": null
+    },
+    {
+      "key": "batch-31",
+      "index": 31,
+      "state": "cancelled",
+      "generation": 1,
+      "worker": null
+    },
+    {
+      "key": "batch-32",
+      "index": 32,
+      "state": "queued",
+      "generation": 0,
+      "worker": null
+    },
+    {
+      "key": "batch-33",
+      "index": 33,
+      "state": "queued",
+      "generation": 0,
+      "worker": null
+    },
+    {
+      "key": "batch-34",
+      "index": 34,
+      "state": "queued",
+      "generation": 0,
+      "worker": null
+    },
+    {
+      "key": "batch-35",
+      "index": 35,
+      "state": "queued",
+      "generation": 0,
+      "worker": null
+    },
+    {
+      "key": "batch-36",
+      "index": 36,
+      "state": "queued",
+      "generation": 0,
+      "worker": null
+    },
+    {
+      "key": "batch-37",
+      "index": 37,
+      "state": "queued",
+      "generation": 0,
+      "worker": null
+    },
+    {
+      "key": "batch-38",
+      "index": 38,
+      "state": "queued",
+      "generation": 0,
+      "worker": null
+    },
+    {
+      "key": "batch-39",
+      "index": 39,
+      "state": "queued",
+      "generation": 0,
+      "worker": null
+    }
+  ],
+  "cards": [
+    {
+      "number": 1,
+      "pid": 41201,
+      "state": "killed",
+      "task_key": null,
+      "attempt": null,
+      "lease": null,
+      "exit_code": -9,
+      "reason": "held task batch-7, generation 1, no call in flight"
+    },
+    {
+      "number": 2,
+      "pid": 41202,
+      "state": "running",
+      "task_key": "batch-7",
+      "attempt": 2,
+      "lease": {
+        "seconds_left": 11.2,
+        "lease_seconds": 12.0
+      },
+      "exit_code": null,
+      "reason": null
+    },
+    {
+      "number": 3,
+      "pid": 41203,
+      "state": "running",
+      "task_key": "batch-23",
+      "attempt": 1,
+      "lease": {
+        "seconds_left": 3.1,
+        "lease_seconds": 12.0
+      },
+      "exit_code": null,
+      "reason": null
+    },
+    {
+      "number": 4,
+      "pid": 41204,
+      "state": "frozen",
+      "task_key": "batch-12",
+      "attempt": 1,
+      "lease": {
+        "seconds_left": 0.0,
+        "lease_seconds": 12.0
+      },
+      "exit_code": null,
+      "reason": "held task batch-12, generation 1 (SIGSTOP for the lease plus 2 s)"
+    },
+    {
+      "number": 5,
+      "pid": 41377,
+      "state": "running",
+      "task_key": "batch-22",
+      "attempt": 1,
+      "lease": {
+        "seconds_left": 9.4,
+        "lease_seconds": 12.0
+      },
+      "exit_code": null,
+      "reason": null
+    }
+  ],
+  "events": [
+    {
+      "id": 1,
+      "at": "2026-11-29T10:00:00.100000+00:00",
+      "kind": "submitted",
+      "text": "job submitted: 1,000 invoices in 40 batches of 25"
+    },
+    {
+      "id": 2,
+      "at": "2026-11-29T10:00:09.810000+00:00",
+      "kind": "paused",
+      "text": "all workers paused 0.012 s to pick a safe victim"
+    },
+    {
+      "id": 3,
+      "at": "2026-11-29T10:00:09.822000+00:00",
+      "kind": "killed",
+      "text": "SIGKILL worker 1 (pid 41201) holding batch-7, generation 1, between two provider calls"
+    },
+    {
+      "id": 4,
+      "at": "2026-11-29T10:00:16.500000+00:00",
+      "kind": "frozen",
+      "text": "SIGSTOP worker 4 (pid 41204) holding batch-12, for 14 s: past its 12 s lease"
+    },
+    {
+      "id": 5,
+      "at": "2026-11-29T10:00:21.050000+00:00",
+      "kind": "lease_expired",
+      "text": "the lease of batch-7, attempt 1, ran out"
+    },
+    {
+      "id": 6,
+      "at": "2026-11-29T10:00:21.910000+00:00",
+      "kind": "revoked",
+      "text": "attempt 1 of batch-7 revoked (lease_expired) by worker 3's recovery sweep"
+    },
+    {
+      "id": 7,
+      "at": "2026-11-29T10:00:22.130000+00:00",
+      "kind": "replaced",
+      "text": "attempt 2 of batch-7 started by worker 2, at generation 2"
+    },
+    {
+      "id": 8,
+      "at": "2026-11-29T10:00:22.160000+00:00",
+      "kind": "restarted",
+      "text": "worker 5 (pid 41377) started in place of worker 1"
+    },
+    {
+      "id": 9,
+      "at": "2026-11-29T10:00:27.800000+00:00",
+      "kind": "lease_expired",
+      "text": "the lease of batch-12, attempt 1, ran out while its worker was frozen"
+    },
+    {
+      "id": 10,
+      "at": "2026-11-29T10:00:28.600000+00:00",
+      "kind": "revoked",
+      "text": "attempt 1 of batch-12 revoked (lease_expired) by worker 2's recovery sweep"
+    }
+  ],
+  "ledger": {
+    "intents": 61,
+    "results": 59
+  },
+  "reports": {
+    "status": {
+      "job_status": "running",
+      "task_counts": {
+        "queued": 15,
+        "running": 3,
+        "succeeded": 20,
+        "failed": 1,
+        "cancelled": 1
+      }
+    },
+    "summary": {
+      "verified": 498,
+      "rejected": 11,
+      "needs_review": 9,
+      "malformed": 0,
+      "provider_assisted_items": 27,
+      "complete": false,
+      "integrity_ok": true
+    },
+    "usage": {
+      "finality": "open",
+      "calls": 59,
+      "verdict": "within",
+      "bound": 640
+    },
+    "checks": [],
+    "refreshed_at": "2026-11-29T10:00:28.500000+00:00"
+  },
+  "actions": {
+    "start": {
+      "allowed": false,
+      "reason": "a run is in progress"
+    },
+    "kill": {
+      "allowed": false,
+      "reason": "a freeze is in progress: one drill at a time"
+    },
+    "freeze": {
+      "allowed": false,
+      "reason": "a freeze is in progress: one drill at a time"
+    },
+    "cut_database": {
+      "allowed": false,
+      "reason": "a freeze is in progress: one drill at a time"
+    },
+    "add_worker": {
+      "allowed": true,
+      "reason": null
+    },
+    "stop": {
+      "allowed": true,
+      "reason": null
+    },
+    "reset": {
+      "allowed": true,
+      "reason": null
+    },
+    "reports": {
+      "allowed": true,
+      "reason": null
+    }
+  },
+  "caps": {
+    "invoices_min": 100,
+    "invoices_max": 3000,
+    "batch_min": 10,
+    "batch_max": 200,
+    "tasks_max": 200,
+    "workers_min": 1,
+    "workers_max": 6,
+    "workers_alive_max": 8,
+    "workers_started_max": 16,
+    "run_seconds_max": 900,
+    "invoices_default": 1000,
+    "batch_default": 25,
+    "workers_default": 4,
+    "calls_run_max": 100,
+    "calls_session_max": 300,
+    "sample_documents_max": 200
+  },
+  "provider": "double",
+  "model": null,
+  "live_available": false,
+  "invoice_delay": 0.2,
+  "honesty": "Real engine, real PostgreSQL, real worker processes. Provider: an offline double, no model is called. Slowed for visibility: each invoice waits 0.2 s inside the handler.",
+  "sample": null,
+  "results": null
+}
