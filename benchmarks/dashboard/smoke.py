@@ -119,12 +119,18 @@ def wait_for(predicate: Any, seconds: float) -> bool:
     return bool(predicate())
 
 
-def smoke(port: int, offset: int) -> None:
+def smoke(port: int, offset: int, launched: list[int]) -> None:
     started = f"Orqestra dashboard on http://127.0.0.1:{port}/"
-    check(
-        wait_for(lambda: started in LOG.read_text(encoding="utf-8")[offset:], START_WAIT),
-        f"the server started from make dashboard-bg ({started})",
-    )
+    busy = "another dashboard is running"
+
+    def written() -> str:  # only what this smoke check's server wrote to the shared log
+        return LOG.read_text(encoding="utf-8")[offset:]
+
+    wait_for(lambda: started in written() or busy in written(), START_WAIT)
+    check(busy not in written(), "no other dashboard holds the server lock")
+    if server_pids(port):
+        launched.append(port)  # from here on, this check's server must be stopped cleanly
+    check(started in written(), f"the server started from make dashboard-bg ({started})")
     status, headers, body = call(port, "GET", "/")
     match = TOKEN.search(body.decode("utf-8"))
     check(status == 200 and match is not None, "GET / answers the page with a token")
@@ -212,16 +218,18 @@ def main() -> int:
         ["make", "dashboard-bg", f"DASHBOARD_PORT={port}"], cwd=ROOT, check=False
     )
     failed = started.returncode != 0
+    launched: list[int] = []
     try:
         if not failed:
-            smoke(port, offset)
+            smoke(port, offset, launched)
     except SmokeCheckError:
         failed = True
     finally:
-        try:
-            stopped_cleanly(port, offset, url)
-        except SmokeCheckError:
-            failed = True
+        if launched or server_pids(port):  # never another dashboard's server or workers
+            try:
+                stopped_cleanly(port, offset, url)
+            except SmokeCheckError:
+                failed = True
     if failed:
         print(f"dashboard-smoke: FAILED (server log: {LOG})", flush=True)
         return 1

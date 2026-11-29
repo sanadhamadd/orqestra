@@ -65,6 +65,27 @@ class FakeSession:
     def snapshot(self) -> Mapping[str, Any]:
         return SNAPSHOT
 
+    def providers(self) -> Mapping[Provider, str | None]:
+        return {
+            Provider.DOUBLE: None,
+            Provider.REPLAY: "no recording of the sample's answers is committed",
+            Provider.LIVE: "no OpenRouter key is set in this Codespace",
+        }
+
+    def default_provider(self) -> Provider:
+        return Provider.DOUBLE
+
+
+PREVIEW = {
+    "company": {"name": "Brennith", "description": "fictional"},
+    "notice": "n",
+    "documents": [],
+}
+
+
+def preview() -> Mapping[str, Any]:
+    return PREVIEW
+
 
 def texts(document_id: str) -> str | None:
     return "the full text" if document_id == "sample-001" else None
@@ -74,7 +95,7 @@ class Running:
     def __init__(self, environ: Mapping[str, str] | None = None, static: Path = STATIC_DIR):
         self.session = FakeSession()
         self.server = DashboardServer(
-            self.session, texts, port=0, environ=environ or {}, static=static
+            self.session, texts, preview, port=0, environ=environ or {}, static=static
         )
         self.thread = threading.Thread(
             target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
@@ -165,7 +186,10 @@ def test_each_start_has_its_own_token() -> None:
 
 
 def test_only_the_page_s_files_are_served(running: Running) -> None:
-    assert set(running.server.files) == {
+    # The page's own files are always there; any other file D4's directory gains later (its
+    # fixtures) is served only if it follows the same rules: a regular file of a known type
+    # under static/, never the page itself under its own name.
+    assert {
         "/dashboard.css",
         "/dashboard.js",
         "/fonts/DMSans-VF.ttf",
@@ -173,8 +197,11 @@ def test_only_the_page_s_files_are_served(running: Running) -> None:
         "/fonts/SourceCodePro-VF.ttf",
         "/router_preview.json",
         "/router_preview_fixture.json",
-    }
-    for path in running.server.files:
+    } <= set(running.server.files)
+    for path, file in running.server.files.items():
+        assert file.resolve().is_relative_to(STATIC_DIR.resolve())
+        assert file.suffix in server_module.CONTENT_TYPES
+        assert path != "/index.html"
         status, _, body = running.call("GET", path)
         assert status == 200
         assert body == (STATIC_DIR / path.lstrip("/")).read_bytes()
@@ -683,3 +710,56 @@ def test_stopping_runs_every_step_in_order_even_if_one_raises(failing: str | Non
     if failing != "server":
         expected.insert(1, "server.server_close")
     assert order == expected
+
+
+# --- the preview and the providers, for the page's "Load sample data" ---------------------------
+
+
+def test_the_sample_preview_needs_the_token(running: Running) -> None:
+    token = {TOKEN_HEADER: running.server.token, "Accept": "application/json"}
+    status, headers, body = running.call("GET", "/api/sample", headers=token)
+    assert (status, json.loads(body)) == (200, PREVIEW)
+    assert headers["Cache-Control"] == "no-store"
+    status, _, body = running.call("GET", "/api/sample")
+    assert (status, reason(body)) == (403, "the dashboard token is missing or wrong")
+
+
+def test_the_providers_say_which_is_the_default_and_why_one_is_not_available(
+    running: Running,
+) -> None:
+    token = {TOKEN_HEADER: running.server.token, "Accept": "application/json"}
+    status, headers, body = running.call("GET", "/api/providers", headers=token)
+    assert status == 200
+    assert headers["Cache-Control"] == "no-store"
+    assert json.loads(body) == {
+        "default": "double",
+        "providers": {
+            "double": {"available": True, "reason": None},
+            "replay": {
+                "available": False,
+                "reason": "no recording of the sample's answers is committed",
+            },
+            "live": {"available": False, "reason": "no OpenRouter key is set in this Codespace"},
+        },
+    }
+    assert running.call("GET", "/api/providers")[0] == 403
+
+
+def test_a_chunked_body_is_refused_unread(running: Running) -> None:
+    conn = http.client.HTTPConnection("127.0.0.1", running.port, timeout=10)
+    try:
+        conn.putrequest("POST", "/api/run", skip_host=True)
+        conn.putheader("Host", running.host)
+        conn.putheader(TOKEN_HEADER, running.server.token)
+        conn.putheader("Content-Type", "application/json")
+        conn.putheader("Transfer-Encoding", "chunked")
+        conn.endheaders()
+        conn.send(b"2\r\n{}\r\n0\r\n\r\n")
+        response = conn.getresponse()
+        assert (response.status, reason(response.read())) == (
+            411,
+            "send a Content-Length, not a chunked body",
+        )
+    finally:
+        conn.close()
+    assert running.session.commands == []

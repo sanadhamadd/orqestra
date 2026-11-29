@@ -26,7 +26,7 @@ from typing import Any
 import pytest
 from psycopg import sql
 
-from benchmarks.dashboard.sample import document_text
+from benchmarks.dashboard.sample import document_text, sample_view
 from benchmarks.dashboard.server import TOKEN_HEADER, DashboardServer
 from benchmarks.dashboard.session import Session, foreign_workers, read_pid_file, still_ours
 from benchmarks.dashboard.snapshot import Phase, validate_snapshot
@@ -114,7 +114,7 @@ def web(database_url: str, schema_prefix: str, tmp_path: Path) -> Iterator[Http]
     _await_no_workers(url)
     build = tmp_path / "dashboard"
     session = Session(url, reset, build)
-    server = DashboardServer(session, document_text, port=0, environ={})
+    server = DashboardServer(session, document_text, sample_view, port=0, environ={})
     serving = threading.Thread(
         target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
     )
@@ -174,3 +174,19 @@ def test_a_sample_document_s_text_through_http(web: Http) -> None:
     assert web.call("GET", "/api/sample/sample-001")[0] == 403
     status, body = web.call("GET", "/api/sample/sample-999", token=token)
     assert (status, body) == (404, {"reason": "no such sample document"})
+
+
+def test_the_preview_and_the_providers_through_http(web: Http) -> None:
+    token = web.token()
+    status, body = web.call("GET", "/api/sample", token=token)
+    assert status == 200
+    assert body["notice"] == sample_view()["notice"]
+    assert [d["id"] for d in body["documents"]] == [d["id"] for d in sample_view()["documents"]]
+    assert all("text" not in d for d in body["documents"])
+    status, body = web.call("GET", "/api/providers", token=token)
+    assert status == 200
+    assert body["default"] in {"double", "replay", "live"}
+    assert set(body["providers"]) == {"double", "replay", "live"}
+    for view in body["providers"].values():
+        assert (view["reason"] is None) == view["available"]
+    assert body["providers"]["double"] == {"available": True, "reason": None}

@@ -12,7 +12,11 @@ A standard-library ``ThreadingHTTPServer`` bound to ``127.0.0.1``, in front of a
 - ``GET /dashboard.css``, ``/dashboard.js``, ``/fonts/*`` and the router preview files:
   a fixed list of the files in ``static/``, read at start, and nothing else;
 - ``GET /api/state``: the session's snapshot, which the page polls every 500 ms;
+- ``GET /api/sample``: the sample's preview, ``sample_view()``: the company, the notice and
+  the documents' summaries, no texts (token required);
 - ``GET /api/sample/<id>``: one sample document's full text (token required);
+- ``GET /api/providers``: the default provider and each one's availability, with the
+  session's reason when it is not available (token required);
 - ``POST /api/run`` and the other actions (token required): a typed command for the
   session. The session decides whether it may run now, and says why not.
 
@@ -89,6 +93,8 @@ SECURITY_HEADERS = {
 API = "/api/"
 STATE = "/api/state"
 SAMPLE = "/api/sample/"
+SAMPLE_VIEW = "/api/sample"  # the preview: the company and the documents' summaries
+PROVIDERS = "/api/providers"
 ACTIONS: dict[str, type] = {
     "/api/run": Start,
     "/api/kill": Kill,
@@ -110,6 +116,10 @@ class SessionAPI(Protocol):
     def request(self, command: Command) -> str | None: ...
 
     def snapshot(self) -> Mapping[str, Any]: ...
+
+    def providers(self) -> Mapping[Provider, str | None]: ...
+
+    def default_provider(self) -> Provider: ...
 
 
 class Refused(Exception):  # noqa: N818 - a refusal the page shows, not an error
@@ -193,6 +203,23 @@ def parse_command(path: str, body: object) -> Command:
     return Start(**values)
 
 
+def providers_view(session: SessionAPI) -> dict[str, Any]:
+    """``GET /api/providers``: the default provider, and each provider's availability with
+    the session's own reason when it is not available (the reason is null exactly when it
+    is)."""
+    reasons = session.providers()
+    return {
+        "default": session.default_provider().value,
+        "providers": {
+            provider.value: {
+                "available": reasons.get(provider) is None,
+                "reason": reasons.get(provider),
+            }
+            for provider in Provider
+        },
+    }
+
+
 class DashboardServer(ThreadingHTTPServer):
     """The server, with everything its handler checks against."""
 
@@ -203,6 +230,7 @@ class DashboardServer(ThreadingHTTPServer):
         self,
         session: SessionAPI,
         document_text: Callable[[str], str | None],
+        sample_view: Callable[[], Mapping[str, Any]],
         *,
         port: int = DEFAULT_PORT,
         environ: Mapping[str, str],
@@ -211,6 +239,7 @@ class DashboardServer(ThreadingHTTPServer):
         super().__init__((HOST, port), Handler)
         self.session = session
         self.document_text = document_text
+        self.sample_view = sample_view
         self.token = secrets.token_urlsafe(32)
         self.port = int(self.server_address[1])
         self.hosts, forwarded = allowed_hosts(self.port, environ)
@@ -291,6 +320,12 @@ class Handler(BaseHTTPRequestHandler):
             self._send(HTTPStatus.OK, self.server.page, CONTENT_TYPES[".html"], path)
         elif path == STATE:
             self._json(HTTPStatus.OK, self.server.session.snapshot(), path)
+        elif path == SAMPLE_VIEW:
+            self._check_token()
+            self._json(HTTPStatus.OK, self.server.sample_view(), path)
+        elif path == PROVIDERS:
+            self._check_token()
+            self._json(HTTPStatus.OK, providers_view(self.server.session), path)
         elif path.startswith(SAMPLE):
             self._check_token()
             document_id = unquote(path[len(SAMPLE) :])
@@ -325,6 +360,9 @@ class Handler(BaseHTTPRequestHandler):
         self._json(HTTPStatus.ACCEPTED, {}, path)
 
     def _length(self) -> int:
+        if self.headers.get("Transfer-Encoding") is not None:
+            # Only a declared length is read, so the size cap can't be bypassed.
+            raise Refused(HTTPStatus.LENGTH_REQUIRED, "send a Content-Length, not a chunked body")
         raw = self.headers.get("Content-Length")
         if raw is None or not raw.strip().isdigit():
             raise Refused(HTTPStatus.LENGTH_REQUIRED, "a Content-Length is required")

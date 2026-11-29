@@ -42,7 +42,7 @@ import psycopg
 
 from benchmarks import filelock
 from benchmarks.dashboard import DASHBOARD_SETTINGS
-from benchmarks.dashboard.sample import document_text
+from benchmarks.dashboard.sample import document_text, sample_view
 from benchmarks.dashboard.server import DEFAULT_PORT, DashboardServer
 from benchmarks.dashboard.session import (
     PID_FILE,
@@ -243,7 +243,7 @@ def serve(url: str, conn: Conn, build: Path, port: int, environ: Mapping[str, st
 
     session = Session(session_url, reset, build)
     try:
-        server = DashboardServer(session, document_text, port=port, environ=environ)
+        server = DashboardServer(session, document_text, sample_view, port=port, environ=environ)
     except OSError as exc:
         print(f"dashboard: cannot listen on 127.0.0.1:{port}: {exc}", file=sys.stderr)
         drop()
