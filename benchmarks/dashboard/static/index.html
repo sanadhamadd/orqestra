@@ -25,7 +25,7 @@
       <span id="fixture-label" class="mode mode--fixture" hidden>fixture</span>
     </div>
     <p id="honesty" class="honesty">Real engine, real PostgreSQL, real worker processes. Provider: an offline double, no model is called. Slowed for visibility: each invoice waits 0.2 s inside the handler.</p>
-    <p id="live-hint" class="hint" hidden>To run with a real model, add your own key as a Codespaces secret named ORQESTRA_OPENROUTER_API_KEY (docs/dashboard.md). The page never asks for it.</p>
+    <p id="live-hint" class="hint" hidden>To run with a real model, add your own key as a user-level Codespaces secret named ORQESTRA_OPENROUTER_API_KEY, never a repository one (docs/dashboard.md). The page never asks for it.</p>
     <p id="connection" class="hint" role="status"></p>
   </header>
 
@@ -61,6 +61,7 @@
             <div class="action"><button type="button" id="action-stop" data-action="stop">Stop</button><span class="action__reason" id="reason-stop"></span></div>
             <div class="action"><button type="button" id="action-reset" data-action="reset">Reset</button><span class="action__reason" id="reason-reset"></span></div>
             <div class="action"><button type="button" id="action-reports" data-action="reports">Read the reports</button><span class="action__reason" id="reason-reports"></span></div>
+            <div class="action action--wide"><button type="button" id="load-sample">Load sample data</button><span class="action__reason" id="reason-load-sample"></span></div>
           </div>
           <p id="action-error" class="hint" role="alert"></p>
         </section>
@@ -117,6 +118,32 @@
           <div class="sample__head">
             <article id="company" class="company"></article>
             <p id="results-line" class="results-line num" hidden></p>
+          </div>
+          <div id="sample-run" class="sample-run" hidden>
+            <h3>Run the sample</h3>
+            <fieldset class="choice">
+              <legend>Who reads the documents</legend>
+              <label class="choice__option">
+                <input type="radio" name="provider" value="replay">
+                <span class="choice__name">Recorded answers</span>
+                <span class="choice__what">Real answers recorded earlier are replayed through the real engine; no model is called.</span>
+                <span class="choice__reason" id="reason-provider-replay"></span>
+              </label>
+              <label class="choice__option">
+                <input type="radio" name="provider" value="live">
+                <span class="choice__name">Live, with your own key</span>
+                <span class="choice__what">Your own OpenRouter key reads each document now; every call is counted and capped.</span>
+                <span class="choice__reason" id="reason-provider-live"></span>
+              </label>
+              <label class="choice__option">
+                <input type="radio" name="provider" value="double">
+                <span class="choice__name">Offline double, made-up invoices</span>
+                <span class="choice__what">Runs synthetic invoices, not the sample; no model is called.</span>
+                <span class="choice__reason" id="reason-provider-double"></span>
+              </label>
+            </fieldset>
+            <p id="sample-run-none" class="hint"></p>
+            <div class="action"><button type="button" id="sample-run-button">Run</button><span class="action__reason" id="sample-run-error" role="alert"></span></div>
           </div>
           <div id="gallery" class="kinds"></div>
         </section>
