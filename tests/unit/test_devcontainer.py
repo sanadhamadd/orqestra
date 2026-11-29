@@ -75,8 +75,8 @@ def test_only_the_dashboard_port_is_forwarded_and_postgres_never_is() -> None:
     assert "visibility" not in text  # a forwarded port keeps Codespaces' private default
 
 
-def test_nothing_starts_on_its_own_yet() -> None:
-    assert "postStartCommand" not in config()  # the dashboard's start is added with it
+def test_only_the_dashboard_starts_on_its_own() -> None:
+    assert config()["postStartCommand"] == "make dashboard-bg"  # the dashboard, nothing else
 
 
 def test_the_benchmark_url_passes_the_guard_and_the_quickstart_url_does_not() -> None:
