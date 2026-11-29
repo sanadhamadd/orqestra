@@ -144,8 +144,14 @@ def test_with_recordings_the_preview_is_worked_out_from_them(tmp_path: Path) -> 
 
 
 def test_the_committed_files_are_up_to_date_and_the_real_one_is_never_the_fixture() -> None:
-    assert PREVIEW_JSON.read_text(encoding="utf-8") == render(recorded())
-    assert FIXTURE_JSON.read_text(encoding="utf-8") == render(fixture())
+    # Committing or changing the recordings makes these stale: regenerate them in the same change.
+    regenerate = "out of date: run python -m benchmarks.dashboard.router_preview --write"
+    assert PREVIEW_JSON.read_text(encoding="utf-8") == render(recorded()), (
+        f"{PREVIEW_JSON.name} {regenerate}"
+    )
+    assert FIXTURE_JSON.read_text(encoding="utf-8") == render(fixture()), (
+        f"{FIXTURE_JSON.name} {regenerate}"
+    )
     assert router_preview.main(["--check"]) == 0
     real = json.loads(PREVIEW_JSON.read_text(encoding="utf-8"))
     assert real.get("source") != "fixture"
@@ -153,6 +159,15 @@ def test_the_committed_files_are_up_to_date_and_the_real_one_is_never_the_fixtur
     if real["available"]:  # once the owner's recordings are committed
         assert real["source"] == "recorded"
         assert all(recording_path(role).exists() for role in (READER, HARD_READER))
+
+
+def test_model_names_are_data_never_code() -> None:
+    # The names live in recordings/models.json and the docs only; the preview reads them there.
+    names = [model.name for model in load_models().values()]
+    for path in (ROOT / "benchmarks" / "dashboard" / "router_preview.py", SCRIPT, PAGE):
+        text = path.read_text(encoding="utf-8")
+        assert not [name for name in names if name in text], path.name
+        assert not re.search(r"\b(?:Haiku|Sonnet)\b", text), path.name
 
 
 def test_no_code_under_src_claims_a_router_exists() -> None:

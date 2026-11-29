@@ -269,12 +269,10 @@ def fixture_recordings(
 
 
 def fixture() -> dict[str, Any]:
-    """The page's fixture: the comparison worked out from ``fixture_recordings``."""
+    """The page's fixture: the comparison worked out from ``fixture_recordings``, under the
+    models' names from ``models.json`` (model names are data, never code) and fixture ids."""
     reader, hard_reader = fixture_recordings()
-    models = {
-        READER: Model("fixture/reader", "Claude Haiku 5.5"),
-        HARD_READER: Model("fixture/hard_reader", "Claude Sonnet 5.5"),
-    }
+    models = {role: Model(f"fixture/{role}", model.name) for role, model in load_models().items()}
     data = preview(reader, hard_reader, models, source="fixture")
     data["note"] = FIXTURE_NOTE
     return data
