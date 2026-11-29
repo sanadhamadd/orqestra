@@ -168,7 +168,9 @@ def test_a_live_snapshot_that_breaks_its_rules_is_refused(change: Any, path: str
 def test_a_replayed_run_names_its_model_and_is_not_live() -> None:
     snapshot = copy.deepcopy(fixture(LIVE_FIXTURE))
     snapshot.update(provider="replay", live_available=False)
-    snapshot.update(honesty=honesty_line(Provider.REPLAY, MODEL))
+    snapshot.update(
+        honesty=honesty_line(Provider.REPLAY, MODEL, name="Model A", recorded_on="2026-11-30")
+    )
     validate_snapshot(snapshot)
 
 
@@ -261,9 +263,11 @@ def test_the_honesty_line_says_what_the_visitor_is_watching() -> None:
     live = honesty_line(Provider.LIVE, MODEL)
     assert f"Provider: {MODEL}, called live" in live
     assert f"at most {CAPS.calls_run_max} a run and {CAPS.calls_session_max} a session" in live
-    replay = honesty_line(Provider.REPLAY, MODEL)
-    assert f"recorded from {MODEL}" in replay
-    assert "no model is called now" in replay
+    assert "called live with your OpenRouter key" in live
+    replay = honesty_line(Provider.REPLAY, MODEL, name="Model A", recorded_on="2026-11-30")
+    assert replay.endswith(
+        "Replaying real Model A answers recorded on 2026-11-30 · no live calls are made."
+    )
 
 
 @pytest.mark.parametrize("provider", [Provider.LIVE, Provider.REPLAY])
@@ -274,3 +278,39 @@ def test_a_real_model_run_must_name_its_model(provider: Provider) -> None:
 
 def test_the_call_caps_are_the_owners() -> None:
     assert (CAPS.calls_run_max, CAPS.calls_session_max) == (100, 300)
+
+
+@pytest.mark.parametrize(
+    ("name", "recorded_on"), [(None, "2026-11-30"), ("Model A", None), ("Model A", "30 Nov")]
+)
+def test_a_replay_line_names_its_model_and_date(name: str | None, recorded_on: str | None) -> None:
+    with pytest.raises(ValueError, match="names the recorded model and the date"):
+        honesty_line(Provider.REPLAY, MODEL, name=name, recorded_on=recorded_on)
+
+
+def _replayed(**results: int) -> dict[str, Any]:
+    snapshot = copy.deepcopy(fixture(LIVE_FIXTURE))
+    snapshot.update(provider="replay", live_available=False)
+    snapshot.update(
+        honesty=honesty_line(Provider.REPLAY, MODEL, name="Model A", recorded_on="2026-11-30")
+    )
+    snapshot["results"].update(results)
+    return snapshot
+
+
+def test_the_call_caps_bound_live_calls_only() -> None:
+    # A replay answers from its recording: a kill makes it read some documents again.
+    validate_snapshot(_replayed(calls_run=130, calls_session=130))
+    with pytest.raises(ValueError, match="at least calls_run"):
+        validate_snapshot(_replayed(calls_run=130, calls_session=100))
+    live = copy.deepcopy(fixture(LIVE_FIXTURE))
+    live["results"].update(calls_run=101, calls_session=101)
+    with pytest.raises(ValueError, match="more than 100"):
+        validate_snapshot(live)
+
+
+def test_a_replay_line_that_names_no_model_or_date_is_refused() -> None:
+    snapshot = _replayed()
+    snapshot.update(honesty=snapshot["honesty"].replace("2026-11-30", "recently"))
+    with pytest.raises(ValueError, match=r"snapshot\.honesty"):
+        validate_snapshot(snapshot)

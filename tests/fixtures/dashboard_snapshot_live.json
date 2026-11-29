@@ -168,7 +168,7 @@
   "model": "vendor/model-a",
   "live_available": true,
   "invoice_delay": 0,
-  "honesty": "Real engine, real PostgreSQL, real worker processes. Provider: vendor/model-a, called live for each document; every call is counted, at most 100 a run and 300 a session.",
+  "honesty": "Real engine, real PostgreSQL, real worker processes. Provider: vendor/model-a, called live with your OpenRouter key for each document; every call is counted, at most 100 a run and 300 a session.",
   "sample": {
     "company": {
       "name": "Brennith Outdoor Goods",
