@@ -90,8 +90,10 @@ for the model it stopped in.
 **The expected cost:** about $0.03 for the 100 Claude Haiku 5.5 calls. That is measured: the benchmark's 76,001 calls
 on this model cost $23.75, about $0.0003 a call. The 18 Claude Sonnet 5.5 calls cost a few cents, within the cap.
 
-**Then:** commit `reader.json` and `hard_reader.json`. They hold no key, and the loader refuses any file that looks
-like it does.
+**Then:** run `.venv/bin/python -m benchmarks.dashboard.router_preview --write`, and commit
+`benchmarks/dashboard/static/router_preview.json` together with `reader.json` and `hard_reader.json`. The recordings
+hold no key, and the loader refuses any file that looks like it does. The router preview (docs/dashboard.md) is
+worked out from them, and a test fails until it has been regenerated.
 
 ## Live mode: your own key, in your own Codespace
 

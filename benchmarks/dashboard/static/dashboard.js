@@ -37,6 +37,9 @@ const FIXTURES = {
 // Fixture mode reads document texts from D6's committed preview data, the same texts the
 // server returns: the live fixture's documents are real sample documents.
 const PREVIEW_DATA = "../sample/sample.json";
+// The router preview (benchmarks/dashboard/router_preview.py): a committed file worked out from
+// the recordings, or, in fixture mode, from made-up answers that say so.
+const ROUTER_PREVIEW = { live: "router_preview.json", fixture: "router_preview_fixture.json" };
 // What each kind of sample document tests (benchmarks/dashboard/sample, KINDS), in the order
 // the gallery groups them: the deliberately broken first, the clean last.
 const KINDS = {
@@ -88,6 +91,7 @@ const view = {
   notice: "", // the sample's fictional-company notice, shown in the dialog too
   texts: new Map(), // id -> a sample document's full text, fetched once: the sample never changes
   textRequests: new Map(), // id -> the request in flight
+  textFailures: new Map(), // id -> why its text could not be had, until the dialog is reopened
   latest: null,
 };
 
@@ -468,6 +472,7 @@ function openDocument(id, returnTo) {
   if (!view.documents.has(id)) return;
   view.openDocument = id;
   view.returnTo = returnTo || null;
+  view.textFailures.delete(id); // reopening a document tries its text again
   fillDocument(id);
   const dialog = byId("document-dialog");
   if (!dialog.open) dialog.showModal();
@@ -535,15 +540,17 @@ function showText(id) {
     status.textContent = "";
     return;
   }
+  // A refusal stands until the dialog is reopened: renders during a run never ask again.
+  if (view.textFailures.has(id)) {
+    status.textContent = view.textFailures.get(id);
+    status.classList.add("document__status--refused");
+    return;
+  }
   status.textContent = "Loading the document…";
   loadText(id).then((problem) => {
+    if (problem !== null) view.textFailures.set(id, problem);
     if (view.openDocument !== id) return; // the visitor has moved on
-    if (problem === null) {
-      showText(id);
-      return;
-    }
-    status.textContent = problem;
-    status.classList.add("document__status--refused");
+    showText(id);
   });
 }
 
@@ -588,6 +595,119 @@ async function textFromPreview(id) {
 function closeDocument() {
   const dialog = byId("document-dialog");
   if (dialog.open) dialog.close();
+}
+
+// --- the router preview ------------------------------------------------------------------------
+
+function signed(value, unit) {
+  const sign = value > 0 ? "+" : value < 0 ? "−" : "±";
+  return `${sign}${number(Math.abs(value))}${unit}`;
+}
+
+function seconds(ms) {
+  return `${number(Math.round(ms / 100) / 10)} s`;
+}
+
+function outcomeCell(reading) {
+  const cell = el("td");
+  cell.append(
+    el("span", `badge status--${reading.status}`, reading.status.replaceAll("_", " ")),
+    el("span", null, " "),
+    tick(reading.exact),
+  );
+  return cell;
+}
+
+function factsBox(title, entries) {
+  const panel = el("div");
+  panel.append(el("h3", null, title));
+  const facts = el("dl", "facts facts--counts");
+  for (const [name, value] of entries) facts.append(el("dt", null, name), el("dd", null, value));
+  panel.append(facts);
+  return panel;
+}
+
+function renderRouter(router) {
+  byId("router").hidden = false;
+  setText("router-note", router.note || "");
+  const runs = byId("router-runs");
+  const hard = byId("router-hard");
+  runs.replaceChildren();
+  hard.replaceChildren();
+  if (!router.available) {
+    setText("router-reason", `No figures yet: they appear once the recordings are committed (${router.reason}).`);
+    return;
+  }
+  setText("router-reason", "");
+  const reader = router.models.reader;
+  const hardReader = router.models.hard_reader;
+  const clean = router.documents - router.hard_documents;
+  const of = (count) => `${number(count)} of ${number(router.documents)}`;
+  const figures = (run) => [
+    ["model calls", number(run.calls)],
+    ["cost", `$${run.cost}`],
+    ["model time, summed", seconds(run.model_ms)],
+    ["exactly right", of(run.exact)],
+    ["status as expected", of(run.as_expected)],
+  ];
+  const difference = router.difference;
+  const cost = difference.cost.startsWith("-") ? `−$${difference.cost.slice(1)}` : `+$${difference.cost}`;
+  runs.append(
+    factsBox(`All ${reader.name}`, figures(router.runs.all_reader)),
+    factsBox(
+      `Routed: ${reader.name} for ${number(clean)} clean, ${hardReader.name} for ${number(router.hard_documents)} hard`,
+      figures(router.runs.routed),
+    ),
+    factsBox(`Routed against all ${reader.name}`, [
+      ["cost", cost],
+      ["model time, summed", signed(Math.round(difference.model_ms / 100) / 10, " s")],
+      ["exactly right", signed(difference.exact, "")],
+      ["status as expected", signed(difference.as_expected, "")],
+    ]),
+  );
+  setText("router-rule", router.rule);
+
+  const differing = router.hard.filter(
+    (pair) => pair.reader.status !== pair.hard_reader.status || pair.reader.exact !== pair.hard_reader.exact,
+  );
+  hard.append(
+    el("h3", null, `Hard documents where the two models differ: ${number(differing.length)} of ${number(router.hard_documents)}`),
+  );
+  if (differing.length > 0) {
+    const table = el("table", "fields");
+    const head = el("tr");
+    for (const name of ["Document", "Kind", "Expected", reader.name, hardReader.name]) head.append(el("th", null, name));
+    table.append(head);
+    for (const pair of differing) {
+      const row = el("tr");
+      row.append(
+        el("td", "num", pair.id),
+        el("td", null, KINDS[pair.kind] ? KINDS[pair.kind][0] : pair.kind),
+        el("td", null, pair.expected_status.replaceAll("_", " ")),
+        outcomeCell(pair.reader),
+        outcomeCell(pair.hard_reader),
+      );
+      table.append(row);
+    }
+    hard.append(table);
+  }
+  const origin = router.source === "fixture" ? "Fixture" : "Recorded";
+  setText(
+    "router-source",
+    `${origin}: ${reader.name} on ${reader.recorded_on}, ${hardReader.name} on ${hardReader.recorded_on} · extraction prompt ${router.prompt_version}`,
+  );
+}
+
+async function loadRouter() {
+  const path = view.fixture ? ROUTER_PREVIEW.fixture : ROUTER_PREVIEW.live;
+  try {
+    const response = await fetch(path);
+    if (!response.ok) throw new Error(`status ${response.status}`);
+    renderRouter(await response.json());
+  } catch (problem) {
+    byId("router").hidden = false;
+    setText("router-reason", `The router preview could not be read: ${path} (${problem.message}).`);
+  }
 }
 
 // --- the loop --------------------------------------------------------------------------------
@@ -649,6 +769,7 @@ function start() {
     if (view.returnTo) view.returnTo.focus();
   });
   window.requestAnimationFrame(animateLeases);
+  loadRouter();
   if (view.fixture) {
     loadFixture();
   } else {
