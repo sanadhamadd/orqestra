@@ -24,7 +24,8 @@ for word. Timings are "this machine, this run", not benchmark results.
   public (docs/development.md, "Codespaces").
 - **On your own machine,** with the benchmark database set up as in docs/usage.md, "Running the benchmarks":
   `make dashboard`. Ctrl+C stops the server and, through it, the workers: each frozen worker is released before every
-  worker is asked to stop, so nothing is left running.
+  worker is asked to stop, so nothing is left running. While it stops, which can take the workers' shutdown bound plus
+  10 s, the server no longer answers, and an open page says its connection is lost.
 - **Just to look at the design:** serve the repository statically and open the page with a recorded snapshot. No
   server, database or worker is involved, and the buttons do nothing. An opened document's text comes from the
   committed sample (`benchmarks/dashboard/sample/sample.json`), the same text the server would send.
@@ -34,6 +35,7 @@ for word. Timings are "this machine, this run", not benchmark results.
   # http://127.0.0.1:8000/benchmarks/dashboard/static/index.html?fixture=double
   # http://127.0.0.1:8000/benchmarks/dashboard/static/index.html?fixture=live
   # add &doc=sample-018 to open one sample document
+  # add &load=1 to press Load sample data, and &providers=none, replay or all for which options are available
   ```
 
 ## The panels
@@ -42,6 +44,19 @@ for word. Timings are "this machine, this run", not benchmark results.
 enforces (at most 200 tasks, so the grid shows every one). The buttons are enabled only when the action is possible
 now; when one is not, the reason is written under it. Start, Stop and Reset; Kill a worker, Freeze a worker and Cut the
 database (one drill at a time); Add worker; Read the reports.
+
+**Load sample data.** Shows the fictional sample company and its 100 invoices (docs/sample-company.md) before
+anything runs, with a box to run them and a choice of who reads them. All three options are always listed; one that
+can't be used now is greyed out, with the server's reason beside it:
+- **Recorded answers** (the default once the recordings are committed): real answers recorded earlier are replayed
+  through the real engine, and no model is called (docs/demo-recordings.md).
+- **Live, with your own key:** only with your own key set as a user-level Codespaces secret (below). Every call is
+  counted and capped.
+- **Offline double, made-up invoices:** always available, but it runs synthetic invoices, not the sample.
+
+With neither the recordings nor a key, the sample can be previewed but not run, and the box says so. Run checks the
+options again first, since live calls can run out, and shows the server's reason if it refuses. The line at the top of
+the page always names the provider of the run in progress, or of the default before a run.
 
 **PostgreSQL.** The run, the session's phase, the job's status, size and task counts by state, the provider call
 ledger (intents written before a call, results after it) and the database clock, all read in one read-only snapshot.

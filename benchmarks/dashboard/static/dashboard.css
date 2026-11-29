@@ -295,6 +295,10 @@ button:disabled {
   color: var(--line);
 }
 
+.action--wide {
+  grid-column: 1 / -1;
+}
+
 .action__reason {
   font-size: 14px;
   color: var(--line);
@@ -787,6 +791,71 @@ button:disabled {
   margin-top: auto;
   font-family: var(--mono);
   font-size: 14px;
+}
+
+/* --- running the sample ------------------------------------------------------------- */
+
+.sample-run {
+  margin: 0 0 16px;
+  padding: 12px 16px;
+  border: 2px solid var(--ink);
+  border-radius: 8px;
+  max-width: 760px;
+}
+
+.sample-run h3 {
+  margin: 0 0 8px;
+  font-size: 20px;
+}
+
+.choice {
+  margin: 0 0 8px;
+  padding: 0;
+  border: 0;
+}
+
+.choice legend {
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+
+.choice__option {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  column-gap: 10px;
+  align-items: baseline;
+  padding: 6px 0;
+  border-top: 1px solid var(--line);
+}
+
+.choice__option input {
+  grid-row: 1 / span 3;
+  width: 20px;
+  height: 20px;
+  accent-color: var(--accent);
+}
+
+.choice__name {
+  font-weight: 700;
+}
+
+.choice__what {
+  font-size: 15px;
+}
+
+.choice__reason {
+  font-size: 14px;
+  color: var(--line);
+}
+
+.choice__reason:not(:empty) {
+  border-left: 4px dashed var(--ink);
+  padding-left: 8px;
+}
+
+.choice__option--off .choice__name,
+.choice__option--off .choice__what {
+  color: var(--line);
 }
 
 /* --- router preview ------------------------------------------------------------------ */

@@ -1,0 +1,809 @@
+{
+ "company": {
+  "description": "A retailer of outdoor equipment, at 18 Pellora Lane, KA-4410 Malvarkton. 7 suppliers send it the 100 invoices below.",
+  "name": "Brennith Outdoor Goods"
+ },
+ "documents": [
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-001",
+   "kind": "clean",
+   "supplier": "Quarnava Hardware Inc.",
+   "title": "Invoice from Quarnava Hardware Inc., USD 140.60"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-002",
+   "kind": "clean",
+   "supplier": "Frossith Software Oy",
+   "title": "Invoice from Frossith Software Oy, SEK 136.03"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-003",
+   "kind": "clean",
+   "supplier": "Wexlava Catering Ltd",
+   "title": "Invoice from Wexlava Catering Ltd, AUD 59,996.88"
+  },
+  {
+   "broken": "broken because it has no due date",
+   "expected_status": "needs_review",
+   "id": "sample-004",
+   "kind": "missing_field",
+   "supplier": "Frossith Software Oy",
+   "title": "Invoice from Frossith Software Oy, SEK 23,941.37"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-005",
+   "kind": "clean",
+   "supplier": "Corvilo Supply Co.",
+   "title": "Invoice from Corvilo Supply Co., CAD 2,818.66"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-006",
+   "kind": "clean",
+   "supplier": "Veltora Logistics GmbH",
+   "title": "Invoice from Veltora Logistics GmbH, EUR 1,561.42"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-007",
+   "kind": "clean",
+   "supplier": "Veltora Logistics GmbH",
+   "title": "Invoice from Veltora Logistics GmbH, EUR 75,469.48"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-008",
+   "kind": "clean",
+   "supplier": "Wexlava Catering Ltd",
+   "title": "Invoice from Wexlava Catering Ltd, AUD 27,459.89"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-009",
+   "kind": "clean",
+   "supplier": "Quarnava Hardware Inc.",
+   "title": "Invoice from Quarnava Hardware Inc., USD 53,521.88"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-010",
+   "kind": "clean",
+   "supplier": "Corvilo Supply Co.",
+   "title": "Invoice from Corvilo Supply Co., CAD 159,510.19"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-011",
+   "kind": "clean",
+   "supplier": "Veltora Logistics GmbH",
+   "title": "Invoice from Veltora Logistics GmbH, EUR 76,100.11"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-012",
+   "kind": "clean",
+   "supplier": "Thalent Instruments AG",
+   "title": "Invoice from Thalent Instruments AG, CHF 2,421.84"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-013",
+   "kind": "clean",
+   "supplier": "Corvilo Supply Co.",
+   "title": "Invoice from Corvilo Supply Co., CAD 20,150.53"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-014",
+   "kind": "clean",
+   "supplier": "Thalent Instruments AG",
+   "title": "Invoice from Thalent Instruments AG, CHF 69,255.87"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-015",
+   "kind": "clean",
+   "supplier": "Corvilo Supply Co.",
+   "title": "Invoice from Corvilo Supply Co., CAD 120,857.62"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-016",
+   "kind": "clean",
+   "supplier": "Wexlava Catering Ltd",
+   "title": "Invoice from Wexlava Catering Ltd, AUD 25,136.61"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-017",
+   "kind": "clean",
+   "supplier": "Corvilo Supply Co.",
+   "title": "Invoice from Corvilo Supply Co., CAD 1,853.10"
+  },
+  {
+   "broken": "broken because its total is not its subtotal plus its tax",
+   "expected_status": "rejected",
+   "id": "sample-018",
+   "kind": "wrong_total",
+   "supplier": "Quarnava Hardware Inc.",
+   "title": "Invoice from Quarnava Hardware Inc., USD 2,280.06"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-019",
+   "kind": "clean",
+   "supplier": "Thalent Instruments AG",
+   "title": "Invoice from Thalent Instruments AG, CHF 10,431.69"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-020",
+   "kind": "clean",
+   "supplier": "Wexlava Catering Ltd",
+   "title": "Invoice from Wexlava Catering Ltd, AUD 73,655.24"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-021",
+   "kind": "clean",
+   "supplier": "Veltora Logistics GmbH",
+   "title": "Invoice from Veltora Logistics GmbH, EUR 2,986.49"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-022",
+   "kind": "clean",
+   "supplier": "Veltora Logistics GmbH",
+   "title": "Invoice from Veltora Logistics GmbH, EUR 37,925.11"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-023",
+   "kind": "clean",
+   "supplier": "Pellusk Print Works",
+   "title": "Invoice from Pellusk Print Works, GBP 78,687.37"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-024",
+   "kind": "clean",
+   "supplier": "Thalent Instruments AG",
+   "title": "Invoice from Thalent Instruments AG, CHF 83,170.94"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-025",
+   "kind": "clean",
+   "supplier": "Veltora Logistics GmbH",
+   "title": "Invoice from Veltora Logistics GmbH, EUR 11,284.50"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-026",
+   "kind": "clean",
+   "supplier": "Frossith Software Oy",
+   "title": "Invoice from Frossith Software Oy, SEK 35,270.96"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-027",
+   "kind": "clean",
+   "supplier": "Thalent Instruments AG",
+   "title": "Invoice from Thalent Instruments AG, CHF 2,249.52"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-028",
+   "kind": "clean",
+   "supplier": "Frossith Software Oy",
+   "title": "Invoice from Frossith Software Oy, SEK 57,646.66"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-029",
+   "kind": "clean",
+   "supplier": "Corvilo Supply Co.",
+   "title": "Invoice from Corvilo Supply Co., CAD 54,476.18"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-030",
+   "kind": "odd_numbers",
+   "supplier": "Wexlava Catering Ltd",
+   "title": "Invoice from Wexlava Catering Ltd, AUD 34,673.00"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-031",
+   "kind": "clean",
+   "supplier": "Pellusk Print Works",
+   "title": "Invoice from Pellusk Print Works, GBP 24,645.38"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-032",
+   "kind": "clean",
+   "supplier": "Thalent Instruments AG",
+   "title": "Invoice from Thalent Instruments AG, CHF 46,445.72"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-033",
+   "kind": "clean",
+   "supplier": "Thalent Instruments AG",
+   "title": "Invoice from Thalent Instruments AG, CHF 38,688.84"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-034",
+   "kind": "clean",
+   "supplier": "Veltora Logistics GmbH",
+   "title": "Invoice from Veltora Logistics GmbH, EUR 28,584.76"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-035",
+   "kind": "clean",
+   "supplier": "Thalent Instruments AG",
+   "title": "Invoice from Thalent Instruments AG, CHF 65,893.49"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-036",
+   "kind": "clean",
+   "supplier": "Wexlava Catering Ltd",
+   "title": "Invoice from Wexlava Catering Ltd, AUD 37,304.04"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-037",
+   "kind": "clean",
+   "supplier": "Pellusk Print Works",
+   "title": "Invoice from Pellusk Print Works, GBP 30,504.74"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-038",
+   "kind": "clean",
+   "supplier": "Quarnava Hardware Inc.",
+   "title": "Invoice from Quarnava Hardware Inc., USD 31,841.00"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-039",
+   "kind": "clean",
+   "supplier": "Veltora Logistics GmbH",
+   "title": "Invoice from Veltora Logistics GmbH, EUR 21,024.59"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-040",
+   "kind": "clean",
+   "supplier": "Veltora Logistics GmbH",
+   "title": "Invoice from Veltora Logistics GmbH, EUR 94,906.94"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-041",
+   "kind": "clean",
+   "supplier": "Veltora Logistics GmbH",
+   "title": "Invoice from Veltora Logistics GmbH, EUR 22,349.17"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-042",
+   "kind": "odd_dates",
+   "supplier": "Pellusk Print Works",
+   "title": "Invoice from Pellusk Print Works, GBP 10,530.04"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-043",
+   "kind": "clean",
+   "supplier": "Wexlava Catering Ltd",
+   "title": "Invoice from Wexlava Catering Ltd, AUD 84,153.31"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-044",
+   "kind": "clean",
+   "supplier": "Veltora Logistics GmbH",
+   "title": "Invoice from Veltora Logistics GmbH, EUR 93,932.80"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-045",
+   "kind": "clean",
+   "supplier": "Thalent Instruments AG",
+   "title": "Invoice from Thalent Instruments AG, CHF 34,353.86"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-046",
+   "kind": "clean",
+   "supplier": "Pellusk Print Works",
+   "title": "Invoice from Pellusk Print Works, GBP 40,350.95"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-047",
+   "kind": "clean",
+   "supplier": "Quarnava Hardware Inc.",
+   "title": "Invoice from Quarnava Hardware Inc., USD 10,536.86"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-048",
+   "kind": "noise",
+   "supplier": "Thalent Instruments AG",
+   "title": "Invoice from Thalent Instruments AG, CHF 41,336.79"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-049",
+   "kind": "clean",
+   "supplier": "Veltora Logistics GmbH",
+   "title": "Invoice from Veltora Logistics GmbH, EUR 185,420.24"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-050",
+   "kind": "clean",
+   "supplier": "Frossith Software Oy",
+   "title": "Invoice from Frossith Software Oy, SEK 26,215.46"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-051",
+   "kind": "clean",
+   "supplier": "Frossith Software Oy",
+   "title": "Invoice from Frossith Software Oy, SEK 6,768.50"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-052",
+   "kind": "clean",
+   "supplier": "Quarnava Hardware Inc.",
+   "title": "Invoice from Quarnava Hardware Inc., USD 21,489.92"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-053",
+   "kind": "clean",
+   "supplier": "Frossith Software Oy",
+   "title": "Invoice from Frossith Software Oy, SEK 33,016.00"
+  },
+  {
+   "broken": "broken because it has no invoice number",
+   "expected_status": "needs_review",
+   "id": "sample-054",
+   "kind": "missing_field",
+   "supplier": "Veltora Logistics GmbH",
+   "title": "Invoice from Veltora Logistics GmbH, EUR 15,978.83"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-055",
+   "kind": "clean",
+   "supplier": "Frossith Software Oy",
+   "title": "Invoice from Frossith Software Oy, SEK 40,753.18"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-056",
+   "kind": "clean",
+   "supplier": "Pellusk Print Works",
+   "title": "Invoice from Pellusk Print Works, GBP 36,252.85"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-057",
+   "kind": "clean",
+   "supplier": "Veltora Logistics GmbH",
+   "title": "Invoice from Veltora Logistics GmbH, EUR 18,871.82"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-058",
+   "kind": "clean",
+   "supplier": "Corvilo Supply Co.",
+   "title": "Invoice from Corvilo Supply Co., CAD 17,112.82"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-059",
+   "kind": "clean",
+   "supplier": "Wexlava Catering Ltd",
+   "title": "Invoice from Wexlava Catering Ltd, AUD 101,147.50"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-060",
+   "kind": "clean",
+   "supplier": "Frossith Software Oy",
+   "title": "Invoice from Frossith Software Oy, SEK 48,356.01"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-061",
+   "kind": "clean",
+   "supplier": "Frossith Software Oy",
+   "title": "Invoice from Frossith Software Oy, SEK 168,483.89"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-062",
+   "kind": "clean",
+   "supplier": "Frossith Software Oy",
+   "title": "Invoice from Frossith Software Oy, SEK 50,315.70"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-063",
+   "kind": "clean",
+   "supplier": "Pellusk Print Works",
+   "title": "Invoice from Pellusk Print Works, GBP 98,494.86"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-064",
+   "kind": "clean",
+   "supplier": "Corvilo Supply Co.",
+   "title": "Invoice from Corvilo Supply Co., CAD 1,023.25"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-065",
+   "kind": "clean",
+   "supplier": "Veltora Logistics GmbH",
+   "title": "Invoice from Veltora Logistics GmbH, EUR 30,772.75"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-066",
+   "kind": "clean",
+   "supplier": "Veltora Logistics GmbH",
+   "title": "Invoice from Veltora Logistics GmbH, EUR 53,123.52"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-067",
+   "kind": "clean",
+   "supplier": "Pellusk Print Works",
+   "title": "Invoice from Pellusk Print Works, GBP 5,796.60"
+  },
+  {
+   "broken": "broken because its total is not its subtotal plus its tax",
+   "expected_status": "rejected",
+   "id": "sample-068",
+   "kind": "wrong_total",
+   "supplier": "Corvilo Supply Co.",
+   "title": "Invoice from Corvilo Supply Co., CAD 72,622.94"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-069",
+   "kind": "clean",
+   "supplier": "Pellusk Print Works",
+   "title": "Invoice from Pellusk Print Works, GBP 11,990.92"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-070",
+   "kind": "clean",
+   "supplier": "Pellusk Print Works",
+   "title": "Invoice from Pellusk Print Works, GBP 25,480.03"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-071",
+   "kind": "clean",
+   "supplier": "Veltora Logistics GmbH",
+   "title": "Invoice from Veltora Logistics GmbH, EUR 27,408.83"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-072",
+   "kind": "clean",
+   "supplier": "Thalent Instruments AG",
+   "title": "Invoice from Thalent Instruments AG, CHF 101,931.18"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-073",
+   "kind": "clean",
+   "supplier": "Wexlava Catering Ltd",
+   "title": "Invoice from Wexlava Catering Ltd, AUD 163.74"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-074",
+   "kind": "clean",
+   "supplier": "Veltora Logistics GmbH",
+   "title": "Invoice from Veltora Logistics GmbH, EUR 19,573.04"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-075",
+   "kind": "clean",
+   "supplier": "Veltora Logistics GmbH",
+   "title": "Invoice from Veltora Logistics GmbH, EUR 79,798.87"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-076",
+   "kind": "clean",
+   "supplier": "Quarnava Hardware Inc.",
+   "title": "Invoice from Quarnava Hardware Inc., USD 28,691.12"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-077",
+   "kind": "clean",
+   "supplier": "Quarnava Hardware Inc.",
+   "title": "Invoice from Quarnava Hardware Inc., USD 7,987.29"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-078",
+   "kind": "clean",
+   "supplier": "Corvilo Supply Co.",
+   "title": "Invoice from Corvilo Supply Co., CAD 3,252.56"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-079",
+   "kind": "clean",
+   "supplier": "Pellusk Print Works",
+   "title": "Invoice from Pellusk Print Works, GBP 73,107.88"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-080",
+   "kind": "odd_numbers",
+   "supplier": "Frossith Software Oy",
+   "title": "Invoice from Frossith Software Oy, SEK 12,870.48"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-081",
+   "kind": "clean",
+   "supplier": "Veltora Logistics GmbH",
+   "title": "Invoice from Veltora Logistics GmbH, EUR 32,482.08"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-082",
+   "kind": "clean",
+   "supplier": "Thalent Instruments AG",
+   "title": "Invoice from Thalent Instruments AG, CHF 76,194.94"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-083",
+   "kind": "clean",
+   "supplier": "Quarnava Hardware Inc.",
+   "title": "Invoice from Quarnava Hardware Inc., USD 361.20"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-084",
+   "kind": "clean",
+   "supplier": "Corvilo Supply Co.",
+   "title": "Invoice from Corvilo Supply Co., CAD 105,019.31"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-085",
+   "kind": "clean",
+   "supplier": "Corvilo Supply Co.",
+   "title": "Invoice from Corvilo Supply Co., CAD 12,451.49"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-086",
+   "kind": "clean",
+   "supplier": "Wexlava Catering Ltd",
+   "title": "Invoice from Wexlava Catering Ltd, AUD 72,159.68"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-087",
+   "kind": "clean",
+   "supplier": "Thalent Instruments AG",
+   "title": "Invoice from Thalent Instruments AG, CHF 110,117.96"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-088",
+   "kind": "clean",
+   "supplier": "Quarnava Hardware Inc.",
+   "title": "Invoice from Quarnava Hardware Inc., USD 6,618.96"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-089",
+   "kind": "clean",
+   "supplier": "Corvilo Supply Co.",
+   "title": "Invoice from Corvilo Supply Co., CAD 35,457.42"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-090",
+   "kind": "clean",
+   "supplier": "Veltora Logistics GmbH",
+   "title": "Invoice from Veltora Logistics GmbH, EUR 5,846.33"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-091",
+   "kind": "odd_dates",
+   "supplier": "Frossith Software Oy",
+   "title": "Invoice from Frossith Software Oy, SEK 60,799.60"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-092",
+   "kind": "noise",
+   "supplier": "Frossith Software Oy",
+   "title": "Invoice from Frossith Software Oy, SEK 194.44"
+  },
+  {
+   "broken": "broken because it has no invoice number",
+   "expected_status": "needs_review",
+   "id": "sample-093",
+   "kind": "missing_field",
+   "supplier": "Wexlava Catering Ltd",
+   "title": "Invoice from Wexlava Catering Ltd, AUD 73,260.11"
+  },
+  {
+   "broken": "broken because its total is not its subtotal plus its tax",
+   "expected_status": "rejected",
+   "id": "sample-094",
+   "kind": "wrong_total",
+   "supplier": "Thalent Instruments AG",
+   "title": "Invoice from Thalent Instruments AG, CHF 32,003.60"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-095",
+   "kind": "odd_numbers",
+   "supplier": "Corvilo Supply Co.",
+   "title": "Invoice from Corvilo Supply Co., CAD 62,819.06"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-096",
+   "kind": "odd_dates",
+   "supplier": "Corvilo Supply Co.",
+   "title": "Invoice from Corvilo Supply Co., CAD 46.27"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-097",
+   "kind": "noise",
+   "supplier": "Wexlava Catering Ltd",
+   "title": "Invoice from Wexlava Catering Ltd, AUD 41,915.76"
+  },
+  {
+   "broken": "broken because it has no due date",
+   "expected_status": "needs_review",
+   "id": "sample-098",
+   "kind": "missing_field",
+   "supplier": "Wexlava Catering Ltd",
+   "title": "Invoice from Wexlava Catering Ltd, AUD 67,644.72"
+  },
+  {
+   "broken": "broken because its total is not its subtotal plus its tax",
+   "expected_status": "rejected",
+   "id": "sample-099",
+   "kind": "wrong_total",
+   "supplier": "Frossith Software Oy",
+   "title": "Invoice from Frossith Software Oy, SEK 792.22"
+  },
+  {
+   "broken": null,
+   "expected_status": "verified",
+   "id": "sample-100",
+   "kind": "odd_numbers",
+   "supplier": "Veltora Logistics GmbH",
+   "title": "Invoice from Veltora Logistics GmbH, EUR 50,919.77"
+  }
+ ],
+ "notice": "A fictional company invented for this demo. Any resemblance to a real business is accidental."
+}

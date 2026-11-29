@@ -1,0 +1,17 @@
+{
+ "default": "double",
+ "providers": {
+  "double": {
+   "available": true,
+   "reason": null
+  },
+  "live": {
+   "available": false,
+   "reason": "no OpenRouter key is set in this Codespace: add your own as a Codespaces secret named ORQESTRA_OPENROUTER_API_KEY"
+  },
+  "replay": {
+   "available": false,
+   "reason": "there is no reader recording (reader.json)"
+  }
+ }
+}
