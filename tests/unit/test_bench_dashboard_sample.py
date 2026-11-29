@@ -22,6 +22,7 @@ import pytest
 from benchmarks.dashboard.sample import (
     SAMPLE_JSON,
     __main__,
+    document_text,
     preview,
     render,
     sample_documents,
@@ -171,7 +172,7 @@ def test_every_view_says_the_company_is_fictional() -> None:
     data = preview()
     assert data["notice"] == NOTICE == data["company"]["notice"]
     assert all(document["notice"] == NOTICE for document in data["documents"])
-    assert NOTICE in sample_view()["company"]["description"]
+    assert sample_view()["notice"] == NOTICE
 
 
 # --- the preview data and the snapshot ---------------------------------------------------------
@@ -196,10 +197,21 @@ def test_the_sample_view_fits_the_snapshot_contract() -> None:
     assert ids == [document["id"] for document in preview()["documents"]]
     assert len(set(ids)) == 100
     assert all(isinstance(d["expected_status"], DocumentStatus) for d in view["documents"])
+    kinds = {d["id"]: d["kind"] for d in preview()["documents"]}
+    assert all(d["kind"] == kinds[d["id"]] for d in view["documents"])
+    assert all("text" not in d for d in view["documents"])  # fetched one at a time
     snapshot = json.loads(FIXTURE.read_text(encoding="utf-8"))
     snapshot["sample"] = json.loads(json.dumps(view))
     snapshot["results"] = None
     validate_snapshot(snapshot)
+
+
+def test_a_document_s_text_is_fetched_by_its_id_and_only_by_one() -> None:
+    texts = {d["id"]: d["text"] for d in preview()["documents"]}
+    for identifier, text in texts.items():
+        assert document_text(identifier) == text
+    for unknown in ("sample-000", "sample-101", "../sample.json", "", "SAMPLE-001"):
+        assert document_text(unknown) is None
 
 
 @pytest.mark.parametrize(

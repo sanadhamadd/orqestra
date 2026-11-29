@@ -13,7 +13,9 @@ dashboard runs it (``docs/sample-company.md``). Three views of the same data:
 - ``preview()``: everything the page shows before a run, committed as ``sample.json``
   and regenerated identically (``python -m benchmarks.dashboard.sample --write``,
   ``--check``);
-- ``sample_view()``: the snapshot's ``sample`` section (``benchmarks.dashboard.snapshot``).
+- ``sample_view()``: the snapshot's ``sample`` section (``benchmarks.dashboard.snapshot``):
+  summaries and the notice, without texts; ``document_text(id)`` gives one document's
+  full text, for the server's ``GET /api/sample/<id>``.
 """
 
 import json
@@ -22,7 +24,13 @@ from typing import Any
 
 from benchmarks.dashboard.sample.build import broken, money, sample_documents
 from benchmarks.dashboard.sample.company import COMPANY, NOTICE, SECTOR, SUPPLIERS
-from benchmarks.dashboard.snapshot import Company, DocumentStatus, Sample, SampleDocument
+from benchmarks.dashboard.snapshot import (
+    Company,
+    DocumentStatus,
+    Sample,
+    SampleDocument,
+    SampleKind,
+)
 from benchmarks.documents import Document, Kind, expected_json
 
 SAMPLE_JSON = Path(__file__).with_name("sample.json")
@@ -124,20 +132,52 @@ def render(data: dict[str, Any]) -> str:
 
 
 def sample_view() -> Sample:
-    """The snapshot's ``sample`` section, from the same data."""
-    company = Company(name=COMPANY.name, description=f"{SECTOR}, {COMPANY.address}. {NOTICE}")
+    """The snapshot's ``sample`` section, from the same data: summaries, no texts.
+
+    The company's description says what it is, where, and how many suppliers send it
+    invoices; ``notice`` says it is fictional. A document's full text is fetched on its
+    own when the page opens it (``document_text``).
+    """
+    sample = sample_documents()
+    description = (
+        f"{SECTOR}, at {COMPANY.address}. {len(SUPPLIERS)} suppliers send it the "
+        f"{len(sample)} invoices below."
+    )
     documents = [
         SampleDocument(
             id=document_id(document),
             supplier=document.expected.vendor_name,
             title=title(document),
-            text=document.text,
+            kind=SampleKind(document.kind.value),
             broken=broken(document),
             expected_status=DocumentStatus(document.expected_status.value),
         )
-        for document in sample_documents()
+        for document in sample
     ]
-    return Sample(company=company, documents=documents)
+    return Sample(
+        company=Company(name=COMPANY.name, description=description),
+        notice=NOTICE,
+        documents=documents,
+    )
 
 
-__all__ = ["SAMPLE_JSON", "preview", "render", "sample_documents", "sample_view"]
+def document_text(document_id_: str) -> str | None:
+    """One sample document's full text by its id, or ``None`` for an id that is not one.
+
+    For the dashboard server's ``GET /api/sample/<id>``: the id is looked up among the
+    sample's own ids, never used as a path.
+    """
+    for document in sample_documents():
+        if document_id(document) == document_id_:
+            return document.text
+    return None
+
+
+__all__ = [
+    "SAMPLE_JSON",
+    "document_text",
+    "preview",
+    "render",
+    "sample_documents",
+    "sample_view",
+]

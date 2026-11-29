@@ -80,9 +80,14 @@ The preview data is `benchmarks/dashboard/sample/sample.json`:
 - **For each of the 100 documents:** its full text, its title, why it is broken (if it
   is), its expected status and its answer.
 
-The running dashboard's snapshot carries the same documents through
-`benchmarks.dashboard.sample.sample_view()`. The extraction workload reads them as
-`sample_documents()`.
+**On the running dashboard:**
+- **The snapshot** carries the same documents through
+  `benchmarks.dashboard.sample.sample_view()`: the company, the fictional-company notice,
+  and each document's title, supplier, kind, why it is broken and expected status.
+- **The full texts** are not in the snapshot, which the page reads twice a second while the
+  sample never changes. The page fetches one document's text when it opens it, through the
+  server's `GET /api/sample/<id>` and `document_text(id)`.
+- **The extraction workload** reads the documents as `sample_documents()`.
 
 ## Regenerating it
 

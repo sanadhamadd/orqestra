@@ -62,7 +62,9 @@ def test_the_live_fixture_shows_the_sample_and_what_the_model_made_of_it() -> No
     broken = [d for d in sample["documents"] if d["broken"]]
     assert broken
     assert all(d["broken"].startswith("broken because ") for d in broken)
-    assert all(d["text"] for d in sample["documents"])
+    assert sample["notice"]  # the fictional-company notice, shown with the sample
+    assert all("text" not in d for d in sample["documents"])  # fetched one at a time
+    assert {d["kind"] for d in broken} == {"wrong_total", "missing_field"}
     results = snapshot["results"]
     statuses = {r["status"] for r in results["documents"]}
     assert {"verified", "rejected", "needs_review", "pending"} <= statuses
@@ -140,6 +142,10 @@ def test_a_snapshot_that_breaks_the_contract_is_refused_with_its_path(
         (lambda s: s["results"].update(calls_session=3), "calls_session"),
         (lambda s: s["results"]["documents"][0].update(status="lost"), "status"),
         (lambda s: s["sample"]["documents"][0].pop("broken"), "missing broken"),
+        (lambda s: s["sample"].update(notice=" "), "sample.notice"),
+        (lambda s: s["sample"].pop("notice"), "missing notice"),
+        (lambda s: s["sample"]["documents"][0].update(kind="typo"), "kind"),
+        (lambda s: s["sample"]["documents"][0].update(text="a document"), "unexpected text"),
     ],
 )
 def test_a_live_snapshot_that_breaks_its_rules_is_refused(change: Any, path: str) -> None:
