@@ -63,7 +63,7 @@ def test_the_live_fixture_shows_the_sample_and_what_the_model_made_of_it() -> No
     assert broken
     assert all(d["broken"].startswith("broken because ") for d in broken)
     assert sample["notice"]  # the fictional-company notice, shown with the sample
-    assert all("text" not in d for d in sample["documents"])  # fetched one at a time
+    assert all(d["text"] for d in sample["documents"])  # optional, still present here
     assert {d["kind"] for d in broken} == {"wrong_total", "missing_field"}
     results = snapshot["results"]
     statuses = {r["status"] for r in results["documents"]}
@@ -128,6 +128,13 @@ def test_a_snapshot_that_breaks_the_contract_is_refused_with_its_path(
         validate_snapshot(_broken(change))
 
 
+def test_a_sample_document_s_text_is_optional() -> None:
+    snapshot = copy.deepcopy(fixture(LIVE_FIXTURE))
+    for document in snapshot["sample"]["documents"]:
+        del document["text"]
+    validate_snapshot(snapshot)  # the page fetches texts through GET /api/sample/<id>
+
+
 @pytest.mark.parametrize(
     ("change", "path"),
     [
@@ -145,7 +152,8 @@ def test_a_snapshot_that_breaks_the_contract_is_refused_with_its_path(
         (lambda s: s["sample"].update(notice=" "), "sample.notice"),
         (lambda s: s["sample"].pop("notice"), "missing notice"),
         (lambda s: s["sample"]["documents"][0].update(kind="typo"), "kind"),
-        (lambda s: s["sample"]["documents"][0].update(text="a document"), "unexpected text"),
+        (lambda s: s["sample"]["documents"][0].update(text=None), "text"),
+        (lambda s: s["sample"]["documents"][0].update(page=1), "unexpected page"),
     ],
 )
 def test_a_live_snapshot_that_breaks_its_rules_is_refused(change: Any, path: str) -> None:
