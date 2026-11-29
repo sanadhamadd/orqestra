@@ -56,7 +56,6 @@ import logging
 import math
 import os
 import sys
-import threading
 import time
 from collections.abc import Mapping, Sequence
 from datetime import timedelta
@@ -254,7 +253,22 @@ def invoice_delay_refusal(workload: WorkloadName, delay: float) -> str | None:
     return None
 
 
-def slowed(handler: Handler, delay: float, stopping: threading.Event) -> Handler:
+class StopFlag:
+    """A stop request the slow-motion wait reads, set without taking any lock.
+
+    ``request_stop`` runs inside the signal handler, which must take no lock (DEC-049,
+    ``orqestra.worker.shutdown``): a ``threading.Event`` would take its condition's lock
+    when set. One attribute assignment takes none, and the wait reads the flag at least
+    every ``DELAY_STEP`` seconds.
+    """
+
+    __slots__ = ("requested",)
+
+    def __init__(self) -> None:
+        self.requested = False
+
+
+def slowed(handler: Handler, delay: float, stopping: StopFlag) -> Handler:
     """``handler``, after a wait of ``delay`` seconds per invoice of a batch payload.
 
     The dashboard's slow motion: the wait runs on the handler thread, inside the attempt,
@@ -269,7 +283,7 @@ def slowed(handler: Handler, delay: float, stopping: threading.Event) -> Handler
         items = payload.get("items") if isinstance(payload, dict) else None
         if isinstance(items, list):
             deadline = time.monotonic() + delay * len(items)
-            while not stopping.is_set():
+            while not stopping.requested:
                 left = deadline - time.monotonic()
                 if left <= 0 or context.cancellation.wait(min(DELAY_STEP, left)):
                     break
@@ -282,15 +296,16 @@ class _SlowMotionWorker(Worker):
     """A worker whose stop request also ends its handler's slow-motion wait.
 
     Handlers are not told about shutdown (DEC-049), so this is how ``slowed`` learns of
-    one: ``stop_on_signal`` calls ``request_stop``, which sets ``stopping`` first.
+    one: ``stop_on_signal`` calls ``request_stop``, which sets ``stopping`` first. Like
+    ``Worker.request_stop`` it takes no lock: it only assigns the flag.
     """
 
-    def __init__(self, *, stopping: threading.Event, **kwargs: Any) -> None:
+    def __init__(self, *, stopping: StopFlag, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self._stopping = stopping
 
     def request_stop(self) -> None:
-        self._stopping.set()
+        self._stopping.requested = True
         super().request_stop()
 
 
@@ -388,7 +403,7 @@ def build_worker(
             connect=connect,
             usage=sink,
         )
-    stopping = threading.Event()
+    stopping = StopFlag()
     return _SlowMotionWorker(
         stopping=stopping,
         registry=HandlerRegistry({JOB_KIND: slowed(handler, invoice_delay, stopping)}),

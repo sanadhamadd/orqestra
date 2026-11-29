@@ -315,9 +315,9 @@ def test_an_invoice_delay_slows_the_handler_and_its_stop_ends_the_wait() -> None
     worker = _built(0.2)
     assert isinstance(worker, benchmarks.worker._SlowMotionWorker)
     assert _handler_name(worker) == "slowed.<locals>.run"
-    assert not worker._stopping.is_set()
+    assert worker._stopping.requested is False
     worker.request_stop()
-    assert worker._stopping.is_set()
+    assert worker._stopping.requested is True
 
 
 @pytest.mark.usefixtures("bench_settings")
@@ -360,7 +360,7 @@ def _timed(handler: Any, context: TaskContext, payload: JsonValue) -> float:
 
 def test_slowed_waits_its_delay_per_invoice_then_calls_the_handler() -> None:
     inner = _Inner()
-    slowed = benchmarks.worker.slowed(inner, 0.01, threading.Event())
+    slowed = benchmarks.worker.slowed(inner, 0.01, benchmarks.worker.StopFlag())
     took = _timed(slowed, _context(threading.Event()), _batch(20))
     assert took >= 0.2
     assert took < 2.0  # a bound on scheduling, not an expectation
@@ -370,7 +370,8 @@ def test_slowed_waits_its_delay_per_invoice_then_calls_the_handler() -> None:
 def test_slowed_ends_its_wait_at_once_on_cancellation() -> None:
     inner = _Inner()
     cancelled = threading.Event()
-    slowed = benchmarks.worker.slowed(inner, 1.0, threading.Event())  # 20 s if not interrupted
+    stopping = benchmarks.worker.StopFlag()
+    slowed = benchmarks.worker.slowed(inner, 1.0, stopping)  # 20 s if not interrupted
     threading.Timer(0.1, cancelled.set).start()
     took = _timed(slowed, _context(cancelled), _batch(20))
     assert took < 0.1 + 0.5
@@ -379,9 +380,13 @@ def test_slowed_ends_its_wait_at_once_on_cancellation() -> None:
 
 def test_slowed_ends_its_wait_at_once_on_a_stop() -> None:
     inner = _Inner()
-    stopping = threading.Event()
+    stopping = benchmarks.worker.StopFlag()
     slowed = benchmarks.worker.slowed(inner, 1.0, stopping)
-    threading.Timer(0.1, stopping.set).start()
+
+    def stop() -> None:
+        stopping.requested = True
+
+    threading.Timer(0.1, stop).start()
     took = _timed(slowed, _context(threading.Event()), _batch(20))
     assert took < 0.1 + 0.5
     assert inner.calls[0][1] is False  # not cancelled: the task finishes at full speed
@@ -389,7 +394,7 @@ def test_slowed_ends_its_wait_at_once_on_a_stop() -> None:
 
 def test_slowed_passes_a_payload_that_is_not_a_batch_straight_through() -> None:
     inner = _Inner()
-    slowed = benchmarks.worker.slowed(inner, 1.0, threading.Event())
+    slowed = benchmarks.worker.slowed(inner, 1.0, benchmarks.worker.StopFlag())
     assert _timed(slowed, _context(threading.Event()), {"message": "not a batch"}) < 0.5
     assert len(inner.calls) == 1
 
@@ -406,3 +411,21 @@ def test_a_slowed_worker_says_so_in_its_log(
     monkeypatch.setattr(benchmarks.worker, "run_until_signalled", lambda worker: None)
     assert benchmarks.worker.main(["--invoice-delay", delay]) == 0
     assert ('"event": "slow_motion"' in capsys.readouterr().err) is labelled
+
+
+@pytest.mark.usefixtures("bench_settings")
+def test_a_stop_request_sets_a_lock_free_flag_and_ends_a_running_wait_within_a_step() -> None:
+    # request_stop runs inside the signal handler, which must take no lock (DEC-049). The
+    # flag is one plain slot: no Event, no Condition, nothing that can block.
+    worker = _built(1.0)
+    assert isinstance(worker, benchmarks.worker._SlowMotionWorker)
+    stopping = worker._stopping
+    assert type(stopping) is benchmarks.worker.StopFlag
+    assert benchmarks.worker.StopFlag.__slots__ == ("requested",)
+    inner = _Inner()
+    slowed = benchmarks.worker.slowed(inner, 1.0, stopping)  # 20 s if not interrupted
+    threading.Timer(0.1, worker.request_stop).start()
+    took = _timed(slowed, _context(threading.Event()), _batch(20))
+    assert stopping.requested is True
+    assert took < 0.1 + benchmarks.worker.DELAY_STEP + 0.3  # within a step of the stop
+    assert inner.calls[0][1] is False  # not cancelled: the task finishes at full speed
