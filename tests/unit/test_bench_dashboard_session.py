@@ -100,6 +100,8 @@ class World:
     clock: float = 1000.0
     foreign: int = 0
     stop_raises: bool = False
+    fail_start_at: int | None = None  # the fleet's start that raises
+    identity_raises: bool = False
     cut_seconds: float = 0.0
     reports_threads: list[str] = field(default_factory=list)
     reports_gate: threading.Event | None = None
@@ -124,6 +126,8 @@ class FakeFleet:
         self.started = 0
 
     def start(self) -> FakeHandle:
+        if self.world.fail_start_at == self.started + 1:
+            raise OSError("cannot fork")
         self.started += 1
         handle = FakeHandle(FakeProcess(40_000 + self.started))
         self.workers.append(handle)
@@ -303,7 +307,7 @@ def _parts(world: World) -> Parts:
         migrate=_migrate(world),
         submit=_submit(world),
         foreign_workers=lambda url: world.foreign,
-        identity=lambda pid: ("Sun Nov 29 12:00:00 2026", "python -m benchmarks.worker"),
+        identity=lambda pid: _identity(world, pid),
         kill=lambda: FakeKill(world),
         freeze=lambda seconds: FakeFreeze(world, seconds),
         cut=lambda proxy: DatabaseCut(proxy, seconds=world.cut_seconds),
@@ -311,6 +315,12 @@ def _parts(world: World) -> Parts:
         reports=_reports(world),
         clock=lambda: world.clock,
     )
+
+
+def _identity(world: World, pid: int) -> tuple[str, str]:
+    if world.identity_raises:
+        raise subprocess.TimeoutExpired(["ps"], 10)
+    return ("Sun Nov 29 12:00:00 2026", "python -m benchmarks.worker")
 
 
 def _session(tmp_path: Path, world: World) -> Session:
@@ -892,3 +902,55 @@ def test_a_dashboard_worker_passes_its_own_start_up_budget_check() -> None:
         max_provider_calls_per_attempt=cap,
         provider_call_timeout=call_timeout,
     )
+
+
+@pytest.mark.parametrize("failure", ["second start", "pid file"])
+def test_a_start_that_fails_part_way_stops_the_workers_it_started(
+    tmp_path: Path, failure: str
+) -> None:
+    world = World(fail_start_at=2) if failure == "second start" else World(identity_raises=True)
+    session = _session(tmp_path, world)
+    assert session.request(Start(invoices=100, batch=25, workers=3)) is None
+    session.tick()
+    snapshot = session.snapshot()
+    assert snapshot["phase"] == Phase.FAILED
+    assert snapshot["events"][-1]["kind"] == EventKind.FAILED_START
+    assert world.fleet is not None
+    assert world.fleet.workers  # some had started
+    assert all(handle.exited is not None for handle in world.fleet.workers)  # all stopped
+    assert world.log == [
+        "fleet.settle",
+        "fleet.stop",
+        "reader.close",
+        "harness.close",
+        "proxy.close",
+    ]
+    assert session.request(Start(invoices=100, batch=25, workers=2)) is None  # a retry may run
+
+
+def test_a_reset_drops_a_queued_reports_run_without_waiting(tmp_path: Path) -> None:
+    world = World()
+    session = _running(tmp_path, world)  # no reports thread: the run is only ever queued
+    assert session.request(RefreshReports()) is None
+    session.tick()
+    assert session._reports_pending == 1
+    began = time.monotonic()
+    assert session.request(Reset()) is None
+    session.tick()
+    assert time.monotonic() - began < 5.0
+    assert session._reports_pending == 0
+    assert "reset" in world.log
+
+
+def test_a_reset_keeps_the_pid_file_of_workers_that_were_not_reaped(tmp_path: Path) -> None:
+    world = World(stop_raises=True)
+    session = _running(tmp_path, world)
+    run_dir = next((tmp_path / "dashboard").iterdir())
+    assert session.request(Stop()) is None
+    with pytest.raises(RuntimeError, match="stop failed"):
+        session.tick()
+    assert session.snapshot()["phase"] == Phase.FAILED  # not stuck stopping: Reset is possible
+    assert session.request(Reset()) is None
+    session.tick()
+    assert (run_dir / "pids").exists()
+    assert "PID file is kept" in session.snapshot()["events"][-1]["text"]

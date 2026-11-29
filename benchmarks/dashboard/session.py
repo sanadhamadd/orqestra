@@ -804,6 +804,7 @@ class Run:
     stopped_by_session: bool = False
     paused: bool = False
     ended: bool = False
+    reaped: bool = False  # every worker was stopped and reaped
     finished: bool = False  # the job ended (no task queued or running)
 
     def current(self) -> Armed | None:
@@ -859,8 +860,8 @@ class Session:
         self._used = False  # the schema has had a run: reset it before the next
         self._reports: Reports | None = None
         self._reports_busy = False
-        self._reports_idle = threading.Event()
-        self._reports_idle.set()
+        self._reports_pending = 0  # queued or running reports runs
+        self._reports_done = threading.Condition()
         self._last_now: datetime | None = None
         self._closing = threading.Event()
         self._threads: list[threading.Thread] = []
@@ -927,12 +928,14 @@ class Session:
     def tick(self) -> None:
         """One conductor step: a command, the run's progress, the drill, the watches, the
         exits and the rows, then a new snapshot."""
-        with contextlib.suppress(queue.Empty):
-            self._take(self._commands.get_nowait())
-        run = self._run
-        if run is not None and not run.ended:
-            self._advance(run)
-        self._publish()
+        try:
+            with contextlib.suppress(queue.Empty):
+                self._take(self._commands.get_nowait())
+            run = self._run
+            if run is not None and not run.ended:
+                self._advance(run)
+        finally:
+            self._publish()  # also after an error: the page shows where things stand
 
     def _take(self, command: Command) -> None:
         action = self._actions()[_ACTION_OF[type(command)]]  # type: ignore[literal-required]
@@ -980,7 +983,7 @@ class Session:
         self._publish()
         try:
             self._run = self._launch(command)
-        except (DemoAbortedError, ValueError, OSError, psycopg.Error, RuntimeError) as exc:
+        except Exception as exc:  # every launch failure is told, never raised
             self._event(EventKind.FAILED_START, f"the run did not start: {_first(exc)}")
             self._phase = Phase.FAILED
             return
@@ -1022,6 +1025,7 @@ class Session:
         settings = bench_settings(DASHBOARD_SETTINGS)
         proxy = self._parts.proxy(self._url)
         opened: list[Any] = [proxy]
+        fleet: DrillFleet | None = None
         try:
             env = allowed_environment(process_environment(proxy.url(self._url), DASHBOARD_SETTINGS))
             fleet = self._parts.fleet(dashboard_worker_command(), env, raw_dir)
@@ -1052,6 +1056,13 @@ class Session:
                 fleet.start()
             self._write_pids(run)
         except BaseException:
+            # No run exists yet, so nothing else could ever stop these workers: stop the
+            # ones that started, in the run's order, before closing the rest.
+            if fleet is not None:
+                with contextlib.suppress(Exception):
+                    fleet.settle()
+                with contextlib.suppress(Exception):
+                    fleet.stop(timeout=settings.shutdown_timeout.total_seconds() + 10.0)
             for thing in reversed(opened):
                 with contextlib.suppress(Exception):
                     thing.close()
@@ -1360,6 +1371,19 @@ class Session:
         run.stopped_by_session = True
         reaped = False
         try:
+            self._stop_in_order(run)
+            reaped = run.reaped
+        except BaseException:
+            self._phase = Phase.FAILED  # never stuck stopping: Reset stays possible
+            raise
+        self._phase = phase
+        if said is not None:
+            self._event(EventKind.STOPPED, said)
+        if reaped and report:
+            self._queue_reports(with_checks=run.finished)
+
+    def _stop_in_order(self, run: Run) -> None:
+        try:
             for armed in run.drills:
                 armed.drill.release()
         finally:
@@ -1368,7 +1392,7 @@ class Session:
             finally:
                 try:
                     run.fleet.stop(timeout=run.shutdown + 10.0)
-                    reaped = True
+                    run.reaped = True
                 finally:
                     try:
                         for armed in run.drills:
@@ -1382,11 +1406,6 @@ class Session:
                                 run.harness.close()
                             with contextlib.suppress(Exception):
                                 run.reader.close()
-        self._phase = phase
-        if said is not None:
-            self._event(EventKind.STOPPED, said)
-        if reaped and report:
-            self._queue_reports(with_checks=run.finished)
 
     def _final_read(self, run: Run) -> None:
         """The rows once the workers are stopped, and what they show of the drills."""
@@ -1401,9 +1420,17 @@ class Session:
 
     def _do_reset(self) -> None:
         run = self._run
+        files = "no files to remove"
         if run is not None:
             self._end_run(Phase.IDLE, None, report=False)
-            shutil.rmtree(run.raw_dir, ignore_errors=True)
+            if run.reaped:
+                shutil.rmtree(run.raw_dir, ignore_errors=True)
+                files = "its files removed"
+            else:  # its PID file stays, so a later start-up can still find those workers
+                files = (
+                    "the last run's workers were not all reaped, so its PID file is kept for "
+                    "the start-up cleanup"
+                )
         self._run = None  # from here on, no reports result of that run is shown
         if self._used:
             self._await_reports()
@@ -1411,7 +1438,7 @@ class Session:
         self._used = False
         self._reports = None
         self._phase = Phase.IDLE
-        self._event(EventKind.RESET, "reset: the run's schema is fresh and its files removed")
+        self._event(EventKind.RESET, f"reset: the run's schema is fresh; {files}")
 
     # --- reports ---
 
@@ -1428,6 +1455,8 @@ class Session:
         )
         with self._lock:
             self._reports_busy = True
+        with self._reports_done:
+            self._reports_pending += 1  # before the put: a reset can never miss it
         self._report_jobs.put(
             ReportRequest(
                 run.run_id,
@@ -1452,13 +1481,22 @@ class Session:
                 job = self._report_jobs.get_nowait()
             except queue.Empty:
                 break
-            closing = closing or job is None
+            if job is None:
+                closing = True
+            else:
+                self._report_finished()  # dropped, never run
         if closing:
             self._report_jobs.put(None)
-        if not self._reports_idle.wait(REPORTS_AWAIT):
-            logger.warning("a reports run outlived %s s before a reset", REPORTS_AWAIT)
+        with self._reports_done:
+            if not self._reports_done.wait_for(lambda: self._reports_pending == 0, REPORTS_AWAIT):
+                logger.warning("a reports run outlived %s s before a reset", REPORTS_AWAIT)
         with self._lock:
             self._reports_busy = False
+
+    def _report_finished(self) -> None:
+        with self._reports_done:
+            self._reports_pending -= 1
+            self._reports_done.notify_all()
 
     def _current(self, run_id: str) -> bool:
         run = self._run
@@ -1469,7 +1507,6 @@ class Session:
             job = self._report_jobs.get()
             if job is None:
                 return
-            self._reports_idle.clear()
             try:
                 reports = self._parts.reports(job)
             except Exception as exc:
@@ -1480,7 +1517,7 @@ class Session:
                     self._reports_busy = False
                 continue
             finally:
-                self._reports_idle.set()
+                self._report_finished()
             if not self._current(job.run_id):
                 continue  # a reset or a new run since: never shown with another run
             with self._lock:
