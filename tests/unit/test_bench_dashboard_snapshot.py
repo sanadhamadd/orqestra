@@ -62,7 +62,9 @@ def test_the_live_fixture_shows_the_sample_and_what_the_model_made_of_it() -> No
     broken = [d for d in sample["documents"] if d["broken"]]
     assert broken
     assert all(d["broken"].startswith("broken because ") for d in broken)
-    assert all(d["text"] for d in sample["documents"])
+    assert sample["notice"]  # the fictional-company notice, shown with the sample
+    assert all(d["text"] for d in sample["documents"])  # optional, still present here
+    assert {d["kind"] for d in broken} == {"wrong_total", "missing_field"}
     results = snapshot["results"]
     statuses = {r["status"] for r in results["documents"]}
     assert {"verified", "rejected", "needs_review", "pending"} <= statuses
@@ -126,6 +128,13 @@ def test_a_snapshot_that_breaks_the_contract_is_refused_with_its_path(
         validate_snapshot(_broken(change))
 
 
+def test_a_sample_document_s_text_is_optional() -> None:
+    snapshot = copy.deepcopy(fixture(LIVE_FIXTURE))
+    for document in snapshot["sample"]["documents"]:
+        del document["text"]
+    validate_snapshot(snapshot)  # the page fetches texts through GET /api/sample/<id>
+
+
 @pytest.mark.parametrize(
     ("change", "path"),
     [
@@ -140,6 +149,11 @@ def test_a_snapshot_that_breaks_the_contract_is_refused_with_its_path(
         (lambda s: s["results"].update(calls_session=3), "calls_session"),
         (lambda s: s["results"]["documents"][0].update(status="lost"), "status"),
         (lambda s: s["sample"]["documents"][0].pop("broken"), "missing broken"),
+        (lambda s: s["sample"].update(notice=" "), "sample.notice"),
+        (lambda s: s["sample"].pop("notice"), "missing notice"),
+        (lambda s: s["sample"]["documents"][0].update(kind="typo"), "kind"),
+        (lambda s: s["sample"]["documents"][0].update(text=None), "text"),
+        (lambda s: s["sample"]["documents"][0].update(page=1), "unexpected page"),
     ],
 )
 def test_a_live_snapshot_that_breaks_its_rules_is_refused(change: Any, path: str) -> None:

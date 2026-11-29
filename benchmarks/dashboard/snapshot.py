@@ -41,7 +41,11 @@ here or by the session, in Python, where it is tested. The page never re-derives
   (a real model's own latency is slow enough to watch); ``honesty``: the line the page
   always shows, ``honesty_line(provider, model)``.
 - ``sample``: the sample company and its documents, as the visitor sees them before a
-  run (``Sample``), or None when the run uses synthetic invoices only.
+  run (``Sample``), or None when the run uses synthetic invoices only. Its ``notice``,
+  that the company is fictional, is shown whenever the sample is. A document carries its
+  ``kind`` and a summary. Its ``text`` is optional and on its way out: the sample never
+  changes during a session, so the page fetches one document's full text when it opens
+  it (``GET /api/sample/<id>``) instead of receiving 100 texts with every snapshot.
 - ``results``: what the run made of each sample document (``Results``): the expected and
   extracted value of every field, the status, the calls, latency and cost, and the run's
   and the session's call counts against their caps; None until a sample run has begun.
@@ -56,7 +60,7 @@ from collections.abc import Mapping
 from dataclasses import asdict
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, TypedDict, Union, get_args, get_origin, get_type_hints
+from typing import Any, NotRequired, TypedDict, Union, get_args, get_origin, get_type_hints
 
 from benchmarks.dashboard import CAPS, INVOICE_DELAY, Provider, honesty_line
 from orqestra.domain.states import AttemptState, TaskState
@@ -118,6 +122,17 @@ class EventKind(StrEnum):
     DATABASE_CUT = "database_cut"  # every worker connection cut at the proxy (drill d3a)
     DATABASE_BACK = "database_back"  # the proxy accepts connections again
     COMPLETED_AFTER_CUT = "completed_after_cut"  # the first task completed after the outage
+
+
+class SampleKind(StrEnum):
+    """What a sample document is built to exercise (``benchmarks.documents.Kind``)."""
+
+    CLEAN = "clean"
+    MISSING_FIELD = "missing_field"
+    WRONG_TOTAL = "wrong_total"
+    ODD_NUMBERS = "odd_numbers"
+    ODD_DATES = "odd_dates"
+    NOISE = "noise"
 
 
 class DocumentStatus(StrEnum):
@@ -233,13 +248,17 @@ class SampleDocument(TypedDict):
     id: str
     supplier: str
     title: str
-    text: str  # the full document, as the model reads it
+    kind: SampleKind
+    # The full document, kept optional while the page moves to GET /api/sample/<id>;
+    # sample_view() leaves it out. It is removed once the page fetches texts (D9).
+    text: NotRequired[str]
     broken: str | None  # "broken because ...", for a deliberately broken document
     expected_status: DocumentStatus
 
 
 class Sample(TypedDict):
     company: Company
+    notice: str  # that the company is fictional, shown whenever the sample is
     documents: list[SampleDocument]
 
 
@@ -372,6 +391,8 @@ def _check_sample(snapshot: Mapping[str, Any]) -> None:
     sample, results = snapshot["sample"], snapshot["results"]
     ids: set[str] = set()
     if sample is not None:
+        if not sample["notice"].strip():
+            _fail("snapshot.sample.notice", "the sample says it is fictional")
         documents = sample["documents"]
         if len(documents) > CAPS.sample_documents_max:
             _fail("snapshot.sample.documents", f"more than {CAPS.sample_documents_max}")
@@ -444,15 +465,16 @@ def _check_typed_dict(value: object, expected: Any, path: str) -> None:
     if not isinstance(value, dict):
         _fail(path, f"must be an object ({expected.__name__})")
     assert isinstance(value, dict)
-    hints = get_type_hints(expected)
-    missing = sorted(set(hints) - set(value))
+    hints = get_type_hints(expected)  # NotRequired is stripped; __required_keys__ keeps it
+    missing = sorted(set(expected.__required_keys__) - set(value))
     extra = sorted(set(value) - set(hints))
     if missing:
         _fail(path, f"missing {', '.join(missing)}")
     if extra:
         _fail(path, f"unexpected {', '.join(extra)}")
     for key, hint in hints.items():
-        _check(value[key], hint, f"{path}.{key}")
+        if key in value:
+            _check(value[key], hint, f"{path}.{key}")
 
 
 def _check_scalar(value: object, expected: Any, path: str) -> None:
