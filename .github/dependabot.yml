@@ -39,3 +39,13 @@ updates:
       # dump and restore, and the CI service image in ci.yml in the same change.
       - dependency-name: postgres
         update-types: ["version-update:semver-major"]
+
+  # The Codespaces workspace image (.devcontainer/compose.yaml); the root entry scans / only.
+  - package-ecosystem: docker-compose
+    directory: /.devcontainer
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 2
+    groups:
+      devcontainer:
+        patterns: ["*"]
