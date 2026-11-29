@@ -25,6 +25,8 @@ const API = {
   reset: "/api/reset",
   reports: "/api/reports",
   sample: "/api/sample/", // + a document id: one sample document's full text
+  sample_view: "/api/sample", // the sample's company, notice and document summaries
+  providers: "/api/providers", // which providers a run may use now, or why not
 };
 const TOKEN_META = "orqestra-token";
 const TOKEN_HEADER = "X-Orqestra-Token";
@@ -78,6 +80,12 @@ const MARKED_EVENTS = new Set([
 
 const params = new URLSearchParams(window.location.search);
 const fixtureName = params.get("fixture");
+// Fixture mode's stand-ins for GET /api/sample and GET /api/providers (&providers=none|replay|all).
+const PROVIDER_CASES = ["none", "replay", "all"];
+const FIXTURE_STANDINS = {
+  sample_view: "fixtures/sample.json",
+  providers: `fixtures/providers-${PROVIDER_CASES.includes(params.get("providers")) ? params.get("providers") : "replay"}.json`,
+};
 const view = {
   received: 0, // performance.now() when the last snapshot arrived
   fixture: fixtureName !== null,
@@ -92,6 +100,8 @@ const view = {
   texts: new Map(), // id -> a sample document's full text, fetched once: the sample never changes
   textRequests: new Map(), // id -> the request in flight
   textFailures: new Map(), // id -> why its text could not be had, until the dialog is reopened
+  loadedSample: null, // the sample from Load sample data, shown while a snapshot carries none
+  offered: null, // the providers a run may use, from GET /api/providers
   latest: null,
 };
 
@@ -397,8 +407,9 @@ function renderReports(snapshot) {
 // --- the sample company ----------------------------------------------------------------------
 
 function renderSample(snapshot) {
-  const sample = snapshot.sample;
-  const results = snapshot.results;
+  // A sample run's snapshot carries the sample; before one, Load sample data may have loaded it.
+  const sample = snapshot.sample ?? view.loadedSample;
+  const results = snapshot.sample ? snapshot.results : null;
   byId("sample").hidden = sample === null;
   if (sample === null) return;
   const key = JSON.stringify([sample, results]);
@@ -710,6 +721,99 @@ async function loadRouter() {
   }
 }
 
+// --- loading and running the sample -------------------------------------------------------------
+
+// GET /api/sample and GET /api/providers (agreed with D5), or their committed stand-ins in fixture mode.
+async function readJson(name) {
+  const path = view.fixture ? FIXTURE_STANDINS[name] : API[name];
+  const headers = view.fixture ? {} : { Accept: "application/json", [TOKEN_HEADER]: token() };
+  const response = await fetch(path, { headers });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(body.reason || `status ${response.status}`);
+  return body;
+}
+
+async function loadSample(scroll = true) {
+  setText("reason-load-sample", "Loading the sample…");
+  try {
+    const [loaded, offered] = await Promise.all([readJson("sample_view"), readJson("providers")]);
+    view.loadedSample = loaded;
+    view.offered = offered;
+  } catch (problem) {
+    setText("reason-load-sample", `The sample could not be loaded: ${problem.message}.`);
+    return;
+  }
+  setText("reason-load-sample", "");
+  view.sampleKey = ""; // draw it now, even if a snapshot already showed the same sample
+  byId("sample-run").hidden = false;
+  if (view.latest) renderSample(view.latest);
+  renderChoice();
+  if (scroll) byId("sample").scrollIntoView({ block: "start" });
+}
+
+// Every option is shown; one that cannot be used now is disabled with the server's reason.
+function renderChoice() {
+  const offered = view.offered;
+  if (!offered) return;
+  const options = [...document.querySelectorAll('input[name="provider"]')];
+  for (const input of options) {
+    const availability = offered.providers[input.value];
+    input.disabled = !availability.available;
+    input.closest("label").classList.toggle("choice__option--off", !availability.available);
+    setText(`reason-provider-${input.value}`, availability.available ? "" : `Not available: ${availability.reason}.`);
+  }
+  const checked = options.find((input) => input.checked && !input.disabled);
+  if (!checked) {
+    const fallback = options.find((input) => input.value === offered.default && !input.disabled);
+    if (fallback) fallback.checked = true;
+  }
+  const sampleReadable = ["replay", "live"].some((name) => offered.providers[name].available);
+  setText(
+    "sample-run-none",
+    sampleReadable
+      ? ""
+      : "The sample needs the recorded answers or your own key; the offline double runs made-up invoices instead.",
+  );
+}
+
+async function runSample() {
+  setText("sample-run-error", "");
+  if (view.fixture) {
+    setText("sample-run-error", "Fixture mode: actions are not sent.");
+    return;
+  }
+  try {
+    view.offered = await readJson("providers"); // it may have changed: live calls can run out
+  } catch (problem) {
+    setText("sample-run-error", `The choices could not be checked: ${problem.message}.`);
+    return;
+  }
+  renderChoice();
+  const chosen = document.querySelector('input[name="provider"]:checked');
+  if (!chosen || chosen.disabled) {
+    setText("sample-run-error", "Choose one of the available options.");
+    return;
+  }
+  const options = {
+    method: "POST",
+    headers: { [TOKEN_HEADER]: token(), "Content-Type": "application/json" },
+    body: JSON.stringify({ ...formValues(), provider: chosen.value }),
+  };
+  try {
+    const response = await fetch(API.start, options);
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      setText("sample-run-error", body.reason || `Refused (${response.status}).`);
+      return;
+    }
+  } catch {
+    setText("sample-run-error", "The dashboard server did not answer.");
+    return;
+  }
+  byId("sample-run").hidden = true; // the run's own snapshot takes over from here
+  if (chosen.value === "double") view.loadedSample = null; // made-up invoices: no sample to show
+}
+
 // --- the loop --------------------------------------------------------------------------------
 
 function render(snapshot) {
@@ -752,6 +856,7 @@ async function loadFixture() {
     setText("connection", `Fixture mode: could not load ${path} (${problem.message}).`);
     return;
   }
+  if (params.get("load") === "1") await loadSample(false); // press Load sample data, for screenshots
   const wanted = params.get("doc");
   if (wanted) {
     const button = document.querySelector(`[data-document="${CSS.escape(wanted)}"]`);
@@ -764,6 +869,8 @@ function start() {
     button.addEventListener("click", () => send(button.dataset.action));
   }
   byId("document-close").addEventListener("click", closeDocument);
+  byId("load-sample").addEventListener("click", () => loadSample());
+  byId("sample-run-button").addEventListener("click", runSample);
   byId("document-dialog").addEventListener("close", () => {
     view.openDocument = null;
     if (view.returnTo) view.returnTo.focus();

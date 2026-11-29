@@ -13,8 +13,10 @@ read its source. Rendering is checked by hand in fixture mode (docs/dashboard.md
 
 import hashlib
 import html.parser
+import inspect
 import json
 import re
+import tempfile
 import types
 from enum import StrEnum
 from pathlib import Path
@@ -24,8 +26,10 @@ import pytest
 
 from benchmarks.dashboard import HONESTY, Provider
 from benchmarks.dashboard import snapshot as contract
+from benchmarks.dashboard.replay import READER, RecordingError, load_recording, recording_path
 from benchmarks.dashboard.sample import KINDS, SAMPLE_JSON, sample_view
 from benchmarks.dashboard.sample.company import COMPANY, SUPPLIERS
+from benchmarks.dashboard.session import Session
 from benchmarks.dashboard.snapshot import (
     CardState,
     DocumentStatus,
@@ -34,6 +38,7 @@ from benchmarks.dashboard.snapshot import (
     TileState,
     validate_snapshot,
 )
+from benchmarks.live import API_KEY_ENV
 
 pytestmark = pytest.mark.unit
 
@@ -329,6 +334,8 @@ def test_the_page_uses_the_agreed_server_interface() -> None:
         "/api/reset",
         "/api/reports",
         "/api/sample/",
+        "/api/sample",
+        "/api/providers",
     ):
         assert f'"{endpoint}"' in code, endpoint
     assert 'TOKEN_HEADER = "X-Orqestra-Token"' in code
@@ -402,6 +409,100 @@ def test_the_live_fixture_names_only_the_fictional_sample_s_parties() -> None:
         for field in result["fields"]:
             if field["name"] == "vendor_name":
                 assert {field["expected"], field["extracted"]} <= parties
+
+
+# --- loading and running the sample (D10, the interface agreed with D5) ------------------------
+
+STANDINS = STATIC / "fixtures"
+PROVIDER_CASES = ("none", "replay", "all")
+
+
+def _function(code: str, name: str) -> str:
+    start = code.index(f"function {name}(")
+    following = code.find("\nfunction ", start + 1)
+    following_async = code.find("\nasync function ", start + 1)
+    ends = [end for end in (following, following_async) if end != -1]
+    return code[start : min(ends)] if ends else code[start:]
+
+
+def test_the_sample_stand_in_is_exactly_sample_view() -> None:
+    standin = json.loads(text(STANDINS / "sample.json"))
+    assert standin == json.loads(json.dumps(sample_view()))
+
+
+def _missing_recording_reason() -> str:
+    with tempfile.TemporaryDirectory() as empty:
+        try:
+            load_recording(recording_path(READER, Path(empty)), READER)
+        except RecordingError as refused:
+            return str(refused)
+    raise AssertionError("an empty directory has a recording")
+
+
+@pytest.mark.parametrize("case", PROVIDER_CASES)
+def test_each_provider_stand_in_keeps_to_the_agreed_shape(case: str) -> None:
+    offered = json.loads(text(STANDINS / f"providers-{case}.json"))
+    assert set(offered) == {"default", "providers"}
+    assert set(offered["providers"]) == {provider.value for provider in Provider}
+    for availability in offered["providers"].values():
+        assert set(availability) == {"available", "reason"}
+        assert (availability["reason"] is None) is availability["available"]
+    assert offered["providers"]["double"]["available"] is True
+    assert offered["providers"][offered["default"]]["available"] is True
+    # The reasons are the session's own words, not the page's.
+    refusals = {
+        "replay": _missing_recording_reason(),
+        "live": "no OpenRouter key is set in this Codespace: add your own as a Codespaces "
+        f"secret named {API_KEY_ENV}",
+    }
+    assert "no OpenRouter key is set in this Codespace" in inspect.getsource(Session.providers)
+    for name, availability in offered["providers"].items():
+        if not availability["available"]:
+            assert availability["reason"] == refusals[name], (case, name)
+
+
+def test_fixture_mode_reads_the_stand_ins() -> None:
+    code = script_code()
+    assert 'sample_view: "fixtures/sample.json"' in code
+    assert "fixtures/providers-${" in code
+    assert 'const PROVIDER_CASES = ["none", "replay", "all"];' in code
+    for case in PROVIDER_CASES:
+        assert (STANDINS / f"providers-{case}.json").is_file()
+    assert "view.fixture ? FIXTURE_STANDINS[name] : API[name]" in code
+
+
+def test_the_page_loads_the_sample_and_shows_every_provider() -> None:
+    tags = page_tags().tags
+    load = [attrs for tag, attrs in tags if attrs.get("id") == "load-sample"]
+    assert len(load) == 1
+    assert "data-action" not in load[0]  # the data-action buttons stay exactly the Actions
+    radios = [attrs for tag, attrs in tags if tag == "input" and attrs.get("name") == "provider"]
+    assert [attrs.get("type") for attrs in radios] == ["radio"] * 3
+    assert {attrs.get("value") for attrs in radios} == {provider.value for provider in Provider}
+    ids = {attrs.get("id") for _, attrs in tags}
+    for provider in Provider:
+        assert f"reason-provider-{provider.value}" in ids  # an unavailable one says why
+    code = script_code()
+    choice = _function(code, "renderChoice")
+    assert "input.disabled = !availability.available;" in choice
+    assert "Not available: ${availability.reason}." in choice
+    assert "offered.default" in choice
+
+
+def test_the_run_sends_the_chosen_provider_after_checking_it_again() -> None:
+    run = _function(script_code(), "runSample")
+    assert "JSON.stringify({ ...formValues(), provider: chosen.value })" in run
+    assert "sample:" not in run  # replay and live imply the sample: no sample field
+    assert run.index('readJson("providers")') < run.index("fetch(API.start")
+    assert "if (!chosen || chosen.disabled)" in run
+    assert "body.reason" in run  # a 409 or 400 says why, in the server's words
+    assert "[TOKEN_HEADER]: token()" in run
+
+
+def test_the_loaded_sample_is_shown_until_a_run_s_snapshot_carries_one() -> None:
+    sample = _function(script_code(), "renderSample")
+    assert "const sample = snapshot.sample ?? view.loadedSample;" in sample
+    assert "const results = snapshot.sample ? snapshot.results : null;" in sample
 
 
 @pytest.mark.parametrize(
