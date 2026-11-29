@@ -685,6 +685,57 @@ button:disabled {
   font-size: 15px;
 }
 
+.notice {
+  display: inline-block;
+  margin: 0 0 12px;
+  padding: 6px 12px;
+  border: 2px solid var(--ink);
+  border-radius: 6px;
+  font-weight: 600;
+}
+
+.notice:empty {
+  display: none;
+}
+
+.kinds {
+  display: grid;
+  gap: 18px;
+}
+
+.kind {
+  padding-left: 12px;
+  border-left: 4px solid var(--line);
+}
+
+/* The deliberately broken kinds carry the gallery's dashed mark; the tricky but valid ones a
+   solid line; the clean ones a thin one. */
+.kind--missing_field,
+.kind--wrong_total {
+  border-left: 4px dashed var(--ink);
+}
+
+.kind--odd_numbers,
+.kind--odd_dates,
+.kind--noise {
+  border-left: 4px solid var(--ink);
+}
+
+.kind--clean {
+  border-left: 1px solid var(--line);
+}
+
+.kind__title {
+  margin: 0;
+  font-size: 20px;
+}
+
+.kind__why {
+  margin: 2px 0 10px;
+  font-size: 15px;
+  color: var(--line);
+}
+
 .gallery {
   list-style: none;
   margin: 0;
@@ -781,12 +832,36 @@ button:disabled {
   align-items: start;
 }
 
+/* A document is up to about 80 characters wide: below 1400 px its text needs the dialog's whole
+   width, so the results go underneath. */
+@media (max-width: 1400px) {
+  .document__body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.document__status {
+  margin: 0 0 8px;
+  font-size: 15px;
+}
+
+.document__status:empty {
+  display: none;
+}
+
+.document__status--refused {
+  padding: 8px 12px;
+  border-left: 6px solid var(--accent);
+  font-weight: 600;
+}
+
 .document__text {
   margin: 0;
   padding: 12px;
   border: 1px solid var(--line);
   border-radius: 6px;
-  white-space: pre-wrap;
+  /* Never wrapped: the two-column, receipt and table layouts line up only as written. */
+  white-space: pre;
   font-size: 14px;
   max-height: 64vh;
   overflow: auto;

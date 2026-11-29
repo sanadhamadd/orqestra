@@ -43,9 +43,9 @@ here or by the session, in Python, where it is tested. The page never re-derives
 - ``sample``: the sample company and its documents, as the visitor sees them before a
   run (``Sample``), or None when the run uses synthetic invoices only. Its ``notice``,
   that the company is fictional, is shown whenever the sample is. A document carries its
-  ``kind`` and a summary. Its ``text`` is optional and on its way out: the sample never
-  changes during a session, so the page fetches one document's full text when it opens
-  it (``GET /api/sample/<id>``) instead of receiving 100 texts with every snapshot.
+  ``kind`` and a summary, never its text: the sample never changes during a session, so
+  the page fetches one document's full text when it opens it (``GET /api/sample/<id>``)
+  instead of receiving 100 texts with every snapshot.
 - ``results``: what the run made of each sample document (``Results``): the expected and
   extracted value of every field, the status, the calls, latency and cost, and the run's
   and the session's call counts against their caps; None until a sample run has begun.
@@ -60,7 +60,7 @@ from collections.abc import Mapping
 from dataclasses import asdict
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, NotRequired, TypedDict, Union, get_args, get_origin, get_type_hints
+from typing import Any, TypedDict, Union, get_args, get_origin, get_type_hints
 
 from benchmarks.dashboard import CAPS, INVOICE_DELAY, Provider, honesty_line
 from orqestra.domain.states import AttemptState, TaskState
@@ -249,9 +249,6 @@ class SampleDocument(TypedDict):
     supplier: str
     title: str
     kind: SampleKind
-    # The full document, kept optional while the page moves to GET /api/sample/<id>;
-    # sample_view() leaves it out. It is removed once the page fetches texts (D9).
-    text: NotRequired[str]
     broken: str | None  # "broken because ...", for a deliberately broken document
     expected_status: DocumentStatus
 
