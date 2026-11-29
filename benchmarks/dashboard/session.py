@@ -58,8 +58,9 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime
+from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
 
@@ -67,7 +68,38 @@ import psycopg
 from psycopg import IsolationLevel
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
-from benchmarks.dashboard import CAPS, DASHBOARD_SETTINGS, HONESTY, INVOICE_DELAY, Provider
+from benchmarks import extract
+from benchmarks.dashboard import (
+    CAPS,
+    DASHBOARD_SETTINGS,
+    HONESTY,
+    INVOICE_DELAY,
+    Provider,
+    honesty_line,
+)
+from benchmarks.dashboard.live import (
+    LIVE_CALL_TIMEOUT,
+    SESSION_CALLS_FILE,
+    add_session_calls,
+    live_available,
+    live_choice,
+    live_command,
+    read_session_calls,
+    run_allowance,
+)
+from benchmarks.dashboard.replay import (
+    READER,
+    RECORDINGS_DIR,
+    Model,
+    Recording,
+    RecordingError,
+    has_key_shape,
+    load_models,
+    load_recording,
+    recording_path,
+    replay_command,
+)
+from benchmarks.dashboard.sample import document_id, sample_documents, sample_view
 from benchmarks.dashboard.snapshot import (
     MAX_EVENTS,
     SNAPSHOT_VERSION,
@@ -75,12 +107,16 @@ from benchmarks.dashboard.snapshot import (
     Actions,
     Card,
     CardState,
+    DocumentResult,
+    DocumentStatus,
     Event,
     EventKind,
+    FieldResult,
     Job,
     OracleCheck,
     Phase,
     Reports,
+    Results,
     Snapshot,
     Tile,
     lease_of,
@@ -100,6 +136,7 @@ from benchmarks.demo import (
     summary_against_oracle,
     usage_against_oracle,
 )
+from benchmarks.documents import Document
 from benchmarks.drills import (
     FREEZE_EXTRA,
     OUTAGE_SECONDS,
@@ -125,12 +162,19 @@ from benchmarks.generate import (
     expected_outcome,
     generate_invoices,
 )
+from benchmarks.live import API_KEY_ENV, BUDGET_FILE_NAME, create_budget_file, read_budget_file
+from benchmarks.ratelimit import LIMITER_MAX_WAIT
+from benchmarks.report import usd
 from benchmarks.run import (
+    LIVE_MAX_ATTEMPTS,
     MAX_ATTEMPTS,
+    RATE_LIMIT_FILE_NAME,
     Profile,
     WorkerHandle,
     bench_settings,
+    extract_cap,
     process_environment,
+    provider_worker_settings,
     worker_command,
 )
 from benchmarks.worker import DEFAULT_CAP
@@ -358,6 +402,12 @@ _READ_DUPLICATE_RESULTS = (
     "SELECT count(*) FROM (SELECT a.task_id FROM attempts a JOIN tasks t ON t.id = a.task_id "
     "WHERE t.job_id = %s AND a.state = 'succeeded' GROUP BY a.task_id HAVING count(*) > 1) d"
 )
+_READ_ITEMS = "SELECT result FROM tasks WHERE job_id = %s AND state = 'succeeded'"
+_READ_CALLS = (
+    "SELECT c.item_index, r.outcome, r.latency_ms, r.reported_amount FROM provider_calls c "
+    "LEFT JOIN provider_call_results r ON r.attempt_id = c.attempt_id "
+    "AND r.call_seq = c.call_seq WHERE c.job_id = %s ORDER BY c.attempt_id, c.call_seq"
+)
 _READ_FIRST_COMPLETION = (
     "SELECT t.task_key, a.attempt_number, a.finished_at FROM attempts a "
     "JOIN tasks t ON t.id = a.task_id WHERE t.job_id = %s AND a.state = 'succeeded' "
@@ -379,6 +429,16 @@ class AttemptRow:
 
 
 @dataclass(frozen=True, slots=True)
+class CallRow:
+    """One provider call of the job, from the ledger: the document it read and its result."""
+
+    item_index: int | None
+    outcome: str | None  # None: no result recorded (yet)
+    latency_ms: int | None
+    reported_amount: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class Rows:
     """One consistent read of the run: PostgreSQL's ``now()`` and the rows it goes with."""
 
@@ -387,6 +447,9 @@ class Rows:
     attempts: list[AttemptRow]
     intents: int
     results: int
+    # A sample run's: each document's item result, by its index, and every call.
+    items: dict[int, Mapping[str, Any]] = field(default_factory=dict)
+    calls: list[CallRow] = field(default_factory=list)
 
     def latest(self) -> dict[str, AttemptRow]:
         found: dict[str, AttemptRow] = {}
@@ -437,16 +500,18 @@ class Reader:
         conn.read_only = True
         return conn
 
-    def read(self, job_id: uuid.UUID) -> Rows:
+    def read(self, job_id: uuid.UUID, *, sample: bool = False) -> Rows:
         try:
-            return self._read(job_id)
+            return self._read(job_id, sample)
         except psycopg.OperationalError:
             with contextlib.suppress(Exception):
                 self.conn.close()
             self.conn = self._connect()
-            return self._read(job_id)
+            return self._read(job_id, sample)
 
-    def _read(self, job_id: uuid.UUID) -> Rows:
+    def _read(self, job_id: uuid.UUID, sample: bool) -> Rows:
+        items: dict[int, Mapping[str, Any]] = {}
+        calls: list[CallRow] = []
         with self.conn.transaction():
             now = _scalar(self.conn, _READ_NOW)
             tasks = {
@@ -455,11 +520,32 @@ class Reader:
             }
             attempts = [AttemptRow(*row) for row in self.conn.execute(_READ_ATTEMPTS, (job_id,))]
             ledger = self.conn.execute(_READ_LEDGER, (job_id, job_id)).fetchone()
+            if sample:
+                for (result,) in self.conn.execute(_READ_ITEMS, (job_id,)):
+                    for item in _item_results(result):
+                        items[int(item["index"])] = item
+                calls = [
+                    CallRow(index, outcome, latency, None if amount is None else str(amount))
+                    for index, outcome, latency, amount in self.conn.execute(_READ_CALLS, (job_id,))
+                ]
         assert ledger is not None
-        return Rows(now, tasks, attempts, int(ledger[0]), int(ledger[1]))
+        return Rows(now, tasks, attempts, int(ledger[0]), int(ledger[1]), items, calls)
 
     def close(self) -> None:
         self.conn.close()
+
+
+def _item_results(result: object) -> list[Mapping[str, Any]]:
+    """The item results of one succeeded extraction task (``extract.extraction_handler``)."""
+    if not isinstance(result, dict) or not isinstance(result.get("results"), list):
+        return []
+    return [
+        item
+        for item in result["results"]
+        if isinstance(item, dict)
+        and isinstance(item.get("index"), int)
+        and not isinstance(item.get("index"), bool)
+    ]
 
 
 def _scalar(conn: Conn, query: str, *params: object) -> Any:
@@ -491,9 +577,10 @@ def _iso(value: datetime | None) -> str | None:
 
 @dataclass(frozen=True, slots=True)
 class Start:
-    invoices: int = CAPS.invoices_default
+    invoices: int = CAPS.invoices_default  # synthetic invoices, the double only
     batch: int = CAPS.batch_default
     workers: int = CAPS.workers_default
+    provider: Provider | None = None  # None: the default (replay when it is available)
 
 
 @dataclass(frozen=True, slots=True)
@@ -545,9 +632,19 @@ _ACTION_OF: dict[type, str] = {
 }
 
 
-def start_refusal(command: Start) -> str | None:
-    """Why ``command`` is outside the caps, or None."""
+SAMPLE_BATCH_MAX = 100  # the sample has 100 documents
+
+
+def start_refusal(command: Start, provider: Provider = Provider.DOUBLE) -> str | None:
+    """Why ``command`` is outside the caps for ``provider``'s run, or None. A sample run
+    (replay, live) reads the sample's 100 documents, so its ``invoices`` do not apply."""
     caps = CAPS
+    if provider is not Provider.DOUBLE:
+        if not caps.batch_min <= command.batch <= SAMPLE_BATCH_MAX:
+            return f"the batch must be {caps.batch_min} to {SAMPLE_BATCH_MAX} for the sample"
+        if not caps.workers_min <= command.workers <= caps.workers_max:
+            return f"workers must be {caps.workers_min} to {caps.workers_max}"
+        return None
     if not caps.invoices_min <= command.invoices <= caps.invoices_max:
         return f"invoices must be {caps.invoices_min} to {caps.invoices_max}"
     if not caps.batch_min <= command.batch <= caps.batch_max:
@@ -557,6 +654,126 @@ def start_refusal(command: Start) -> str | None:
     if not caps.workers_min <= command.workers <= caps.workers_max:
         return f"workers must be {caps.workers_min} to {caps.workers_max}"
     return None
+
+
+# --- a sample run's results ---------------------------------------------------------------
+
+# The fields the page shows, in the sample's order (``benchmarks.dashboard.sample.FIELDS``).
+RESULT_FIELDS = (
+    "vendor_name",
+    "invoice_number",
+    "issue_date",
+    "due_date",
+    "currency",
+    "line_items",
+    "subtotal",
+    "tax",
+    "total",
+)
+_LINE_SCORES = tuple(f"line_items.{name}" for name in extract.LINE_FIELDS)
+
+
+def _amount_text(value: object) -> str | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None if value is None else str(value)
+    return f"{Decimal(value).scaleb(-2):.2f}"
+
+
+def _lines_text(value: object) -> str | None:
+    if not isinstance(value, list):
+        return None
+    shown = []
+    for line in value:
+        if not isinstance(line, dict):
+            continue
+        price = _amount_text(line.get("unit_price"))
+        shown.append(f"{line.get('quantity')} x {line.get('description')} @ {price}")
+    return "; ".join(shown)
+
+
+def field_text(name: str, value: object) -> str | None:
+    """One field's value as the page shows it, expected or read: amounts with two decimals,
+    lines as ``quantity x description @ price``, None when absent."""
+    if value is None:
+        return None
+    if name in extract.AMOUNT_FIELDS:
+        return _amount_text(value)
+    if name == "line_items":
+        return _lines_text(value)
+    return str(value)
+
+
+def document_result(
+    document: Document, item: Mapping[str, Any] | None, calls: Sequence[CallRow]
+) -> DocumentResult:
+    """What the run made of one sample document: its status against the expected one, each
+    field read against the correct answer, and its calls, latency and cost from the ledger."""
+    expected = document.expected.as_json()
+    read = item.get("fields") if item is not None else None
+    read_map: Mapping[str, Any] = read if isinstance(read, dict) else {}
+    scored = extract.score(document.expected, read_map if isinstance(read, dict) else None)
+    fields: list[FieldResult] = []
+    for name in RESULT_FIELDS:
+        if name == "line_items":
+            matched = all(scored.matched[n] == scored.expected[n] for n in _LINE_SCORES) and len(
+                read_map.get("line_items") or []
+            ) == len(document.expected.lines)
+        else:
+            matched = scored.matched[name] == scored.expected[name]
+        fields.append(
+            {
+                "name": name,
+                "expected": field_text(name, expected.get(name)),
+                "extracted": field_text(name, read_map.get(name)) if item is not None else None,
+                "match": item is not None and matched,
+            }
+        )
+    status = DocumentStatus.PENDING
+    if item is not None:
+        try:
+            status = DocumentStatus(str(item.get("status")))
+        except ValueError:
+            status = DocumentStatus.MALFORMED
+    expected_status = DocumentStatus(document.expected_status.value)
+    answered = [call for call in calls if call.outcome == "answered"]
+    amounts = [call.reported_amount for call in calls if call.reported_amount is not None]
+    return {
+        "id": document_id(document),
+        "status": status,
+        "expected_status": expected_status,
+        "exact": item is not None
+        and status is expected_status
+        and all(field["match"] for field in fields),
+        "fields": fields,
+        "calls": len(calls),
+        "latency_ms": answered[-1].latency_ms if answered else None,
+        "cost": usd(_sum_text(amounts)) if amounts else None,
+    }
+
+
+def _sum_text(amounts: Sequence[str]) -> str:
+    return format(sum((Decimal(amount) for amount in amounts), Decimal(0)), "f")
+
+
+def sample_results(documents: Sequence[Document], rows: Rows, calls_session: int) -> Results:
+    """The ``results`` section: every document's result and the run's totals."""
+    by_index: dict[int, list[CallRow]] = {}
+    for call in rows.calls:
+        if call.item_index is not None:
+            by_index.setdefault(call.item_index, []).append(call)
+    found = [
+        document_result(document, rows.items.get(document.index), by_index.get(document.index, []))
+        for document in documents
+    ]
+    amounts = [call.reported_amount for call in rows.calls if call.reported_amount is not None]
+    return {
+        "documents": found,
+        "calls_run": len(rows.calls),
+        "calls_session": max(calls_session, len(rows.calls)),
+        "cost_run": usd(_sum_text(amounts)) if amounts else None,
+        "exact": sum(1 for result in found if result["exact"]),
+        "processed": sum(1 for result in found if result["status"] != DocumentStatus.PENDING),
+    }
 
 
 # --- the parts a session is built from (the unit tests' seam) ---------------------------
@@ -581,7 +798,9 @@ class ReportRequest:
     url: str
     job_id: uuid.UUID
     raw_dir: Path
-    prepared: DemoTasks
+    prepared: DemoTasks | None  # the mix's oracle; None for a sample run
+    tasks: int
+    cap: int  # the calls an attempt may make
     expected_calls: Mapping[int, int]
     drills: tuple[tuple[str, Drill], ...]  # (label, drill), the run's drills that fired
     fleet: DrillFleet
@@ -606,7 +825,7 @@ def read_reports(request: ReportRequest) -> Reports:
     status = run(["job", "status", job], "status")
     summary = run(["job", "summary", job], "summary")
     usage = run(
-        ["job", "usage", job, "--max-provider-calls-per-attempt", str(DEFAULT_CAP)], "usage"
+        ["job", "usage", job, "--max-provider-calls-per-attempt", str(request.cap)], "usage"
     )
     checks: list[OracleCheck] = []
     with read_only_connection(request.url) as conn:
@@ -640,10 +859,13 @@ def _oracle_checks(
             "name": "no_duplicate_calls",
             "passed": duplicate_calls(calls, request.expected_calls) == 0,
         },
-        status_check(status.document, len(prepared.tasks)),
-        summary_against_oracle(summary.document, prepared.expected),
-        usage_against_oracle(usage.document, prepared.expected, prepared.bound),
+        status_check(status.document, request.tasks),
     ]
+    if prepared is not None:  # the mix's oracle; a sample run's quality is shown per document
+        found += [
+            summary_against_oracle(summary.document, prepared.expected),
+            usage_against_oracle(usage.document, prepared.expected, prepared.bound),
+        ]
     for label, drill in request.drills:
         for check in drill.checks(conn, request.job_id, request.fleet):
             found.append({"name": f"{label}: {check['name']}", "passed": check["passed"]})
@@ -669,6 +891,9 @@ class Parts:
     victim_watch: Callable[[], VictimWatch]
     reports: Callable[[ReportRequest], Reports]
     clock: Callable[[], float] = time.monotonic
+    environ: Mapping[str, str] = field(default_factory=lambda: os.environ)  # the key's presence
+    recordings: Path = RECORDINGS_DIR
+    live_dry_run: bool = False  # tests only: live workers on CannedTransport, no real call
 
 
 def _real_fleet(command: list[str], env: dict[str, str], log_dir: Path) -> DrillFleet:
@@ -782,7 +1007,7 @@ class Run:
     invoices: int
     batch: int
     raw_dir: Path
-    prepared: DemoTasks
+    prepared: DemoTasks | None  # the mix's oracle; None for a sample run
     keys: list[str]
     expected_calls: dict[int, int]
     cli_env: dict[str, str]
@@ -794,6 +1019,17 @@ class Run:
     quiet: float
     lease: float
     shutdown: float
+    provider: Provider = Provider.DOUBLE
+    model: str | None = None
+    cap: int = DEFAULT_CAP
+    documents: list[Document] | None = None  # a sample run's documents
+    budget_file: Path | None = None  # a live run's call counter
+    budget_max: int = 0
+    session_calls_before: int = 0  # a live run: the session's live calls before it
+    counted: bool = False  # its live calls were added to the session's
+    told_documents: set[int] = field(default_factory=set)
+    cap_told: bool = False
+    command: list[str] = field(default_factory=dashboard_worker_command)  # the workers' argv
     drills: list[Armed] = field(default_factory=list)
     counts: dict[str, int] = field(default_factory=dict)
     status: str = "queued"
@@ -835,6 +1071,28 @@ class Run:
 # --- the session -------------------------------------------------------------------------
 
 
+@dataclass(frozen=True, slots=True)
+class JobPlan:
+    """What a Start submits and how its workers run it."""
+
+    provider: Provider
+    model: str | None
+    kind: str
+    tasks: list[dict[str, Any]]
+    task_file: Path
+    max_attempts: int
+    invoices: int
+    prepared: DemoTasks | None
+    documents: list[Document] | None
+    expected_calls: dict[int, int]
+    cap: int
+    settings: dict[str, str]
+    what: str  # the job, in the submission event
+    budget_file: Path | None = None
+    budget_max: int = 0
+    session_calls_before: int = 0
+
+
 class Session:
     """See the module docstring."""
 
@@ -865,7 +1123,48 @@ class Session:
         self._last_now: datetime | None = None
         self._closing = threading.Event()
         self._threads: list[threading.Thread] = []
+        self._calls_path = build_dir / SESSION_CALLS_FILE
+        self._models: dict[str, Model] | None = None
+        self._recording: Recording | None = None
+        self._replay_refusal: str | None = None
+        self._models_refusal: str | None = None
+        self._load_recordings()
         self._published: Snapshot = self._build_snapshot()
+
+    def _load_recordings(self) -> None:
+        """The model names and the reader's recording, read once: a recording that fails
+        any check is never replayed, and the reason is what the page says."""
+        try:
+            self._models = load_models(self._parts.recordings / "models.json")
+        except (OSError, ValueError) as exc:
+            self._models_refusal = f"the model names cannot be read: {_first(exc)}"
+        try:
+            self._recording = load_recording(recording_path(READER, self._parts.recordings), READER)
+        except RecordingError as exc:
+            self._replay_refusal = str(exc)
+
+    def providers(self) -> dict[Provider, str | None]:
+        """Each provider a run may use now, or why it may not."""
+        live: str | None = None
+        if self._models is None:
+            live = self._models_refusal
+        elif not live_available(self._parts.environ):
+            live = (
+                "no OpenRouter key is set in this Codespace: add your own as a Codespaces "
+                f"secret named {API_KEY_ENV}"
+            )
+        elif run_allowance(read_session_calls(self._calls_path)) == 0:
+            live = f"this Codespace's {CAPS.calls_session_max} live calls are spent"
+        return {Provider.DOUBLE: None, Provider.REPLAY: self._replay_refusal, Provider.LIVE: live}
+
+    def default_provider(self) -> Provider:
+        """A visitor's default: the recorded answers when they can be replayed."""
+        return Provider.REPLAY if self._recording is not None else Provider.DOUBLE
+
+    def _provider_of(self, command: Start) -> tuple[Provider, str | None]:
+        provider = command.provider or self.default_provider()
+        refusal = self.providers()[provider]
+        return provider, refusal or start_refusal(command, provider)
 
     # --- the API the server uses ---
 
@@ -884,7 +1183,7 @@ class Session:
         the command, since the state may have moved, and tells a late refusal as an event.
         """
         if isinstance(command, Start):
-            refusal = start_refusal(command)
+            _, refusal = self._provider_of(command)
             if refusal is not None:
                 return refusal
         action = self._actions()[_ACTION_OF[type(command)]]  # type: ignore[literal-required]
@@ -966,7 +1265,7 @@ class Session:
     # --- start ---
 
     def _start(self, command: Start) -> None:
-        refusal = start_refusal(command)
+        provider, refusal = self._provider_of(command)
         if refusal is not None:
             self._event(EventKind.FAILED_START, f"start refused: {refusal}")
             return
@@ -982,14 +1281,14 @@ class Session:
         self._reports = None
         self._publish()
         try:
-            self._run = self._launch(command)
+            self._run = self._launch(command, provider)
         except Exception as exc:  # every launch failure is told, never raised
             self._event(EventKind.FAILED_START, f"the run did not start: {_first(exc)}")
             self._phase = Phase.FAILED
             return
         self._phase = Phase.RUNNING
 
-    def _launch(self, command: Start) -> Run:
+    def _launch(self, command: Start, provider: Provider) -> Run:
         if self._used:
             self._run = None  # no reports result of the last run is shown with this one
             self._await_reports()
@@ -1000,19 +1299,19 @@ class Session:
         raw_dir.mkdir(parents=True, exist_ok=True)
         cli_env = allowed_environment(process_environment(self._url, {}))
         self._parts.migrate(self._url, raw_dir, lambda tag, text: None, env=cli_env)
-        prepared = prepare_tasks(command.invoices, command.batch, raw_dir)
+        job = self._job_plan(command, provider, raw_dir)
         submitted = self._parts.submit(
             self._url,
             [
                 "job",
                 "submit",
                 "--kind",
-                JOB_KIND,
+                job.kind,
                 "--idempotency-key",
                 f"dashboard-{run_id}",
                 "--max-attempts",
-                str(MAX_ATTEMPTS),
-                str(prepared.task_file),
+                str(job.max_attempts),
+                str(job.task_file),
             ],
             raw_dir,
             "submit",
@@ -1022,13 +1321,13 @@ class Session:
             msg = f"orqestra job submit failed (exit {submitted.returncode})"
             raise DemoAbortedError(msg)
         job_id = uuid.UUID(str(submitted.document["job_id"]))
-        settings = bench_settings(DASHBOARD_SETTINGS)
+        settings = bench_settings(job.settings)
         proxy = self._parts.proxy(self._url)
         opened: list[Any] = [proxy]
         fleet: DrillFleet | None = None
         try:
-            env = allowed_environment(process_environment(proxy.url(self._url), DASHBOARD_SETTINGS))
-            fleet = self._parts.fleet(dashboard_worker_command(), env, raw_dir)
+            command_line, env = self._worker_side(job, proxy.url(self._url), raw_dir)
+            fleet = self._parts.fleet(command_line, env, raw_dir)
             harness = self._parts.harness(self._url)
             opened.append(harness)
             reader = self._parts.reader(self._url)
@@ -1036,12 +1335,12 @@ class Session:
             run = Run(
                 run_id=run_id,
                 job_id=job_id,
-                invoices=command.invoices,
+                invoices=job.invoices,
                 batch=command.batch,
                 raw_dir=raw_dir,
-                prepared=prepared,
-                keys=[str(task["task_key"]) for task in prepared.tasks],
-                expected_calls=expected_calls_by_item(command.invoices, command.batch, DEFAULT_CAP),
+                prepared=job.prepared,
+                keys=[str(task["task_key"]) for task in job.tasks],
+                expected_calls=job.expected_calls,
                 cli_env=cli_env,
                 proxy=proxy,
                 fleet=fleet,
@@ -1051,6 +1350,14 @@ class Session:
                 quiet=freeze_window(settings.db_operation_timeout),
                 lease=settings.lease.total_seconds(),
                 shutdown=settings.shutdown_timeout.total_seconds(),
+                provider=provider,
+                model=job.model,
+                cap=job.cap,
+                documents=job.documents,
+                budget_file=job.budget_file,
+                budget_max=job.budget_max,
+                session_calls_before=job.session_calls_before,
+                command=command_line,
             )
             for _ in range(command.workers):
                 fleet.start()
@@ -1071,11 +1378,103 @@ class Session:
         pids = ", ".join(str(h.process.pid) for h in fleet.workers)
         self._event(
             EventKind.SUBMITTED,
-            f"job {job_id}: {command.invoices} synthetic invoices in {len(prepared.tasks)} "
-            f"tasks of {command.batch}; {command.workers} workers started (pids {pids}), each "
-            "connected to PostgreSQL through the run's proxy",
+            f"job {job_id}: {job.what} in {len(job.tasks)} tasks of {command.batch}; "
+            f"{command.workers} workers started (pids {pids}), each connected to PostgreSQL "
+            "through the run's proxy",
         )
         return run
+
+    def _job_plan(self, command: Start, provider: Provider, raw_dir: Path) -> JobPlan:
+        """The run's job and how its workers run it, for ``provider``."""
+        if provider is Provider.DOUBLE:
+            prepared = prepare_tasks(command.invoices, command.batch, raw_dir)
+            return JobPlan(
+                provider=provider,
+                model=None,
+                kind=JOB_KIND,
+                tasks=prepared.tasks,
+                task_file=prepared.task_file,
+                max_attempts=MAX_ATTEMPTS,
+                invoices=command.invoices,
+                prepared=prepared,
+                documents=None,
+                expected_calls=expected_calls_by_item(command.invoices, command.batch, DEFAULT_CAP),
+                cap=DEFAULT_CAP,
+                settings=dict(DASHBOARD_SETTINGS),
+                what=f"{command.invoices} synthetic invoices",
+            )
+        documents = sample_documents()
+        tasks = build_tasks(
+            [document.text for document in documents], command.batch, LIVE_MAX_ATTEMPTS
+        )
+        task_file = raw_dir / "tasks.json"
+        task_file.write_bytes(encode_tasks(tasks))
+        cap = extract_cap(command.batch)
+        live = provider is Provider.LIVE
+        wait = timedelta(seconds=LIMITER_MAX_WAIT) if live else timedelta(0)
+        settings = provider_worker_settings(
+            DASHBOARD_SETTINGS, cap, LIVE_CALL_TIMEOUT, pacing_wait=wait
+        )
+        plan = JobPlan(
+            provider=provider,
+            model=None,
+            kind=extract.JOB_KIND,
+            tasks=tasks,
+            task_file=task_file,
+            max_attempts=LIVE_MAX_ATTEMPTS,
+            invoices=len(documents),
+            prepared=None,
+            documents=documents,
+            expected_calls={document.index: 1 for document in documents},
+            cap=cap,
+            settings=settings,
+            what=f"the sample's {len(documents)} documents",
+        )
+        if live:
+            assert self._models is not None
+            spent = read_session_calls(self._calls_path)
+            allowance = run_allowance(spent)
+            if allowance <= 0:
+                msg = f"this Codespace's {CAPS.calls_session_max} live calls are spent"
+                raise ValueError(msg)
+            budget_file = create_budget_file(raw_dir / BUDGET_FILE_NAME)
+            return replace(
+                plan,
+                model=self._models[READER].id,
+                budget_file=budget_file,
+                budget_max=allowance,
+                session_calls_before=spent,
+                what=f"{plan.what}, read live (at most {allowance} calls)",
+            )
+        assert self._recording is not None
+        return replace(
+            plan,
+            model=self._recording.model,
+            what=f"{plan.what}, answered from the recording of {self._recording.recorded_on}",
+        )
+
+    def _worker_side(
+        self, job: JobPlan, worker_url: str, raw_dir: Path
+    ) -> tuple[list[str], dict[str, str]]:
+        """The workers' argv and allow-listed environment. Only a live run's environment
+        holds the key (``process_environment`` adds it for a live choice); argv never does."""
+        if job.provider is Provider.DOUBLE:
+            env = process_environment(worker_url, job.settings)
+            return dashboard_worker_command(), allowed_environment(env)
+        if job.provider is Provider.REPLAY:
+            env = process_environment(worker_url, job.settings)
+            command_line = replay_command(
+                recording_path(READER, self._parts.recordings), job.cap, LIVE_CALL_TIMEOUT
+            )
+            return command_line, allowed_environment(env)
+        assert job.model is not None
+        assert job.budget_file is not None
+        choice = live_choice(job.model, job.budget_max, dry_run=self._parts.live_dry_run)
+        env = process_environment(worker_url, job.settings, choice)
+        command_line = live_command(
+            choice, job.budget_file, job.cap, raw_dir / RATE_LIMIT_FILE_NAME
+        )
+        return command_line, allowed_environment(env)
 
     # --- one step of a run ---
 
@@ -1088,10 +1487,11 @@ class Session:
         if armed is not None:
             self._step(run, armed, counts[TaskState.SUCCEEDED])
         self._supervise(run)
-        rows = run.reader.read(run.job_id)
+        rows = run.reader.read(run.job_id, sample=run.documents is not None)
         run.rows = rows
         self._last_now = rows.now
         self._observe(run, rows)
+        self._tell_documents(run, rows)
         if (
             armed is not None
             and isinstance(armed.drill, KillDrill)
@@ -1357,11 +1757,57 @@ class Session:
                 f"a replacement worker {len(run.fleet.workers)}, pid {handle.process.pid}",
             )
 
+    def _tell_documents(self, run: Run, rows: Rows) -> None:
+        """A sample run's documents as they finish: each one read wrong is an event (the
+        page shows every one); and a live run's call cap, once, when it is reached."""
+        if run.documents is None:
+            return
+        results = sample_results(run.documents, rows, self._calls_session(run, rows))
+        for document, result in zip(run.documents, results["documents"], strict=True):
+            if result["status"] == DocumentStatus.PENDING or document.index in run.told_documents:
+                continue
+            run.told_documents.add(document.index)
+            if not result["exact"]:
+                wrong = [f["name"] for f in result["fields"] if not f["match"]]
+                self._event(
+                    EventKind.DOCUMENT_DONE,
+                    f"{result['id']}: {result['status']}, expected {result['expected_status']}"
+                    + (f"; read differently: {', '.join(wrong)}" if wrong else ""),
+                )
+        if run.budget_file is not None and not run.cap_told:
+            with contextlib.suppress(OSError, ValueError):
+                if read_budget_file(run.budget_file) >= run.budget_max:
+                    run.cap_told = True
+                    self._event(
+                        EventKind.CALL_CAP_REACHED,
+                        f"this run's {run.budget_max} live calls are spent: no further request "
+                        "is sent, and what is left goes to review",
+                    )
+
+    def _calls_session(self, run: Run, rows: Rows) -> int:
+        """The session's calls that count against a cap: the live ones before this run and
+        this one's; a replay counts its own (none are live)."""
+        if run.provider is Provider.LIVE:
+            return run.session_calls_before + len(rows.calls)
+        return len(rows.calls)
+
+    def _count_live_calls(self, run: Run) -> None:
+        """Add a finished live run's reserved calls to the session's count, once, so a
+        restarted server still counts them (A, D7 plan)."""
+        if run.budget_file is None or run.counted:
+            return
+        run.counted = True
+        try:
+            reserved = read_budget_file(run.budget_file)
+        except (OSError, ValueError):
+            reserved = run.budget_max  # fail closed: the whole allowance counts as spent
+        add_session_calls(self._calls_path, reserved)
+
     def _write_pids(self, run: Run) -> None:
         write_pid_file(
             run.raw_dir / PID_FILE,
             run.fleet.workers,
-            dashboard_worker_command(),
+            run.command,
             self._parts.identity,
         )
         run.pids_written = len(run.fleet.workers)
@@ -1379,7 +1825,10 @@ class Session:
         run.stopped_by_session = True
         reaped = False
         try:
-            self._stop_in_order(run)
+            try:
+                self._stop_in_order(run)
+            finally:
+                self._count_live_calls(run)
             reaped = run.reaped
         except BaseException:
             self._phase = Phase.FAILED  # never stuck stopping: Reset stays possible
@@ -1418,8 +1867,9 @@ class Session:
     def _final_read(self, run: Run) -> None:
         """The rows once the workers are stopped, and what they show of the drills."""
         with contextlib.suppress(Exception):
-            run.rows = run.reader.read(run.job_id)
+            run.rows = run.reader.read(run.job_id, sample=run.documents is not None)
             self._last_now = run.rows.now
+            self._tell_documents(run, run.rows)
             for armed in run.drills:
                 self._tell_outcome(run, armed, run.rows)
             progress = run.harness.progress(run.job_id)
@@ -1472,6 +1922,8 @@ class Session:
                 run.job_id,
                 run.raw_dir,
                 run.prepared,
+                len(run.keys),
+                run.cap,
                 run.expected_calls,
                 fired,
                 run.fleet,
@@ -1565,10 +2017,14 @@ class Session:
         snapshot = self._build_snapshot()
         try:
             validate_snapshot(snapshot)
+            if has_key_shape(json.dumps(snapshot, default=str)):
+                msg = "the snapshot holds a key-shaped string"
+                raise ValueError(msg)
         except ValueError:
             # A bug: the page keeps the last good snapshot, marked failed. The conductor
-            # goes on as before, so Stop, Reset and the time limit still end the run.
-            logger.exception("dashboard snapshot breaks the contract")
+            # goes on as before, so Stop, Reset and the time limit still end the run. A
+            # snapshot that might show a key is never published.
+            logger.exception("dashboard snapshot not published")
             with self._lock:
                 self._published = {**self._published, "phase": Phase.FAILED}
             return
@@ -1581,6 +2037,7 @@ class Session:
             events = list(self._events)
             reports = self._reports
         rows = None if run is None else run.rows
+        view = self._provider_view(run, rows)
         return {
             "version": SNAPSHOT_VERSION,
             "run_id": None if run is None else run.run_id,
@@ -1597,13 +2054,55 @@ class Session:
             "reports": reports,
             "actions": self._actions(),
             "caps": cast(Any, asdict(CAPS)),
-            "provider": Provider.DOUBLE,
-            "model": None,
-            "live_available": False,
-            "invoice_delay": INVOICE_DELAY,
-            "honesty": HONESTY,
-            "sample": None,
-            "results": None,
+            "provider": view["provider"],
+            "model": view["model"],
+            "live_available": view["live_available"],
+            "invoice_delay": view["invoice_delay"],
+            "honesty": view["honesty"],
+            "sample": view["sample"],
+            "results": view["results"],
+        }
+
+    def _honesty(self, provider: Provider, model: str | None) -> str:
+        """The page's line for a sample run: a replay names what it replays, from the data."""
+        if provider is Provider.REPLAY and self._recording is not None:
+            name = self._models[READER].name if self._models is not None else self._recording.model
+            return honesty_line(provider, model, name=name, recorded_on=self._recording.recorded_on)
+        return honesty_line(provider, model)
+
+    def _provider_view(self, run: Run | None, rows: Rows | None) -> dict[str, Any]:
+        """The snapshot's provider fields: the run's, or before a run the default's, with the
+        sample shown before and during a sample run and its results once it has begun."""
+        provider = self.default_provider() if run is None else run.provider
+        # Whether this Codespace has a key: a spent session's refusal is Start's to say.
+        live_ok = self._models is not None and live_available(self._parts.environ)
+        if provider is Provider.DOUBLE:
+            return {
+                "provider": Provider.DOUBLE,
+                "model": None,
+                "live_available": live_ok,
+                "invoice_delay": INVOICE_DELAY,
+                "honesty": HONESTY,
+                "sample": None,
+                "results": None,
+            }
+        if run is not None:
+            model = run.model
+        elif self._recording is not None:
+            model = self._recording.model
+        else:
+            model = None
+        results = None
+        if run is not None and run.documents is not None and rows is not None:
+            results = sample_results(run.documents, rows, self._calls_session(run, rows))
+        return {
+            "provider": provider,
+            "model": model,
+            "live_available": live_ok,
+            "invoice_delay": 0.0,
+            "honesty": self._honesty(provider, model),
+            "sample": sample_view(),
+            "results": results,
         }
 
     def _job(self, run: Run) -> Job:

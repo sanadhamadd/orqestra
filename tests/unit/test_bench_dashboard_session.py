@@ -111,6 +111,7 @@ class World:
     cli_envs: list[dict[str, str]] = field(default_factory=list)
     fleet_env: dict[str, str] = field(default_factory=dict)
     fleet_command: list[str] = field(default_factory=list)
+    recordings: Path = Path("/nonexistent/recordings")  # none: no replay, the double
 
     def counts(self) -> dict[TaskState, int]:
         counts = dict.fromkeys(TaskState, 0)
@@ -169,7 +170,7 @@ class FakeReader:
     def __init__(self, world: World) -> None:
         self.world = world
 
-    def read(self, job_id: uuid.UUID) -> Rows:
+    def read(self, job_id: uuid.UUID, *, sample: bool = False) -> Rows:
         tasks = {f"batch-{n:06d}": ("queued", 0) for n in range(self.world.tasks)}
         return Rows(self.world.now, tasks, [], 0, 0)
 
@@ -314,6 +315,8 @@ def _parts(world: World) -> Parts:
         victim_watch=FakeWatch,
         reports=_reports(world),
         clock=lambda: world.clock,
+        environ={},  # no key: no live run
+        recordings=world.recordings,
     )
 
 
