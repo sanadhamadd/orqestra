@@ -25,11 +25,13 @@ from benchmarks.dashboard import (
 from benchmarks.dashboard.snapshot import (
     MAX_EVENTS,
     CardState,
+    SampleKind,
     TileState,
     lease_of,
     tile_state,
     validate_snapshot,
 )
+from benchmarks.documents import Kind
 from benchmarks.run import bench_settings
 
 pytestmark = pytest.mark.unit
@@ -63,8 +65,9 @@ def test_the_live_fixture_shows_the_sample_and_what_the_model_made_of_it() -> No
     assert broken
     assert all(d["broken"].startswith("broken because ") for d in broken)
     assert sample["notice"]  # the fictional-company notice, shown with the sample
-    assert all(d["text"] for d in sample["documents"])  # optional, still present here
+    assert not [d for d in sample["documents"] if "text" in d]  # fetched on its own
     assert {d["kind"] for d in broken} == {"wrong_total", "missing_field"}
+    assert {d["kind"] for d in sample["documents"]} == {kind.value for kind in SampleKind}
     results = snapshot["results"]
     statuses = {r["status"] for r in results["documents"]}
     assert {"verified", "rejected", "needs_review", "pending"} <= statuses
@@ -128,11 +131,9 @@ def test_a_snapshot_that_breaks_the_contract_is_refused_with_its_path(
         validate_snapshot(_broken(change))
 
 
-def test_a_sample_document_s_text_is_optional() -> None:
-    snapshot = copy.deepcopy(fixture(LIVE_FIXTURE))
-    for document in snapshot["sample"]["documents"]:
-        del document["text"]
-    validate_snapshot(snapshot)  # the page fetches texts through GET /api/sample/<id>
+def test_the_sample_kinds_are_the_generator_s_kinds() -> None:
+    # A kind added to the generator alone fails here, not inside sample_view() at run time.
+    assert {kind.value for kind in SampleKind} == {kind.value for kind in Kind}
 
 
 @pytest.mark.parametrize(
@@ -142,8 +143,8 @@ def test_a_sample_document_s_text_is_optional() -> None:
         (lambda s: s.update(model=None), "a live run names its model"),
         (lambda s: s.update(invoice_delay=INVOICE_DELAY), "must be 0 for a live run"),
         (lambda s: s.update(honesty=HONESTY), "snapshot.honesty"),
-        (lambda s: s["sample"]["documents"][1].update(id="doc-001"), "ids must be unique"),
-        (lambda s: s["results"]["documents"][0].update(id="doc-999"), "not a sample document"),
+        (lambda s: s["sample"]["documents"][1].update(id="sample-001"), "ids must be unique"),
+        (lambda s: s["results"]["documents"][0].update(id="sample-999"), "not a sample document"),
         (lambda s: s["results"].update(calls_run=101, calls_session=101), "more than 100"),
         (lambda s: s["results"].update(calls_session=301), "calls_session"),
         (lambda s: s["results"].update(calls_session=3), "calls_session"),
@@ -152,7 +153,8 @@ def test_a_sample_document_s_text_is_optional() -> None:
         (lambda s: s["sample"].update(notice=" "), "sample.notice"),
         (lambda s: s["sample"].pop("notice"), "missing notice"),
         (lambda s: s["sample"]["documents"][0].update(kind="typo"), "kind"),
-        (lambda s: s["sample"]["documents"][0].update(text=None), "text"),
+        # A snapshot never carries a document's text: the page fetches it (GET /api/sample/<id>).
+        (lambda s: s["sample"]["documents"][0].update(text="Invoice"), "unexpected text"),
         (lambda s: s["sample"]["documents"][0].update(page=1), "unexpected page"),
     ],
 )

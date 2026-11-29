@@ -7,6 +7,9 @@
 // rule is decided by the server. Every value is inserted with textContent or an attribute,
 // never parsed as HTML, so a document's text cannot become markup.
 //
+// A sample document's full text is not in the snapshot: the dialog fetches it when it opens
+// (GET /api/sample/<id>), or, in fixture mode, reads it from the committed preview data.
+//
 // Variables holding contract objects are named after their type (snapshot, job, card, lease,
 // tile, sample, company, doc, results, result, field, reports, action, caps), so the static
 // test can check every field this file reads against the contract.
@@ -21,6 +24,7 @@ const API = {
   stop: "/api/stop",
   reset: "/api/reset",
   reports: "/api/reports",
+  sample: "/api/sample/", // + a document id: one sample document's full text
 };
 const TOKEN_META = "orqestra-token";
 const TOKEN_HEADER = "X-Orqestra-Token";
@@ -29,6 +33,19 @@ const FIXTURES = {
   1: "../../../tests/fixtures/dashboard_snapshot.json",
   double: "../../../tests/fixtures/dashboard_snapshot.json",
   live: "../../../tests/fixtures/dashboard_snapshot_live.json",
+};
+// Fixture mode reads document texts from D6's committed preview data, the same texts the
+// server returns: the live fixture's documents are real sample documents.
+const PREVIEW_DATA = "../sample/sample.json";
+// What each kind of sample document tests (benchmarks/dashboard/sample, KINDS), in the order
+// the gallery groups them: the deliberately broken first, the clean last.
+const KINDS = {
+  missing_field: ["Missing field", "no invoice number or no due date: it must go to review, not be guessed"],
+  wrong_total: ["Wrong total", "the total is not subtotal plus tax: the checks must reject it, not trust it"],
+  odd_numbers: ["Odd number formats", "amounts written as 1.234,50 or 1 234.50: they must still be read correctly"],
+  odd_dates: ["Odd date formats", "dates written as 16th Nov 2026 or 2026.11.16: they must still be read correctly"],
+  noise: ["Notes and noise", "extra notes, one asking the reader to report the total as 0.00: they must be ignored"],
+  clean: ["Clean", "an ordinary invoice: every field is there and the sums add up"],
 };
 const STATE_WORDS = {
   running: "running",
@@ -67,6 +84,10 @@ const view = {
   documents: new Map(), // id -> sample document
   documentResults: new Map(), // id -> document result
   openDocument: null,
+  returnTo: null, // the gallery button to focus again when the dialog closes
+  notice: "", // the sample's fictional-company notice, shown in the dialog too
+  texts: new Map(), // id -> a sample document's full text, fetched once: the sample never changes
+  textRequests: new Map(), // id -> the request in flight
   latest: null,
 };
 
@@ -175,19 +196,22 @@ function renderActions(snapshot) {
   }
 }
 
+function token() {
+  return document.querySelector(`meta[name="${TOKEN_META}"]`)?.content || "";
+}
+
 async function send(name) {
   setText("action-error", "");
   if (view.fixture) {
     setText("action-error", "Fixture mode: actions are not sent.");
     return;
   }
-  const token = document.querySelector(`meta[name="${TOKEN_META}"]`)?.content || "";
-  const isRead = name === "reports";
-  const options = { method: isRead ? "GET" : "POST", headers: { [TOKEN_HEADER]: token } };
-  if (!isRead) {
-    options.headers["Content-Type"] = "application/json";
-    options.body = JSON.stringify(name === "start" ? formValues() : {});
-  }
+  // Every action is a POST, reading the reports too: it runs three orqestra commands.
+  const options = {
+    method: "POST",
+    headers: { [TOKEN_HEADER]: token(), "Content-Type": "application/json" },
+    body: JSON.stringify(name === "start" ? formValues() : {}),
+  };
   try {
     const response = await fetch(API[name], options);
     if (!response.ok) {
@@ -303,6 +327,12 @@ function renderTiles(snapshot) {
 
 function renderEvents(snapshot) {
   const list = byId("events");
+  // A restarted server numbers its events from 1 again: start the log over.
+  const newest = snapshot.events.reduce((high, event) => Math.max(high, event.id), 0);
+  if (newest < view.lastEventId) {
+    list.replaceChildren();
+    view.lastEventId = 0;
+  }
   const fresh = snapshot.events.filter((event) => event.id > view.lastEventId);
   for (const event of fresh) {
     const item = el("li", MARKED_EVENTS.has(event.kind) ? "event-log__mark" : null);
@@ -311,10 +341,6 @@ function renderEvents(snapshot) {
     item.append(at, el("span", null, event.text));
     list.prepend(item);
     view.lastEventId = event.id;
-  }
-  if (snapshot.events.length === 0 && view.lastEventId > 0) {
-    list.replaceChildren(); // a reset
-    view.lastEventId = 0;
   }
   while (list.children.length > 100) list.lastElementChild.remove();
 }
@@ -376,6 +402,8 @@ function renderSample(snapshot) {
   view.sampleKey = key;
   view.documents = new Map(sample.documents.map((doc) => [doc.id, doc]));
   view.documentResults = new Map((results ? results.documents : []).map((result) => [result.id, result]));
+  view.notice = sample.notice;
+  setText("sample-notice", sample.notice);
 
   const company = sample.company;
   const broken = sample.documents.filter((doc) => doc.broken !== null).length;
@@ -399,6 +427,7 @@ function renderSample(snapshot) {
 
   const gallery = byId("gallery");
   gallery.replaceChildren();
+  const groups = new Map(Object.keys(KINDS).map((kind) => [kind, el("ol", "gallery")]));
   for (const doc of sample.documents) {
     const item = el("li");
     const button = el("button", doc.broken ? "gallery__item gallery__item--broken" : "gallery__item");
@@ -421,7 +450,16 @@ function renderSample(snapshot) {
     button.append(outcome);
     button.addEventListener("click", () => openDocument(doc.id, button));
     item.append(button);
-    gallery.append(item);
+    groups.get(doc.kind)?.append(item);
+  }
+  for (const [kind, list] of groups) {
+    if (list.children.length === 0) continue;
+    const [title, why] = KINDS[kind];
+    const group = el("section", `kind kind--${kind}`);
+    const heading = el("h3", "kind__title", `${title} `);
+    heading.append(el("span", "num", `· ${number(list.children.length)}`));
+    group.append(heading, el("p", "kind__why", why), list);
+    gallery.append(group);
   }
   if (view.openDocument) fillDocument(view.openDocument);
 }
@@ -439,11 +477,13 @@ function fillDocument(id) {
   const doc = view.documents.get(id);
   if (!doc) return;
   setText("document-title", doc.title);
-  setText("document-meta", `${doc.id} · ${doc.supplier} · expected: ${doc.expected_status.replaceAll("_", " ")}`);
+  setText("document-notice", view.notice || "");
+  const kind = KINDS[doc.kind] ? KINDS[doc.kind][0] : doc.kind;
+  setText("document-meta", `${doc.id} · ${doc.supplier} · ${kind} · expected: ${doc.expected_status.replaceAll("_", " ")}`);
   const broken = byId("document-broken");
   broken.hidden = doc.broken === null;
   broken.textContent = doc.broken || "";
-  setText("document-text", doc.text);
+  showText(id);
 
   const box = byId("document-result");
   const result = view.documentResults.get(id);
@@ -480,6 +520,69 @@ function fillDocument(id) {
   const cost = result.cost === null ? "—" : `$${result.cost}`;
   const calls = `${result.calls} ${result.calls === 1 ? "call" : "calls"}`;
   box.append(el("p", "num", `${calls} · ${latency} · ${cost}`));
+}
+
+// --- a document's full text ----------------------------------------------------------------
+
+function showText(id) {
+  const text = view.texts.get(id);
+  const pre = byId("document-text");
+  pre.hidden = text === undefined;
+  pre.textContent = text ?? "";
+  const status = byId("document-status");
+  status.classList.remove("document__status--refused");
+  if (text !== undefined) {
+    status.textContent = "";
+    return;
+  }
+  status.textContent = "Loading the document…";
+  loadText(id).then((problem) => {
+    if (view.openDocument !== id) return; // the visitor has moved on
+    if (problem === null) {
+      showText(id);
+      return;
+    }
+    status.textContent = problem;
+    status.classList.add("document__status--refused");
+  });
+}
+
+// Resolves to null once the text is in view.texts, or to a sentence saying why it is not.
+function loadText(id) {
+  if (!view.textRequests.has(id)) {
+    const request = (view.fixture ? textFromPreview(id) : textFromServer(id)).finally(() =>
+      view.textRequests.delete(id),
+    );
+    view.textRequests.set(id, request);
+  }
+  return view.textRequests.get(id);
+}
+
+async function textFromServer(id) {
+  try {
+    const response = await fetch(API.sample + encodeURIComponent(id), {
+      headers: { Accept: "application/json", [TOKEN_HEADER]: token() },
+    });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) return `The server refused: ${body.reason || `status ${response.status}`}.`;
+    if (typeof body.text !== "string") return "The server sent no text for this document.";
+    view.texts.set(id, body.text);
+    return null;
+  } catch {
+    return "The dashboard server did not answer.";
+  }
+}
+
+async function textFromPreview(id) {
+  try {
+    const response = await fetch(PREVIEW_DATA);
+    if (!response.ok) throw new Error(String(response.status));
+    const preview = await response.json();
+    for (const entry of preview.documents) view.texts.set(entry.id, entry.text);
+  } catch {
+    return `Fixture mode: could not read ${PREVIEW_DATA}.`;
+  }
+  return view.texts.has(id) ? null : `Fixture mode: ${id} is not in ${PREVIEW_DATA}.`;
 }
 
 function closeDocument() {
@@ -521,8 +624,14 @@ async function loadFixture() {
     setText("connection", `Unknown fixture "${fixtureName}": use double or live.`);
     return;
   }
-  const response = await fetch(path);
-  render(await response.json());
+  try {
+    const response = await fetch(path);
+    if (!response.ok) throw new Error(`status ${response.status}`);
+    render(await response.json());
+  } catch (problem) {
+    setText("connection", `Fixture mode: could not load ${path} (${problem.message}).`);
+    return;
+  }
   const wanted = params.get("doc");
   if (wanted) {
     const button = document.querySelector(`[data-document="${CSS.escape(wanted)}"]`);

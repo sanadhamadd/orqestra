@@ -113,11 +113,12 @@
 
         <section id="sample" class="panel sample" aria-labelledby="sample-title" hidden>
           <h2 id="sample-title">The sample company</h2>
+          <p id="sample-notice" class="notice"></p>
           <div class="sample__head">
             <article id="company" class="company"></article>
             <p id="results-line" class="results-line num" hidden></p>
           </div>
-          <ol id="gallery" class="gallery"></ol>
+          <div id="gallery" class="kinds"></div>
         </section>
 
         <section id="reports" class="panel reports" aria-labelledby="reports-title" hidden>
@@ -140,10 +141,14 @@
       <h2 id="document-title"></h2>
       <button type="button" id="document-close" class="document__close">Close</button>
     </div>
+    <p id="document-notice" class="notice"></p>
     <p id="document-meta" class="document__meta num"></p>
     <p id="document-broken" class="document__broken" hidden></p>
     <div class="document__body">
-      <pre id="document-text" class="document__text num"></pre>
+      <div>
+        <p id="document-status" class="document__status" role="status"></p>
+        <pre id="document-text" class="document__text num" hidden></pre>
+      </div>
       <div id="document-result" class="document__result" hidden></div>
     </div>
   </dialog>

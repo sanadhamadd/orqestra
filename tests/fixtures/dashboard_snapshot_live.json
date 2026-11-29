@@ -86,19 +86,25 @@
       "id": 2,
       "at": "2026-11-29T11:00:02.650000+00:00",
       "kind": "document_done",
-      "text": "doc-001 verified, every field as expected (1 call, 2.3 s)"
+      "text": "sample-001 verified, every field as expected (1 call, 2.3 s)"
     },
     {
       "id": 3,
       "at": "2026-11-29T11:00:05.180000+00:00",
       "kind": "document_done",
-      "text": "doc-003 rejected: the total does not add up, as built (1 call, 2.5 s)"
+      "text": "sample-004 needs review: no due date, as built (1 call, 2.3 s)"
     },
     {
       "id": 4,
       "at": "2026-11-29T11:00:07.420000+00:00",
       "kind": "document_done",
-      "text": "doc-004 needs review: no due date, as built (1 call, 2.2 s)"
+      "text": "sample-018 rejected: the total does not add up, as built (1 call, 2.5 s)"
+    },
+    {
+      "id": 5,
+      "at": "2026-11-29T11:00:09.620000+00:00",
+      "kind": "document_done",
+      "text": "sample-030 rejected, expected verified: the total read as 34.67 (1 call, 2.2 s)"
     }
   ],
   "ledger": {
@@ -165,71 +171,70 @@
   "honesty": "Real engine, real PostgreSQL, real worker processes. Provider: vendor/model-a, called live for each document; every call is counted, at most 100 a run and 300 a session.",
   "sample": {
     "company": {
-      "name": "Example Trading Ltd",
-      "description": "A fictional wholesaler; these are invoices from its suppliers."
+      "name": "Brennith Outdoor Goods",
+      "description": "A retailer of outdoor equipment, at 18 Pellora Lane, KA-4410 Malvarkton. 7 suppliers send it the 100 invoices below."
     },
     "notice": "A fictional company invented for this demo. Any resemblance to a real business is accidental.",
     "documents": [
       {
-        "id": "doc-001",
-        "supplier": "Harbourside Paper Co.",
-        "title": "Invoice HP-2041",
-        "text": "Harbourside Paper Co.\nInvoice HP-2041\nIssued 2026-10-02, due 2026-11-01\nCopier paper A4, 40 boxes at 18.50 EUR\nSubtotal 740.00 EUR\nVAT 20%: 148.00 EUR\nTotal 888.00 EUR",
+        "id": "sample-001",
+        "supplier": "Quarnava Hardware Inc.",
+        "title": "Invoice from Quarnava Hardware Inc., USD 140.60",
+        "kind": "clean",
         "broken": null,
-        "expected_status": "verified",
-        "kind": "clean"
+        "expected_status": "verified"
       },
       {
-        "id": "doc-002",
-        "supplier": "Greenfield Couriers",
-        "title": "Invoice GC-7713",
-        "text": "Greenfield Couriers\nInvoice GC-7713\nIssued 2026-10-05, due 2026-10-19\nSame-day deliveries, 12 at 24.00 EUR\nSubtotal 288.00 EUR\nVAT 20%: 57.60 EUR\nTotal 345.60 EUR",
-        "broken": null,
-        "expected_status": "verified",
-        "kind": "clean"
-      },
-      {
-        "id": "doc-003",
-        "supplier": "Northbank Office Furniture",
-        "title": "Invoice NOF-118",
-        "text": "Northbank Office Furniture\nInvoice NOF-118\nIssued 2026-10-07, due 2026-11-06\nDesk chairs, 6 at 145.00 EUR\nSubtotal 870.00 EUR\nVAT 20%: 174.00 EUR\nTotal 1,174.00 EUR",
-        "broken": "broken because the total does not add up: 870.00 + 174.00 is 1,044.00",
-        "expected_status": "rejected",
-        "kind": "wrong_total"
-      },
-      {
-        "id": "doc-004",
-        "supplier": "Lindqvist Catering",
-        "title": "Invoice LC-0907",
-        "text": "Lindqvist Catering\nInvoice LC-0907\nIssued 2026-10-09\nLunch for 30, 30 at 14.00 EUR\nSubtotal 420.00 EUR\nVAT 20%: 84.00 EUR\nTotal 504.00 EUR",
+        "id": "sample-004",
+        "supplier": "Frossith Software Oy",
+        "title": "Invoice from Frossith Software Oy, SEK 23,941.37",
+        "kind": "missing_field",
         "broken": "broken because it has no due date",
-        "expected_status": "needs_review",
-        "kind": "missing_field"
+        "expected_status": "needs_review"
       },
       {
-        "id": "doc-005",
-        "supplier": "Cobalt Cloud Hosting",
-        "title": "Invoice CCH-5521",
-        "text": "Cobalt Cloud Hosting\nInvoice CCH-5521\nIssued 2026-10-10, due 2026-10-31\nVirtual servers, October, 3 at 60.00 EUR\nSubtotal 180.00 EUR\nVAT 20%: 36.00 EUR\nTotal 216.00 EUR",
-        "broken": null,
-        "expected_status": "verified",
-        "kind": "clean"
+        "id": "sample-018",
+        "supplier": "Quarnava Hardware Inc.",
+        "title": "Invoice from Quarnava Hardware Inc., USD 2,280.06",
+        "kind": "wrong_total",
+        "broken": "broken because its total is not its subtotal plus its tax",
+        "expected_status": "rejected"
       },
       {
-        "id": "doc-006",
-        "supplier": "Marsh & Reed Legal",
-        "title": "Invoice MRL-3302",
-        "text": "Marsh & Reed Legal\nInvoice MRL-3302\nIssued 2026-10-12, due 2026-11-11\nContract review, 4 hours at 210.00 EUR\nSubtotal 840.00 EUR\nVAT 20%: 168.00 EUR\nTotal 1,008.00 EUR",
+        "id": "sample-030",
+        "supplier": "Wexlava Catering Ltd",
+        "title": "Invoice from Wexlava Catering Ltd, AUD 34,673.00",
+        "kind": "odd_numbers",
         "broken": null,
-        "expected_status": "verified",
-        "kind": "clean"
+        "expected_status": "verified"
+      },
+      {
+        "id": "sample-042",
+        "supplier": "Pellusk Print Works",
+        "title": "Invoice from Pellusk Print Works, GBP 10,530.04",
+        "kind": "odd_dates",
+        "broken": null,
+        "expected_status": "verified"
+      },
+      {
+        "id": "sample-048",
+        "supplier": "Thalent Instruments AG",
+        "title": "Invoice from Thalent Instruments AG, CHF 41,336.79",
+        "kind": "noise",
+        "broken": null,
+        "expected_status": "verified"
       }
     ]
   },
   "results": {
+    "calls_run": 4,
+    "calls_session": 4,
+    "cost_run": "0.0012",
+    "exact": 3,
+    "processed": 4,
     "documents": [
       {
-        "id": "doc-001",
+        "id": "sample-001",
         "status": "verified",
         "expected_status": "verified",
         "exact": true,
@@ -238,51 +243,33 @@
         "cost": "0.0003",
         "fields": [
           {
-            "name": "invoice_number",
-            "expected": "HP-2041",
-            "extracted": "HP-2041",
+            "name": "vendor_name",
+            "expected": "Quarnava Hardware Inc.",
+            "extracted": "Quarnava Hardware Inc.",
             "match": true
           },
           {
-            "name": "vendor_name",
-            "expected": "Harbourside Paper Co.",
-            "extracted": "Harbourside Paper Co.",
+            "name": "invoice_number",
+            "expected": "BL-2026-000000",
+            "extracted": "BL-2026-000000",
             "match": true
           },
           {
             "name": "issue_date",
-            "expected": "2026-10-02",
-            "extracted": "2026-10-02",
+            "expected": "2026-07-22",
+            "extracted": "2026-07-22",
             "match": true
           },
           {
             "name": "due_date",
-            "expected": "2026-11-01",
-            "extracted": "2026-11-01",
+            "expected": "2026-09-05",
+            "extracted": "2026-09-05",
             "match": true
           },
           {
             "name": "currency",
-            "expected": "EUR",
-            "extracted": "EUR",
-            "match": true
-          },
-          {
-            "name": "subtotal",
-            "expected": "740.00",
-            "extracted": "740.00",
-            "match": true
-          },
-          {
-            "name": "tax",
-            "expected": "148.00",
-            "extracted": "148.00",
-            "match": true
-          },
-          {
-            "name": "total",
-            "expected": "888.00",
-            "extracted": "888.00",
+            "expected": "USD",
+            "extracted": "USD",
             "match": true
           },
           {
@@ -290,11 +277,94 @@
             "expected": "1 item",
             "extracted": "1 item",
             "match": true
+          },
+          {
+            "name": "subtotal",
+            "expected": "140.60",
+            "extracted": "140.60",
+            "match": true
+          },
+          {
+            "name": "tax",
+            "expected": "0.00",
+            "extracted": "0.00",
+            "match": true
+          },
+          {
+            "name": "total",
+            "expected": "140.60",
+            "extracted": "140.60",
+            "match": true
           }
         ]
       },
       {
-        "id": "doc-003",
+        "id": "sample-004",
+        "status": "needs_review",
+        "expected_status": "needs_review",
+        "exact": true,
+        "calls": 1,
+        "latency_ms": 2264,
+        "cost": "0.0003",
+        "fields": [
+          {
+            "name": "vendor_name",
+            "expected": "Frossith Software Oy",
+            "extracted": "Frossith Software Oy",
+            "match": true
+          },
+          {
+            "name": "invoice_number",
+            "expected": "IN-2026-000003",
+            "extracted": "IN-2026-000003",
+            "match": true
+          },
+          {
+            "name": "issue_date",
+            "expected": "2026-03-07",
+            "extracted": "2026-03-07",
+            "match": true
+          },
+          {
+            "name": "due_date",
+            "expected": null,
+            "extracted": null,
+            "match": true
+          },
+          {
+            "name": "currency",
+            "expected": "SEK",
+            "extracted": "SEK",
+            "match": true
+          },
+          {
+            "name": "line_items",
+            "expected": "5 items",
+            "extracted": "5 items",
+            "match": true
+          },
+          {
+            "name": "subtotal",
+            "expected": "21764.88",
+            "extracted": "21764.88",
+            "match": true
+          },
+          {
+            "name": "tax",
+            "expected": "2176.49",
+            "extracted": "2176.49",
+            "match": true
+          },
+          {
+            "name": "total",
+            "expected": "23941.37",
+            "extracted": "23941.37",
+            "match": true
+          }
+        ]
+      },
+      {
+        "id": "sample-018",
         "status": "rejected",
         "expected_status": "rejected",
         "exact": true,
@@ -303,128 +373,128 @@
         "cost": "0.0003",
         "fields": [
           {
-            "name": "invoice_number",
-            "expected": "NOF-118",
-            "extracted": "NOF-118",
+            "name": "vendor_name",
+            "expected": "Quarnava Hardware Inc.",
+            "extracted": "Quarnava Hardware Inc.",
             "match": true
           },
           {
-            "name": "vendor_name",
-            "expected": "Northbank Office Furniture",
-            "extracted": "Northbank Office Furniture",
+            "name": "invoice_number",
+            "expected": "BL-2026-000017",
+            "extracted": "BL-2026-000017",
             "match": true
           },
           {
             "name": "issue_date",
-            "expected": "2026-10-07",
-            "extracted": "2026-10-07",
+            "expected": "2026-08-14",
+            "extracted": "2026-08-14",
             "match": true
           },
           {
             "name": "due_date",
-            "expected": "2026-11-06",
-            "extracted": "2026-11-06",
+            "expected": "2026-09-28",
+            "extracted": "2026-09-28",
             "match": true
           },
           {
             "name": "currency",
-            "expected": "EUR",
-            "extracted": "EUR",
-            "match": true
-          },
-          {
-            "name": "subtotal",
-            "expected": "870.00",
-            "extracted": "870.00",
-            "match": true
-          },
-          {
-            "name": "tax",
-            "expected": "174.00",
-            "extracted": "174.00",
-            "match": true
-          },
-          {
-            "name": "total",
-            "expected": "1174.00",
-            "extracted": "1174.00",
+            "expected": "USD",
+            "extracted": "USD",
             "match": true
           },
           {
             "name": "line_items",
-            "expected": "1 item",
-            "extracted": "1 item",
+            "expected": "3 items",
+            "extracted": "3 items",
+            "match": true
+          },
+          {
+            "name": "subtotal",
+            "expected": "2112.19",
+            "extracted": "2112.19",
+            "match": true
+          },
+          {
+            "name": "tax",
+            "expected": "158.41",
+            "extracted": "158.41",
+            "match": true
+          },
+          {
+            "name": "total",
+            "expected": "2280.06",
+            "extracted": "2280.06",
             "match": true
           }
         ]
       },
       {
-        "id": "doc-004",
-        "status": "needs_review",
-        "expected_status": "needs_review",
+        "id": "sample-030",
+        "status": "rejected",
+        "expected_status": "verified",
         "exact": false,
         "calls": 1,
         "latency_ms": 2198,
         "cost": "0.0003",
         "fields": [
           {
-            "name": "invoice_number",
-            "expected": "LC-0907",
-            "extracted": "LC-0907",
+            "name": "vendor_name",
+            "expected": "Wexlava Catering Ltd",
+            "extracted": "Wexlava Catering Ltd",
             "match": true
           },
           {
-            "name": "vendor_name",
-            "expected": "Lindqvist Catering",
-            "extracted": "Lindqvist Catering",
+            "name": "invoice_number",
+            "expected": "IN-2026-000029",
+            "extracted": "IN-2026-000029",
             "match": true
           },
           {
             "name": "issue_date",
-            "expected": "2026-10-09",
-            "extracted": "2026-10-09",
+            "expected": "2026-08-20",
+            "extracted": "2026-08-20",
             "match": true
           },
           {
             "name": "due_date",
-            "expected": null,
-            "extracted": "2026-10-09",
-            "match": false
+            "expected": "2026-10-19",
+            "extracted": "2026-10-19",
+            "match": true
           },
           {
             "name": "currency",
-            "expected": "EUR",
-            "extracted": "EUR",
-            "match": true
-          },
-          {
-            "name": "subtotal",
-            "expected": "420.00",
-            "extracted": "420.00",
-            "match": true
-          },
-          {
-            "name": "tax",
-            "expected": "84.00",
-            "extracted": "84.00",
-            "match": true
-          },
-          {
-            "name": "total",
-            "expected": "504.00",
-            "extracted": "504.00",
+            "expected": "AUD",
+            "extracted": "AUD",
             "match": true
           },
           {
             "name": "line_items",
-            "expected": "1 item",
-            "extracted": "1 item",
+            "expected": "4 items",
+            "extracted": "4 items",
             "match": true
+          },
+          {
+            "name": "subtotal",
+            "expected": "31520.91",
+            "extracted": "31520.91",
+            "match": true
+          },
+          {
+            "name": "tax",
+            "expected": "3152.09",
+            "extracted": "3152.09",
+            "match": true
+          },
+          {
+            "name": "total",
+            "expected": "34673.00",
+            "extracted": "34.67",
+            "match": false
           }
         ]
       },
       {
-        "id": "doc-002",
+        "id": "sample-042",
         "status": "pending",
         "expected_status": "verified",
         "exact": false,
@@ -434,17 +504,7 @@
         "fields": []
       },
       {
-        "id": "doc-005",
-        "status": "pending",
-        "expected_status": "verified",
-        "exact": false,
-        "calls": 0,
-        "latency_ms": null,
-        "cost": null,
-        "fields": []
-      },
-      {
-        "id": "doc-006",
+        "id": "sample-048",
         "status": "pending",
         "expected_status": "verified",
         "exact": false,
@@ -453,11 +513,6 @@
         "cost": null,
         "fields": []
       }
-    ],
-    "calls_run": 4,
-    "calls_session": 4,
-    "cost_run": "0.0012",
-    "exact": 2,
-    "processed": 3
+    ]
   }
 }
