@@ -14,6 +14,7 @@ import hmac
 import http.client
 import json
 import shutil
+import signal
 import threading
 from collections.abc import Iterator, Mapping
 from pathlib import Path
@@ -21,7 +22,9 @@ from typing import Any
 
 import pytest
 
+from benchmarks import filelock
 from benchmarks.dashboard import Provider
+from benchmarks.dashboard import __main__ as dashboard_main
 from benchmarks.dashboard import server as server_module
 from benchmarks.dashboard.server import (
     CODESPACE_NAME,
@@ -497,3 +500,186 @@ def test_the_log_names_the_method_path_and_status_only(
     assert "GET /api/state 200" in logged
     assert running.server.token not in logged
     assert "debug" not in logged
+
+
+# --- python -m benchmarks.dashboard: cleanup, one server, the stop order -------------------------
+
+
+class Processes:
+    """Fake processes: PID -> (start time, args) while alive; kills are recorded."""
+
+    def __init__(self, alive: dict[int, tuple[str, str]], stubborn: frozenset[int] = frozenset()):
+        self.alive = alive
+        self.stubborn = stubborn  # ignore SIGTERM: only SIGKILL ends them
+        self.sent: list[tuple[int, int]] = []
+
+    def identity(self, pid: int) -> tuple[str, str] | None:
+        return self.alive.get(pid)
+
+    def kill(self, pid: int, signum: int) -> None:
+        self.sent.append((pid, signum))
+        if signum == signal.SIGKILL or (signum == signal.SIGTERM and pid not in self.stubborn):
+            self.alive.pop(pid, None)
+
+
+def pid_file(build: Path, run: str, entries: list[tuple[int, str, list[str]]]) -> Path:
+    directory = build / run
+    directory.mkdir(parents=True)
+    lines = [json.dumps({"pid": p, "started": s, "argv": a}) for p, s, a in entries]
+    (directory / "pids").write_text("".join(f"{line}\n" for line in lines))
+    return directory
+
+
+ARGV = ["/venv/bin/python3", "-m", "benchmarks.worker", "--workload", "mix"]
+ARGS = " ".join(ARGV)
+
+
+def stop_stale(build: Path, processes: Processes) -> list[int]:
+    clock = iter(float(n) for n in range(1000))
+    return dashboard_main.stop_stale_workers(
+        build,
+        identity=processes.identity,
+        kill=processes.kill,
+        sleep=lambda _: None,
+        clock=lambda: next(clock),
+        bound=5.0,
+    )
+
+
+def test_a_dead_server_s_workers_are_continued_then_stopped(tmp_path: Path) -> None:
+    run = pid_file(tmp_path, "0123456789ab", [(101, "Mon 1", ARGV), (102, "Mon 2", ARGV)])
+    processes = Processes({101: ("Mon 1", ARGS), 102: ("Mon 2", ARGS)})
+    assert stop_stale(tmp_path, processes) == [101, 102]
+    sig = signal
+    assert processes.sent == [
+        (101, sig.SIGCONT),
+        (101, sig.SIGTERM),
+        (102, sig.SIGCONT),
+        (102, sig.SIGTERM),
+    ]
+    assert not run.exists()
+
+
+def test_a_worker_that_ignores_sigterm_is_killed_after_the_bound(tmp_path: Path) -> None:
+    pid_file(tmp_path, "0123456789ab", [(101, "Mon 1", ARGV)])
+    processes = Processes({101: ("Mon 1", ARGS)}, stubborn=frozenset({101}))
+    stop_stale(tmp_path, processes)
+    sig = signal
+    assert processes.sent == [(101, sig.SIGCONT), (101, sig.SIGTERM), (101, sig.SIGKILL)]
+
+
+@pytest.mark.parametrize(
+    "now",
+    [("Tue 9", ARGS), ("Mon 1", "/usr/sbin/sshd -D"), None],
+    ids=["reused-pid", "other-program", "gone"],
+)
+def test_a_pid_that_is_no_longer_ours_is_never_signalled(
+    tmp_path: Path, now: tuple[str, str] | None
+) -> None:
+    run = pid_file(tmp_path, "0123456789ab", [(101, "Mon 1", ARGV)])
+    processes = Processes({} if now is None else {101: now})
+    assert stop_stale(tmp_path, processes) == []
+    assert processes.sent == []
+    assert not run.exists()  # none of its workers is ours any more
+
+
+def test_only_run_directories_are_looked_at(tmp_path: Path) -> None:
+    (tmp_path / "live-calls").write_text("42\n")
+    (tmp_path / "server.log").write_text("log\n")
+    other = pid_file(tmp_path, "not-a-run", [(101, "Mon 1", ARGV)])
+    processes = Processes({101: ("Mon 1", ARGS)})
+    assert stop_stale(tmp_path, processes) == []
+    assert processes.sent == []
+    assert other.exists()
+    assert (tmp_path / "live-calls").read_text() == "42\n"  # the Codespace's count, untouched
+
+
+@pytest.mark.parametrize(
+    ("named", "dropped"),
+    [
+        ("orq_bench_0123456789ab_dash", True),
+        (
+            "orq_bench_0123456789ab_d1j0",
+            False,
+        ),  # a benchmark's schema: never the dashboard's to drop
+        ("orq_bench_0123456789ab", False),
+        ("public", False),
+        ("orq_bench_x_dash; DROP SCHEMA public", False),
+    ],
+)
+def test_only_the_dash_schema_the_file_names_is_dropped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, named: str, dropped: bool
+) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(dashboard_main, "drop_run_schema", lambda conn, name: calls.append(name))
+    (tmp_path / "schema").write_text(f"{named}\n")
+    result = dashboard_main.drop_stale_schema(tmp_path, conn=None)  # type: ignore[arg-type]
+    assert calls == ([named] if dropped else [])
+    assert result == (named if dropped else None)
+    assert (tmp_path / "schema").exists() is not dropped
+
+
+def test_no_schema_file_drops_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(dashboard_main, "drop_run_schema", lambda conn, name: pytest.fail(name))
+    assert dashboard_main.drop_stale_schema(tmp_path, conn=None) is None  # type: ignore[arg-type]
+
+
+def test_a_second_server_exits_without_touching_anything(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with filelock.locked(tmp_path / "server"):
+        assert dashboard_main.main(["--port", "0"], build=tmp_path, environ={}) == 1
+    assert "another dashboard is running" in capsys.readouterr().err
+
+
+def test_without_the_benchmark_database_the_server_exits_2(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert dashboard_main.main(["--port", "0"], build=tmp_path, environ={}) == 2
+    assert "ORQESTRA_BENCH_DATABASE_URL" in capsys.readouterr().err
+
+
+def test_a_stop_signal_is_taken_once_without_a_lock() -> None:
+    stop = dashboard_main.StopRequest()
+    assert stop.__slots__ == ("requested",)
+    stop.handle(signal.SIGINT, None)
+    stop.handle(signal.SIGINT, None)  # a second Ctrl+C changes nothing
+    assert stop.requested is True
+
+
+class Recorder:
+    def __init__(self, order: list[str], name: str, fail: bool = False) -> None:
+        self.order, self.name, self.fail = order, name, fail
+
+    def step(self, what: str) -> None:
+        self.order.append(f"{self.name}.{what}")
+        if self.fail:
+            raise RuntimeError(what)
+
+
+class FakeServer(Recorder):
+    def shutdown(self) -> None:
+        self.step("shutdown")
+
+    def server_close(self) -> None:
+        self.step("server_close")
+
+
+class FakeClosing(Recorder):
+    def close(self) -> None:
+        self.step("close")
+
+
+@pytest.mark.parametrize("failing", [None, "server", "session"])
+def test_stopping_runs_every_step_in_order_even_if_one_raises(failing: str | None) -> None:
+    order: list[str] = []
+    server = FakeServer(order, "server", fail=failing == "server")
+    session = FakeClosing(order, "session", fail=failing == "session")
+    try:
+        dashboard_main.shut_down(server, session, lambda: order.append("drop"))  # type: ignore[arg-type]
+    except RuntimeError:
+        assert failing is not None
+    expected = ["server.shutdown", "session.close", "drop"]
+    if failing != "server":
+        expected.insert(1, "server.server_close")
+    assert order == expected
