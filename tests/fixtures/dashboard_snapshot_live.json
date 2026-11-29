@@ -168,6 +168,7 @@
       "name": "Example Trading Ltd",
       "description": "A fictional wholesaler; these are invoices from its suppliers."
     },
+    "notice": "A fictional company invented for this demo. Any resemblance to a real business is accidental.",
     "documents": [
       {
         "id": "doc-001",
@@ -175,7 +176,8 @@
         "title": "Invoice HP-2041",
         "text": "Harbourside Paper Co.\nInvoice HP-2041\nIssued 2026-10-02, due 2026-11-01\nCopier paper A4, 40 boxes at 18.50 EUR\nSubtotal 740.00 EUR\nVAT 20%: 148.00 EUR\nTotal 888.00 EUR",
         "broken": null,
-        "expected_status": "verified"
+        "expected_status": "verified",
+        "kind": "clean"
       },
       {
         "id": "doc-002",
@@ -183,7 +185,8 @@
         "title": "Invoice GC-7713",
         "text": "Greenfield Couriers\nInvoice GC-7713\nIssued 2026-10-05, due 2026-10-19\nSame-day deliveries, 12 at 24.00 EUR\nSubtotal 288.00 EUR\nVAT 20%: 57.60 EUR\nTotal 345.60 EUR",
         "broken": null,
-        "expected_status": "verified"
+        "expected_status": "verified",
+        "kind": "clean"
       },
       {
         "id": "doc-003",
@@ -191,7 +194,8 @@
         "title": "Invoice NOF-118",
         "text": "Northbank Office Furniture\nInvoice NOF-118\nIssued 2026-10-07, due 2026-11-06\nDesk chairs, 6 at 145.00 EUR\nSubtotal 870.00 EUR\nVAT 20%: 174.00 EUR\nTotal 1,174.00 EUR",
         "broken": "broken because the total does not add up: 870.00 + 174.00 is 1,044.00",
-        "expected_status": "rejected"
+        "expected_status": "rejected",
+        "kind": "wrong_total"
       },
       {
         "id": "doc-004",
@@ -199,7 +203,8 @@
         "title": "Invoice LC-0907",
         "text": "Lindqvist Catering\nInvoice LC-0907\nIssued 2026-10-09\nLunch for 30, 30 at 14.00 EUR\nSubtotal 420.00 EUR\nVAT 20%: 84.00 EUR\nTotal 504.00 EUR",
         "broken": "broken because it has no due date",
-        "expected_status": "needs_review"
+        "expected_status": "needs_review",
+        "kind": "missing_field"
       },
       {
         "id": "doc-005",
@@ -207,7 +212,8 @@
         "title": "Invoice CCH-5521",
         "text": "Cobalt Cloud Hosting\nInvoice CCH-5521\nIssued 2026-10-10, due 2026-10-31\nVirtual servers, October, 3 at 60.00 EUR\nSubtotal 180.00 EUR\nVAT 20%: 36.00 EUR\nTotal 216.00 EUR",
         "broken": null,
-        "expected_status": "verified"
+        "expected_status": "verified",
+        "kind": "clean"
       },
       {
         "id": "doc-006",
@@ -215,7 +221,8 @@
         "title": "Invoice MRL-3302",
         "text": "Marsh & Reed Legal\nInvoice MRL-3302\nIssued 2026-10-12, due 2026-11-11\nContract review, 4 hours at 210.00 EUR\nSubtotal 840.00 EUR\nVAT 20%: 168.00 EUR\nTotal 1,008.00 EUR",
         "broken": null,
-        "expected_status": "verified"
+        "expected_status": "verified",
+        "kind": "clean"
       }
     ]
   },
