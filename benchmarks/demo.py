@@ -212,17 +212,25 @@ def print_line(tag: str, text: str) -> None:
 
 
 def cli(
-    url: str, args: Sequence[str], cwd: Path, name: str, *, timeout: float = 600.0
+    url: str,
+    args: Sequence[str],
+    cwd: Path,
+    name: str,
+    *,
+    timeout: float = 600.0,
+    env: Mapping[str, str] | None = None,
 ) -> CliResult:
     """Run the installed ``orqestra`` with ``args`` against ``url``; keep its output in ``cwd``.
 
     It runs in ``cwd``, the run's raw directory, with no ``ORQESTRA_*`` variable
     but the database URL, so a developer's ``.env`` or environment is never read.
+    ``env``, when given, is the whole environment instead: ``benchmarks.dashboard``
+    passes an allow-listed one, so nothing else of its own environment reaches the CLI.
     """
     completed = subprocess.run(  # a fixed command
         [str(ORQESTRA), *args],
         cwd=cwd,
-        env=process_environment(url, {}),
+        env=process_environment(url, {}) if env is None else dict(env),
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -507,12 +515,13 @@ _SUMMARY_KEYS = (
 )
 
 
-def migrate(url: str, raw_dir: Path, emit: Emit) -> Check:
+def migrate(url: str, raw_dir: Path, emit: Emit, *, env: Mapping[str, str] | None = None) -> Check:
     """Run ``orqestra migrate``; its check, or ``DemoAbortedError`` if it failed.
 
-    Shared with ``benchmarks.dashboard``, which reports the error rather than raising it.
+    Shared with ``benchmarks.dashboard``, which reports the error rather than raising it
+    and passes its allow-listed ``env`` (``cli``).
     """
-    migrated = cli(url, ["migrate"], raw_dir, "migrate")
+    migrated = cli(url, ["migrate"], raw_dir, "migrate", env=env)
     ok = migrated.returncode == 0 and migrated.document.get("status") == "ok"
     check = _check("migrated", ok, {"exit": migrated.returncode})
     if not ok:
