@@ -163,11 +163,19 @@ def test_the_committed_files_are_up_to_date_and_the_real_one_is_never_the_fixtur
 
 def test_model_names_are_data_never_code() -> None:
     # The names live in recordings/models.json and the docs only; the preview reads them there.
-    names = [model.name for model in load_models().values()]
-    for path in (ROOT / "benchmarks" / "dashboard" / "router_preview.py", SCRIPT, PAGE):
+    # Each name, and each word that tells one model from the other (the family, not the shared
+    # vendor word or the version), read from models.json so this test names no model either.
+    models = load_models().values()
+    names = [model.name for model in models]
+    shared = set.intersection(*(set(name.split()) for name in names))
+    words = {w for name in names for w in name.split() if w not in shared and w.isalpha()}
+    assert words, "models.json's names have no distinguishing word"
+    files = [ROOT / "benchmarks" / "dashboard" / "router_preview.py", SCRIPT, PAGE, Path(__file__)]
+    for path in files:
         text = path.read_text(encoding="utf-8")
         assert not [name for name in names if name in text], path.name
-        assert not re.search(r"\b(?:Haiku|Sonnet)\b", text), path.name
+        assert not [w for w in words if re.search(rf"\b{re.escape(w)}\b", text)], path.name
+        assert not [model.id for model in models if model.id in text], path.name
 
 
 def test_no_code_under_src_claims_a_router_exists() -> None:
