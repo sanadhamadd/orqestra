@@ -21,6 +21,7 @@ This module holds the values every part of the dashboard shares. The snapshot th
 renders is ``benchmarks.dashboard.snapshot``.
 """
 
+import re
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -87,8 +88,18 @@ class Provider(StrEnum):
 _ENGINE = "Real engine, real PostgreSQL, real worker processes."
 
 
-def honesty_line(provider: Provider, model: str | None = None) -> str:
-    """The line the page always shows for a run with ``provider`` (and its ``model``)."""
+def honesty_line(
+    provider: Provider,
+    model: str | None = None,
+    *,
+    name: str | None = None,
+    recorded_on: str | None = None,
+) -> str:
+    """The line the page always shows for a run with ``provider`` (and its ``model``).
+
+    A replay names what it replays: the model's display ``name`` and the date its answers
+    were ``recorded_on`` (YYYY-MM-DD), both from the recording, never from code.
+    """
     if provider is Provider.DOUBLE:
         return (
             f"{_ENGINE} Provider: an offline double, no model is called. Slowed for "
@@ -99,13 +110,23 @@ def honesty_line(provider: Provider, model: str | None = None) -> str:
         raise ValueError(msg)
     if provider is Provider.LIVE:
         return (
-            f"{_ENGINE} Provider: {model}, called live for each document; every call is "
-            f"counted, at most {CAPS.calls_run_max} a run and {CAPS.calls_session_max} a session."
+            f"{_ENGINE} Provider: {model}, called live with your OpenRouter key for each "
+            f"document; every call is counted, at most {CAPS.calls_run_max} a run and "
+            f"{CAPS.calls_session_max} a session."
         )
-    return (
-        f"{_ENGINE} Provider: answers recorded from {model}, replayed with their recorded "
-        "latency; no model is called now."
-    )
+    if not name or not recorded_on or REPLAY_DATE.fullmatch(recorded_on) is None:
+        msg = "a replay names the recorded model and the date it was recorded (YYYY-MM-DD)"
+        raise ValueError(msg)
+    return f"{_ENGINE} Replaying real {name} answers recorded on {recorded_on} · {NO_CALLS}."
+
+
+REPLAY_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+NO_CALLS = "no live calls are made"
+# Any replay's line, whatever it names: what ``validate_snapshot`` accepts for a replay.
+REPLAY_LINE = re.compile(
+    re.escape(_ENGINE) + r" Replaying real (\S.*?) answers recorded on ([0-9]{4}-[0-9]{2}-[0-9]{2})"
+    r" · " + re.escape(NO_CALLS) + r"\."
+)
 
 
 HONESTY = honesty_line(Provider.DOUBLE)  # the offline double's line, the default

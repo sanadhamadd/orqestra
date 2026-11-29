@@ -36,10 +36,12 @@ here or by the session, in Python, where it is tested. The page never re-derives
 - ``caps``: ``benchmarks.dashboard.CAPS``, for the form.
 - ``provider``: the run's ``Provider`` (double, live or replay); ``model``: the model's
   name for a live or replayed run, None for the double; ``live_available``: whether a
-  live run may be started (a key is set in the Codespace). The key itself is never here.
+  live run may be started (a key is set in the Codespace; a spent session's refusal is
+  Start's to say). The key itself is never here.
 - ``invoice_delay``: the slow motion, ``INVOICE_DELAY`` for the double and 0 otherwise
   (a real model's own latency is slow enough to watch); ``honesty``: the line the page
-  always shows, ``honesty_line(provider, model)``.
+  always shows, ``honesty_line(provider, model)``; a replay's names the recorded model and
+  the recording's date and says no live calls are made.
 - ``sample``: the sample company and its documents, as the visitor sees them before a
   run (``Sample``), or None when the run uses synthetic invoices only. Its ``notice``,
   that the company is fictional, is shown whenever the sample is. A document carries its
@@ -62,7 +64,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any, TypedDict, Union, get_args, get_origin, get_type_hints
 
-from benchmarks.dashboard import CAPS, INVOICE_DELAY, Provider, honesty_line
+from benchmarks.dashboard import CAPS, INVOICE_DELAY, REPLAY_LINE, Provider, honesty_line
 from orqestra.domain.states import AttemptState, TaskState
 
 SNAPSHOT_VERSION = 1
@@ -344,9 +346,11 @@ def validate_snapshot(snapshot: object) -> None:
     events, event ids rise, ``caps`` are the dashboard's own, and the provider's rules
     hold: the double names no model and waits ``INVOICE_DELAY``, a live or replayed run
     names its model and waits nothing, a live run needs ``live_available``, and
-    ``honesty`` is ``honesty_line`` for them. A sample has at most
-    ``CAPS.sample_documents_max`` documents with unique ids, results name only those,
-    and the call counts stay within ``calls_run_max`` and ``calls_session_max``.
+    ``honesty`` is ``honesty_line`` for them (any replay's line for a replay). A sample has
+    at most ``CAPS.sample_documents_max`` documents with unique ids, results name only
+    those, ``calls_run`` is at most ``calls_session``, and a live run's call counts stay
+    within ``calls_run_max`` and ``calls_session_max``: the caps bound billed calls, and a
+    replay makes none.
     """
     _check(snapshot, Snapshot, "snapshot")
     assert isinstance(snapshot, Mapping)
@@ -380,7 +384,10 @@ def _check_provider(snapshot: Mapping[str, Any]) -> None:
             _fail("snapshot.invoice_delay", f"must be 0 for a {provider.value} run")
     if provider is Provider.LIVE and not snapshot["live_available"]:
         _fail("snapshot.live_available", "a live run needs live_available")
-    if snapshot["honesty"] != honesty_line(provider, model):
+    if provider is Provider.REPLAY:
+        if REPLAY_LINE.fullmatch(snapshot["honesty"]) is None:
+            _fail("snapshot.honesty", "must be the replay's line, naming its model and date")
+    elif snapshot["honesty"] != honesty_line(provider, model):
         _fail("snapshot.honesty", "must be the dashboard's line for this provider")
 
 
@@ -403,10 +410,15 @@ def _check_sample(snapshot: Mapping[str, Any]) -> None:
     for index, result in enumerate(results["documents"]):
         if result["id"] not in ids:
             _fail(f"snapshot.results.documents[{index}].id", "not a sample document")
-    if results["calls_run"] > CAPS.calls_run_max:
-        _fail("snapshot.results.calls_run", f"more than {CAPS.calls_run_max}")
-    if not results["calls_run"] <= results["calls_session"] <= CAPS.calls_session_max:
-        _fail("snapshot.results.calls_session", "must be calls_run .. calls_session_max")
+    if results["calls_run"] > results["calls_session"]:
+        _fail("snapshot.results.calls_session", "must be at least calls_run")
+    # The caps bound billed calls only: a replay's calls are answered from its recording
+    # (a kill makes it read some documents again), and the double makes none.
+    if Provider(snapshot["provider"]) is Provider.LIVE:
+        if results["calls_run"] > CAPS.calls_run_max:
+            _fail("snapshot.results.calls_run", f"more than {CAPS.calls_run_max}")
+        if results["calls_session"] > CAPS.calls_session_max:
+            _fail("snapshot.results.calls_session", f"more than {CAPS.calls_session_max}")
 
 
 def _fail(path: str, problem: str) -> None:

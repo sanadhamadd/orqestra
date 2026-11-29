@@ -1,0 +1,10 @@
+{
+ "hard_reader": {
+  "id": "anthropic/claude-sonnet-5.5",
+  "name": "Claude Sonnet 5.5"
+ },
+ "reader": {
+  "id": "anthropic/claude-haiku-5.5",
+  "name": "Claude Haiku 5.5"
+ }
+}
