@@ -122,7 +122,9 @@ def test_the_recording_needs_the_key(tmp_path: Path) -> None:
     transport = Scripted()
     code, lines = _record(tmp_path, transport, environ={API_KEY_ENV: "  "})
     assert code == 2
-    assert API_KEY_ENV in lines[0]["reason"]
+    assert lines[0]["reason"] == (
+        "the OpenRouter key variable is not set in this process's environment"
+    )
     assert transport.requests == 0
 
 
@@ -487,3 +489,21 @@ def test_settling_never_turns_an_unreadable_count_back_into_calls(tmp_path: Path
     settle_session_calls(path, 100, 0)
     assert read_session_calls(path) == CAPS.calls_session_max
     assert reserve_session_calls(path) == (CAPS.calls_session_max, 0)
+
+
+@pytest.mark.parametrize(
+    "case", ["no opt-in", "existing files", "complete", "cost cap", "no cost", "failure"]
+)
+def test_no_line_the_recorder_prints_holds_the_key(tmp_path: Path, case: str) -> None:
+    if case == "existing files":
+        assert _record(tmp_path, Scripted())[0] == 0
+    transport = {
+        "cost cap": Scripted(cost="0.05"),
+        "no cost": Scripted(cost=None),
+        "failure": Scripted(failures=[TransportTimeout()]),
+    }.get(case, Scripted())
+    _, lines = _record(tmp_path, transport, allow=case != "no opt-in")
+    assert lines
+    printed = json.dumps(lines)
+    assert KEY not in printed
+    assert KEY[len("sk-or-v1-") :] not in printed  # not even the key without its prefix

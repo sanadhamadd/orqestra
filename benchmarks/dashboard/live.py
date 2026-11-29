@@ -74,7 +74,6 @@ from benchmarks.dashboard.replay import (
 from benchmarks.dashboard.sample import document_id, sample_documents
 from benchmarks.documents import Document
 from benchmarks.live import (
-    API_KEY_ENV,
     CallBudget,
     ProviderCallBudgetExhausted,
     ProviderChoice,
@@ -104,6 +103,9 @@ RETRY_WAIT = 2.0  # seconds, doubled for each further try
 LIVE_CALL_TIMEOUT = "PT30S"
 LIVE_RATE_PER_S = 10  # the live extract cells' shared pace
 SESSION_CALLS_FILE = "live-calls"
+# What the recorder says without a key, in plain words; docs/demo-recordings.md names the
+# variable.
+NO_KEY = "the OpenRouter key variable is not set in this process's environment"
 DRY_RUN_DOCUMENTS = 1
 
 Emit = Callable[[dict[str, Any]], None]
@@ -248,17 +250,15 @@ def record(
     existing = [recording_path(r, directory).name for r in models if _exists(r, directory)]
     if existing and not force:
         return _refused(emit, f"{', '.join(existing)} exist: pass --force to record again")
-    credential = credential_from(environ)
-    if credential is None:
-        return _refused(emit, f"{API_KEY_ENV} is not set in this process's environment")
+    if not live_available(environ):
+        return _refused(emit, NO_KEY)
     every = list(documents if documents is not None else sample_documents())
     spend = _Spend()
     with tempfile.TemporaryDirectory(prefix="orqestra-recording-") as scratch:
         budget = CallBudget(create_budget_file(Path(scratch) / "budget"), MAX_RECORDING_CALLS)
         recorded_on = today()
         for role, model in models.items():
-            config = OpenRouterConfig(credential=credential, route_models={ROUTE: model})
-            provider = provider_for(config)
+            provider = provider_for(_config(model, environ))
             calls_before, cost_before = spend.calls, spend.total
             try:
                 replies = _read_all(provider, documents_for(role, every), budget, spend, sleep)
@@ -354,6 +354,14 @@ def _read_all(
             report.latency_ms,
         )
     return replies
+
+
+def _config(model: str, environ: Mapping[str, str]) -> OpenRouterConfig:
+    """The adapter's configuration for ``model``. The key goes from the environment into
+    it and nowhere else: nothing the recorder prints is derived from it."""
+    found = credential_from(environ)
+    assert found is not None  # checked by record() before any call
+    return OpenRouterConfig(credential=found, route_models={ROUTE: model})
 
 
 def _reported_cost(usage: object) -> Decimal | None:
