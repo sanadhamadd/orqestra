@@ -13,6 +13,12 @@ Orqestra is a general-purpose engine for running large-scale data analytics and 
 ![Python 3.12](https://img.shields.io/badge/python-3.12-blue)
 ![PostgreSQL 16](https://img.shields.io/badge/PostgreSQL-16-336791)
 
+## Watch the film
+
+https://github.com/user-attachments/assets/aadf5fdd-4372-490c-ad84-8f22092e3d88
+
+A 1:19 narrated explainer: how Orqestra splits a job into tasks, how workers claim them, and how a failed worker's task is recovered.
+
 ## What it does
 
 - **PostgreSQL is the queue and the record.** A job is split into tasks that independent worker processes claim
