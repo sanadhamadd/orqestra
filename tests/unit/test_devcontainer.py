@@ -12,6 +12,7 @@ installed at CI's version with pinned hashes.
 """
 
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -104,11 +105,28 @@ def test_the_workspace_shares_the_postgres_network_and_publishes_nothing() -> No
     lines = [line.strip() for line in override_lines()]
     assert "network_mode: service:postgres" in lines
     assert "condition: service_healthy" in lines
-    assert "- ../..:/workspaces:cached" in lines
     assert not any(line.startswith("ports:") for line in lines)
     # The postgres service is the root file's, unchanged: the override adds only the workspace.
     services = [line for line in override_lines() if re.fullmatch(r"  [a-z_-]+:", line)]
     assert services == ["  workspace:"]
+
+
+def test_the_source_mount_puts_the_repository_at_the_workspace_folder() -> None:
+    # Compose resolves every relative path against the first Compose file's directory, so
+    # the mount's source is resolved as Compose does, not read as a string.
+    first = config()["dockerComposeFile"][0]
+    project_dir = Path(os.path.normpath(DEVCONTAINER / first)).parent
+    mounts = [line.strip()[2:] for line in override_lines() if line.strip().startswith("- ")]
+    sources = [mount for mount in mounts if mount.split(":")[1:2] == ["/workspaces"]]
+    assert len(sources) == 1
+    source, target, *_ = sources[0].split(":")
+    assert Path(os.path.normpath(project_dir / source)) == ROOT.parent
+    # Codespaces' localWorkspaceFolderBasename is the repository's directory name.
+    folder = config()["workspaceFolder"]
+    assert folder == f"{target}/${{localWorkspaceFolderBasename}}"
+    assert (
+        folder.replace("${localWorkspaceFolderBasename}", ROOT.name) == f"/workspaces/{ROOT.name}"
+    )
 
 
 def test_the_root_postgres_port_stays_on_the_loopback_address() -> None:

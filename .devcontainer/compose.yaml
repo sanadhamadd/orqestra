@@ -10,8 +10,11 @@ services:
     # The devcontainers Python 3.12 image, pinned by its multi-arch index digest.
     image: mcr.microsoft.com/devcontainers/python:1-3.12-bookworm@sha256:7876580dc67fd460fd962f004cbeb480027e9bbc0657096f1087db11f9eaff39
     volumes:
-      # A Compose-based dev container mounts the source itself.
-      - ../..:/workspaces:cached
+      # A Compose-based dev container mounts the source itself. Relative paths resolve against
+      # the first Compose file's directory, the repository root (devcontainer.json lists
+      # ../compose.yaml first), so ".." is the repository's parent: the repository lands at
+      # /workspaces/<repository>, the workspaceFolder.
+      - ..:/workspaces:cached
     # PostgreSQL's own network: the server is loopback localhost:5432 here, as the benchmark
     # database guard requires. No port is published from this service.
     network_mode: service:postgres
