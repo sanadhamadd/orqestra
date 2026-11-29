@@ -81,6 +81,30 @@ make verify
 removes the volume, so both databases are gone; the next `up` starts from an empty server,
 and the test database has to be created again.
 
+### Codespaces
+
+Opening the repository in GitHub Codespaces needs no local setup. `.devcontainer/` starts
+`compose.yaml`'s `postgres` service, unchanged, and a Python 3.12 workspace that shares its
+network, so the server is `localhost:5432` there. A setup script then runs once
+(`scripts/devcontainer_setup.sh`): it installs uv at CI's version with pinned hashes, runs
+`uv sync --locked`, and creates the `orqestra_bench` database if it is missing.
+
+`ORQESTRA_DATABASE_URL` (the `orqestra_local` database, for the Quickstart) and
+`ORQESTRA_BENCH_DATABASE_URL` (`orqestra_bench`, for `benchmarks/`) are already set.
+For the integration tests, create the test database once:
+
+```sh
+uv run python -c "import psycopg; psycopg.connect('$ORQESTRA_DATABASE_URL', autocommit=True).execute('CREATE DATABASE orqestra_test')"
+export ORQESTRA_TEST_DATABASE_URL=postgresql://orqestra_local@localhost:5432/orqestra_test
+make verify
+```
+
+**Never make a port public.** The server trusts every local connection and its user is a
+superuser, so its port, 5432, is never forwarded, and nor is any port started in the
+Codespace. Only port 8765, for the dashboard, is forwarded, and it stays private to the
+Codespace's owner. There are no Codespaces prebuilds, so a new Codespace takes a few
+minutes to build.
+
 ## Migrations
 
 - One versioned file per change in `src/orqestra/persistence/migrations/`, named
