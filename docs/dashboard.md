@@ -26,13 +26,14 @@ for word. Timings are "this machine, this run", not benchmark results.
   `make dashboard`. Ctrl+C stops the server and, through it, the workers: each frozen worker is released before every
   worker is asked to stop, so nothing is left running.
 - **Just to look at the design:** serve the repository statically and open the page with a recorded snapshot. No
-  server, database or worker is involved, and the buttons do nothing.
+  server, database or worker is involved, and the buttons do nothing. An opened document's text comes from the
+  committed sample (`benchmarks/dashboard/sample/sample.json`), the same text the server would send.
 
   ```sh
   python -m http.server --bind 127.0.0.1 --directory . 8000
   # http://127.0.0.1:8000/benchmarks/dashboard/static/index.html?fixture=double
   # http://127.0.0.1:8000/benchmarks/dashboard/static/index.html?fixture=live
-  # add &doc=doc-003 to open one sample document
+  # add &doc=sample-018 to open one sample document
   ```
 
 ## The panels
@@ -48,9 +49,9 @@ ledger (intents written before a call, results after it) and the database clock,
 **Workers.** One card per worker process the dashboard started: its PID, its state and the task and attempt it holds.
 The orange bar is its lease: the time left before another worker may take its task back. It counts down between
 snapshots and refills when the worker's heartbeat renews the lease. A card says why the drill chose it when it is a
-victim. The states: running, idle, paused (every worker stops for well under a second while the kill picks a safe
-victim, and the event log says so), frozen (SIGSTOP), killed (SIGKILL), fenced (exit 3), stalled (exit 4), exited and
-stopped.
+victim. The states: running, idle, paused (every worker stops for at most 1.5 s, half the 3 s database bound, while
+the kill picks a safe victim, and the event log shows the measured pause), frozen (SIGSTOP), killed (SIGKILL),
+fenced (exit 3), stalled (exit 4), exited and stopped.
 
 **Tasks.** One tile per task, in order. Queued tiles are outlined in grey, running ones in orange with the worker's
 number, succeeded ones are solid orange, failed ones near-black, cancelled ones carry ×, and a task that went back to
@@ -64,12 +65,17 @@ ran out, the revocation, the replacement attempt, the restarted worker, the job'
 **Reports.** When the job ends, the dashboard runs the real `orqestra job status`, `orqestra job summary` and
 `orqestra job usage` and shows them condensed, with the full JSON one click away, and checks them against what the
 generated invoices must produce: no task lost, no result recorded twice, the summary and the usage as expected.
+Read the reports runs them again. It is a POST like every other action, since it starts three commands.
 
 **The sample company.** When a run uses the fictional sample company's documents (docs/sample-company.md), its card,
-the number of documents and of deliberately broken ones, and one tile per document appear. Each broken document says
-why it is broken. Opening a document shows its full text exactly as the model reads it; once it has been processed,
-also the value of every field the model read beside the correct one, with ✓ or ✗, the status it got against the one
-expected, and its calls, latency and cost. The line above the gallery counts the documents processed and exactly
+the number of documents and of deliberately broken ones, and one tile per document appear, under the notice that the
+company is fictional. The tiles are grouped by what each kind of document tests: the deliberately broken ones first
+(a missing field, a wrong total), then odd number formats, odd date formats, notes and noise, and the clean ones last.
+Each broken document says why it is broken. Opening a document repeats the notice and fetches its full text, exactly
+as the model reads it (`GET /api/sample/<id>`; the snapshot never carries the texts). If the server refuses, the
+dialog says why. Once the document has been processed, the dialog also shows the value of every field the model
+read beside the correct one, with ✓ or ✗, the status it got against the one expected, and its calls, latency and
+cost. The line above the gallery counts the documents processed and exactly
 right, the run's and the session's model calls against their caps, and the run's cost as the ledger records it.
 
 ## What the actions prove
@@ -84,15 +90,26 @@ and none is completed twice. The engine's own tests prove the parts:
 `::test_a_stale_generation_cannot_complete_after_a_newer_one_starts`.
 
 **Freeze a worker.** The drill stops a worker with SIGSTOP and holds it past its whole lease, then lets it go. While
-it is frozen its task is recovered and completed by another worker. When it wakes, its own ownership fence has passed:
-it checks its deadline and stops before writing anything, exit 3 (fenced), or exit 4 if a database call was in flight
-when it was frozen. It never completes normally. In the database its attempt is revoked and exactly one later attempt
-succeeds. The page says what actually happened, from the measured exit code and outcome, for example: "The frozen
-worker woke after its lease had run out. It checked its own deadline and stopped before writing (exit 3). The database
-kept the replacement's result: attempt 1 revoked, attempt 2 succeeded."
+it is frozen its task is recovered and completed by another worker. In the database its attempt is revoked and
+exactly one later attempt succeeds; the frozen worker's result is never recorded. How the worker itself ends depends on
+what it reaches first after it wakes, and all three endings have been measured:
 
-The frozen worker stops itself, so the database's generation check is not what refuses it here, and the page never
-shows that check as observed. That a stale worker could not write even if it tried is proven by
+- **Exit 3 (fenced).** It reaches its own ownership fence first: it checks its deadline and stops before writing
+  anything.
+- **Exit 4 (stalled).** A database call it had in flight when it was frozen outlives its bound, and it stops before
+  writing.
+- **Exit 0, with the run.** On a busy machine it can reach its completion before its fence check. It tries to record
+  its stale result, the database refuses the write, and the worker goes on running until the run stops it.
+
+The page says which happened, from the measured exit code and the rows, never a predicted one. For example: "The
+frozen worker woke after its lease had run out. It checked its own deadline and stopped before writing (exit 3). The
+database kept the replacement's result: attempt 1 revoked, attempt 2 succeeded." Or, for the third ending: "The frozen
+worker woke after its lease had run out and went on running. Its result was never recorded: attempt 1 revoked,
+attempt 2 succeeded. It stopped with the run (exit 0)."
+
+In the third ending it is the database's generation check that refuses the stale write. The worker's log names it
+(`StaleAttemptError`), but the page doesn't read worker logs, so it says only that the result was never recorded,
+which the rows prove. That a stale worker cannot write is proven by
 `tests/integration/test_attempt_lifecycle.py::test_a_stale_worker_cannot_write_while_the_task_waits_or_after_the_next_generation`,
 `::test_a_revoked_worker_is_fenced_off_before_and_after_a_new_claim` and
 `::test_a_stale_generation_cannot_complete_after_a_newer_one_starts`, and, with real processes, by
@@ -100,8 +117,9 @@ shows that check as observed. That a stale worker could not write even if it tri
 by hand).
 
 **Cut the database.** Every worker's database connection is cut and new connections are refused for about 5 s (the
-d3a drill), while the dashboard keeps its own. The workers' calls fail, they wait and reconnect, and the work goes on:
-the event log marks the cut, the moment connections are accepted again and the first task completed after it.
+d3a drill), while the dashboard keeps its own. The workers' calls fail, and they usually wait, reconnect and carry
+on. A worker whose database call outlives its 3 s bound stops instead (exit 4), and the page reports any worker that
+exits. The event log marks the cut, the moment connections are accepted again and the first task completed after it.
 
 ## Running with a real model
 
