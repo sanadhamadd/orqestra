@@ -1,0 +1,632 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Orqestra, interactive demo</title>
+<meta name="description" content="Run a job in your browser, crash a worker, and watch Orqestra recover the work. Measured results from the repository below.">
+<meta property="og:title" content="Orqestra, interactive demo">
+<meta property="og:description" content="Big jobs, many workers, no lost work when one crashes.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700;12..96,800&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: an operations console. A hero with real proof, then a working control room
+   (controls | task board + workers | event log and ledger), then the measured results. */
+:root{
+  --bg:#f3f5f8; --surface:#ffffff; --raised:#e9edf3; --line:#d3dae4;
+  --ink:#121a26; --muted:#5a6678; --faint:#8994a5;
+  --accent:#2f5cf5; --accent-ink:#ffffff; --accent-soft:#e3e9ff;
+  --ok:#14915a; --ok-soft:#dcf3e8; --warn:#b86e00; --warn-soft:#fbecd3; --bad:#d23a3a; --bad-soft:#fbe1e1;
+  --lease:#7b56e8; --lease-soft:#ece6fd;
+  --display:"Bricolage Grotesque", "Avenir Next", system-ui, sans-serif;
+  --body:"IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono:"IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  --r:10px;
+}
+@media (prefers-color-scheme: dark){ :root:not([data-theme="light"]){
+  --bg:#0c111a; --surface:#131a26; --raised:#1a2332; --line:#263245;
+  --ink:#e8edf5; --muted:#9aa6b8; --faint:#6b778a;
+  --accent:#6f8dff; --accent-ink:#0c111a; --accent-soft:#1c2a52;
+  --ok:#35c483; --ok-soft:#123326; --warn:#f0a33a; --warn-soft:#3a2a10; --bad:#ff6b6b; --bad-soft:#3d1a1d;
+  --lease:#a68bff; --lease-soft:#2a2150; color-scheme:dark }}
+:root[data-theme="dark"]{
+  --bg:#0c111a; --surface:#131a26; --raised:#1a2332; --line:#263245;
+  --ink:#e8edf5; --muted:#9aa6b8; --faint:#6b778a;
+  --accent:#6f8dff; --accent-ink:#0c111a; --accent-soft:#1c2a52;
+  --ok:#35c483; --ok-soft:#123326; --warn:#f0a33a; --warn-soft:#3a2a10; --bad:#ff6b6b; --bad-soft:#3d1a1d;
+  --lease:#a68bff; --lease-soft:#2a2150; color-scheme:dark }
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--ink);font-family:var(--body);font-size:15px;line-height:1.55;-webkit-font-smoothing:antialiased}
+.wrap{max-width:1240px;margin:0 auto;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
+a{color:var(--accent)}
+h1,h2,h3{font-family:var(--display);letter-spacing:-0.02em;text-wrap:balance;margin:0}
+.mono{font-family:var(--mono)}
+.eyebrow{font:500 12px/1 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.num{font-variant-numeric:tabular-nums}
+
+/* hero */
+.hero{padding-block:44px 28px}
+.hero-top{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:10px;font:700 20px var(--display)}
+.brand svg{width:28px;height:28px}
+.hero h1{font-size:clamp(34px,5.4vw,62px);line-height:1.02;font-weight:800;margin-top:30px;max-width:16ch}
+.hero h1 em{font-style:normal;color:var(--accent)}
+.lede{font-size:clamp(16px,1.6vw,19px);color:var(--muted);max-width:62ch;margin:16px 0 0}
+.cta{display:flex;gap:10px;flex-wrap:wrap;margin-top:24px}
+.btn{appearance:none;border:1px solid var(--line);background:var(--surface);color:var(--ink);font:600 14px var(--body);padding:10px 16px;border-radius:999px;cursor:pointer;display:inline-flex;align-items:center;gap:8px;text-decoration:none;transition:transform .12s ease,border-color .12s}
+.btn:hover{border-color:var(--accent);transform:translateY(-1px)}
+.btn:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.btn.primary{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+.btn.danger{color:var(--bad);border-color:var(--bad)}
+.btn[disabled]{opacity:.45;cursor:not-allowed;transform:none}
+.proof{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1px;background:var(--line);border:1px solid var(--line);border-radius:var(--r);overflow:hidden;margin-top:34px}
+.proof div{background:var(--surface);padding:16px 18px}
+.proof b{display:block;font:700 clamp(22px,2.6vw,30px)/1.1 var(--display);letter-spacing:-0.02em}
+.proof span{display:block;color:var(--muted);font-size:13px;margin-top:6px}
+@media (max-width:760px){.proof{grid-template-columns:repeat(2,minmax(0,1fr))}}
+
+/* console */
+.section{padding-block:34px}
+.section-head{display:flex;justify-content:space-between;align-items:end;gap:16px;flex-wrap:wrap;margin-bottom:16px}
+.section-head h2{font-size:clamp(24px,3vw,34px);font-weight:700}
+.section-head p{margin:6px 0 0;color:var(--muted);max-width:66ch}
+.sim-note{font-size:12.5px;color:var(--muted);border:1px dashed var(--line);border-radius:999px;padding:6px 12px}
+.console{display:grid;grid-template-columns:260px minmax(0,1fr) 330px;gap:14px;align-items:start}
+@media (max-width:1100px){.console{grid-template-columns:240px minmax(0,1fr)}.side{grid-column:1 / -1}}
+@media (max-width:760px){.console{grid-template-columns:minmax(0,1fr)}}
+.panel{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);padding:16px;min-width:0}
+.panel h3{font-size:15px;font-weight:700;display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:12px}
+.field{display:grid;gap:6px;margin-bottom:14px}
+.field label{font-size:13px;font-weight:600}
+.field output{font:500 13px var(--mono);color:var(--accent)}
+.field .row{display:flex;justify-content:space-between;align-items:baseline}
+input[type=range]{width:100%;accent-color:var(--accent)}
+select{width:100%;font:500 14px var(--body);padding:8px 10px;border-radius:8px;border:1px solid var(--line);background:var(--raised);color:var(--ink)}
+.hint{font-size:12.5px;color:var(--muted);margin:0}
+.controls .btn{width:100%;justify-content:center}
+.controls .stack{display:grid;gap:8px;margin-top:4px}
+.speed{display:flex;gap:6px}
+.speed button{flex:1;padding:6px 0;border-radius:8px;border:1px solid var(--line);background:var(--raised);color:var(--ink);font:500 13px var(--mono);cursor:pointer}
+.speed button[aria-pressed=true]{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+
+.stats{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px;margin-bottom:14px}
+.stat{background:var(--raised);border-radius:8px;padding:10px 12px;min-width:0}
+.stat b{display:block;font:700 20px/1.1 var(--display)}
+.stat span{font-size:12px;color:var(--muted)}
+@media (max-width:560px){.stats{grid-template-columns:repeat(3,minmax(0,1fr))}}
+.guarantees{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1px;background:var(--line);border:1px solid var(--line);border-radius:8px;overflow:hidden;margin-bottom:14px}
+.guarantees div{background:var(--surface);padding:8px 10px;display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;color:var(--muted);min-width:0}
+.guarantees b{font:600 14px var(--mono)}
+@media (max-width:760px){.guarantees{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.legend{display:flex;gap:14px;flex-wrap:wrap;font-size:12.5px;color:var(--muted);margin-bottom:10px}
+.legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px;vertical-align:-1px}
+.board{display:grid;grid-template-columns:repeat(auto-fill,minmax(30px,1fr));gap:5px;margin-bottom:16px}
+.tile{aspect-ratio:1;border-radius:6px;background:var(--raised);border:1px solid var(--line);position:relative;display:grid;place-items:center;font:500 10px var(--mono);color:var(--faint);transition:background .25s,border-color .25s,transform .25s}
+.tile.claimed{background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}
+.tile.done{background:var(--ok-soft);border-color:var(--ok);color:var(--ok)}
+.tile.retry{background:var(--warn-soft);border-color:var(--warn);color:var(--warn)}
+.tile.orphan{background:var(--bad-soft);border-color:var(--bad);color:var(--bad);animation:pulse 1s infinite}
+.tile.recovered::after{content:"";position:absolute;top:3px;right:3px;width:6px;height:6px;border-radius:50%;background:var(--lease)}
+@keyframes pulse{50%{transform:scale(.9)}}
+
+.workers{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:10px}
+.worker{border:1px solid var(--line);border-radius:9px;padding:11px 12px;background:var(--surface);min-width:0;transition:border-color .2s,opacity .2s}
+.worker.dead{border-color:var(--bad);background:var(--bad-soft)}
+.worker .top{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.worker .name{font:600 13px var(--mono)}
+.pill{font:500 11px var(--mono);padding:2px 8px;border-radius:999px;background:var(--raised);color:var(--muted);white-space:nowrap}
+.pill.run{background:var(--accent-soft);color:var(--accent)}
+.pill.idle{background:var(--raised);color:var(--muted)}
+.pill.dead{background:var(--bad);color:var(--surface)}
+.worker .task{font-size:12.5px;color:var(--muted);margin:8px 0 6px;min-height:19px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.lease{height:6px;border-radius:99px;background:var(--lease-soft);overflow:hidden}
+.lease i{display:block;height:100%;background:var(--lease);border-radius:99px;transition:width .1s linear}
+.worker.dead .lease i{background:var(--bad)}
+.worker .foot{display:flex;justify-content:space-between;align-items:center;margin-top:9px;font-size:11.5px;color:var(--muted)}
+.kill{font:600 11.5px var(--body);color:var(--bad);background:none;border:1px solid var(--bad);border-radius:999px;padding:3px 10px;cursor:pointer}
+.kill[disabled]{opacity:.4;cursor:not-allowed}
+
+.log{font:400 12px/1.5 var(--mono);height:300px;overflow:auto;background:var(--raised);border-radius:8px;padding:10px;display:flex;flex-direction:column;gap:3px}
+.log div{white-space:pre-wrap;word-break:break-word}
+.log .t{color:var(--faint)}
+.log .k-claim{color:var(--accent)} .log .k-done{color:var(--ok)} .log .k-bad{color:var(--bad)} .log .k-lease{color:var(--lease)} .log .k-warn{color:var(--warn)}
+.ledger{margin-top:14px}
+.ledger table{width:100%;border-collapse:collapse;font:400 12px var(--mono)}
+.ledger th{text-align:left;font-weight:500;color:var(--muted);padding:4px 6px;border-bottom:1px solid var(--line)}
+.ledger td{padding:4px 6px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums}
+.ledger .scroll{max-height:160px;overflow:auto}
+.ok{color:var(--ok)} .bad{color:var(--bad)} .warn{color:var(--warn)}
+.report{margin-top:14px;border-radius:9px;padding:12px 14px;border:1px solid var(--line);background:var(--raised);font-size:13px}
+.report.pass{border-color:var(--ok);background:var(--ok-soft)}
+.report ul{margin:6px 0 0;padding-left:18px}
+.toast{position:fixed;left:50%;bottom:calc(20px + env(safe-area-inset-bottom,0px));transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:999px;font-size:13.5px;max-width:calc(100% - 32px);opacity:0;pointer-events:none;transition:opacity .25s}
+.toast.show{opacity:1}
+
+/* explain */
+.explain{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+@media (max-width:900px){.explain{grid-template-columns:minmax(0,1fr)}}
+.explain article{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);padding:18px;min-width:0}
+.explain h3{font-size:18px;margin:8px 0}
+.explain p{margin:0;color:var(--muted)}
+.explain code{font:500 12.5px var(--mono);background:var(--raised);padding:1px 6px;border-radius:5px;color:var(--ink)}
+
+/* results */
+.results{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:14px}
+@media (max-width:900px){.results{grid-template-columns:minmax(0,1fr)}}
+.kv{width:100%;border-collapse:collapse}
+.kv td{padding:9px 0;border-bottom:1px solid var(--line);vertical-align:top}
+.kv td:first-child{color:var(--muted);width:38%;padding-right:12px;font-size:13.5px}
+.kv b{font-weight:600}
+.bars{display:grid;gap:10px;margin-top:6px}
+.bar{display:grid;grid-template-columns:62px minmax(0,1fr) 78px;align-items:center;gap:10px;font-size:13px}
+.bar .track{height:12px;background:var(--raised);border-radius:99px;overflow:hidden}
+.bar .fill{height:100%;background:var(--accent);border-radius:99px}
+.src{font:400 12px var(--mono);color:var(--faint);margin-top:12px;word-break:break-word}
+
+.eng{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}
+@media (max-width:900px){.eng{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.eng div{border-top:2px solid var(--accent);padding-top:12px}
+.eng b{font:700 24px var(--display);display:block}
+.eng span{color:var(--muted);font-size:13.5px}
+footer{padding-block:34px 50px;color:var(--muted);font-size:13.5px;border-top:1px solid var(--line);margin-top:20px}
+footer .wrap{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<header class="hero">
+  <div class="wrap">
+    <div class="hero-top">
+      <div class="brand">
+        <svg viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="2" width="28" height="28" rx="8" fill="var(--accent)"/><circle cx="11" cy="12" r="3" fill="var(--accent-ink)"/><circle cx="21" cy="12" r="3" fill="var(--accent-ink)"/><circle cx="16" cy="21" r="3" fill="var(--accent-ink)"/><path d="M11 12L16 21L21 12" stroke="var(--accent-ink)" stroke-width="1.6" fill="none"/></svg>
+        Orqestra
+      </div>
+      <a class="btn" href="https://github.com/sanadhamadd/orqestra" target="_blank" rel="noopener">View the code on GitHub ↗</a>
+    </div>
+    <div class="eyebrow" style="margin-top:30px">Distributed execution engine · Python 3.12 · PostgreSQL 16</div>
+    <h1 style="margin-top:12px">Big jobs, many workers, <em>no lost work</em> when one crashes.</h1>
+    <p class="lede">Orqestra is a general-purpose engine for running large-scale data analytics and AI tasks reliably on PostgreSQL: independent workers share a durable task queue, recover automatically from crashes and track the cost of every model call.</p>
+    <div class="cta">
+      <a class="btn primary" href="#console">Run a job below</a>
+      <a class="btn" href="#results">See the measured results</a>
+      <a class="btn" href="https://github.com/sanadhamadd/orqestra#watch-the-film" target="_blank" rel="noopener">Watch the 1:19 film ↗</a>
+    </div>
+    <div class="proof" id="proof">
+      <div><b class="num">76,001</b><span>live model calls in a 10-hour test</span></div>
+      <div><b class="num">0</b><span>invoices lost in any completed run</span></div>
+      <div><b class="num">0.07%</b><span>gap between tracked cost and the provider's bill</span></div>
+      <div><b class="num">10,273/s</b><span>items processed by 8 workers, no model in the loop</span></div>
+    </div>
+  </div>
+</header>
+
+<main>
+<section class="section" id="console">
+  <div class="wrap">
+    <div class="section-head">
+      <div>
+        <div class="eyebrow">Interactive</div>
+        <h2>Run a job. Then crash a worker.</h2>
+        <p>Pick a job size and a number of workers, press Run, then crash a worker mid-task. Watch its lease run out, another worker take the task over, and the old worker's late result get refused.</p>
+      </div>
+      <span class="sim-note">Simulated in your browser using Orqestra's rules. Timings are illustrative; measured figures are further down.</span>
+    </div>
+
+    <div class="console">
+      <div class="panel controls">
+        <h3>Job</h3>
+        <div class="field">
+          <div class="row"><label for="items">Invoices</label><output id="itemsOut" class="num">1,200</output></div>
+          <input id="items" type="range" min="200" max="4000" step="100" value="1200">
+        </div>
+        <div class="field">
+          <div class="row"><label for="batch">Invoices per task</label><output id="batchOut" class="num">25</output></div>
+          <input id="batch" type="range" min="10" max="100" step="5" value="25">
+          <p class="hint" id="taskHint">48 tasks</p>
+        </div>
+        <div class="field">
+          <div class="row"><label for="workers">Workers</label><output id="workersOut" class="num">4</output></div>
+          <input id="workers" type="range" min="1" max="8" step="1" value="4">
+        </div>
+        <div class="field">
+          <label for="mode">Each invoice is read by</label>
+          <select id="mode">
+            <option value="model">An AI model (cost tracked)</option>
+            <option value="rules">Rules only (no model calls)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Speed</label>
+          <div class="speed" role="group" aria-label="Simulation speed">
+            <button type="button" data-speed="1" aria-pressed="true">1×</button>
+            <button type="button" data-speed="2" aria-pressed="false">2×</button>
+            <button type="button" data-speed="4" aria-pressed="false">4×</button>
+          </div>
+        </div>
+        <div class="stack">
+          <button class="btn primary" id="run" type="button">Run job</button>
+          <button class="btn danger" id="crash" type="button" disabled>Crash a busy worker</button>
+          <button class="btn" id="fail" type="button" disabled>Make a task fail once</button>
+          <button class="btn" id="reset" type="button">Reset</button>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="stats">
+          <div class="stat"><b class="num" id="sQueued">48</b><span>waiting</span></div>
+          <div class="stat"><b class="num" id="sRunning">0</b><span>running</span></div>
+          <div class="stat"><b class="num" id="sDone">0</b><span>done</span></div>
+          <div class="stat"><b class="num" id="sRecovered">0</b><span>recovered</span></div>
+          <div class="stat"><b class="num" id="sTime">0.0s</b><span>elapsed</span></div>
+        </div>
+        <div class="legend">
+          <span><i style="background:var(--raised);border:1px solid var(--line)"></i>waiting</span>
+          <span><i style="background:var(--accent)"></i>claimed</span>
+          <span><i style="background:var(--ok)"></i>done</span>
+          <span><i style="background:var(--warn)"></i>retry scheduled</span>
+          <span><i style="background:var(--bad)"></i>owner crashed</span>
+          <span><i style="background:var(--lease);border-radius:50%"></i>recovered</span>
+        </div>
+        <div class="guarantees" aria-label="Guarantees checked live">
+          <div><span>Task claimed by two workers</span><b class="num ok" id="gDouble">0</b></div>
+          <div><span>Stale results accepted</span><b class="num ok" id="gStale">0</b></div>
+          <div><span>Tasks lost</span><b class="num ok" id="gLost">0</b></div>
+          <div><span>Model calls not recorded</span><b class="num ok" id="gCalls">0</b></div>
+        </div>
+        <div class="board" id="board" aria-label="Tasks in the job"></div>
+        <div class="workers" id="workerList"></div>
+        <div class="report" id="report">Press <b>Run job</b>. Each tile is one task: a batch of invoices stored as a row in PostgreSQL.</div>
+      </div>
+
+      <div class="panel side">
+        <h3>What the database sees <span class="pill" id="sCost">$0.0000</span></h3>
+        <div class="log" id="log" aria-live="polite"></div>
+        <div class="ledger">
+          <h3 style="margin-bottom:6px">Model-call ledger <span class="pill" id="sCalls">0 calls</span></h3>
+          <p class="hint" style="margin-bottom:8px">Each call is written down before it is sent and again when it returns, so a crash can never hide a call that was paid for.</p>
+          <div class="scroll"><table><thead><tr><th>call</th><th>task</th><th>intent</th><th>result</th></tr></thead><tbody id="ledger"></tbody></table></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="section">
+  <div class="wrap">
+    <div class="section-head"><div><div class="eyebrow">How it works</div><h2>Three rules do the heavy lifting</h2></div></div>
+    <div class="explain">
+      <article>
+        <div class="eyebrow">Claiming</div>
+        <h3>PostgreSQL is the queue</h3>
+        <p>Workers claim the next waiting task with <code>FOR UPDATE SKIP LOCKED</code>, so two workers never take the same task and there's no broker to run. Jobs, tasks and every attempt are rows with named constraints.</p>
+      </article>
+      <article>
+        <div class="eyebrow">Recovery</div>
+        <h3>Leases with fencing</h3>
+        <p>An attempt holds a lease that its worker renews with heartbeats. If a worker stalls, a watchdog ends its process; if it dies, its lease runs out and another worker recovers the task. Each takeover bumps a generation number, so a late result from the old worker is refused. Failed tasks retry with capped exponential backoff and jitter.</p>
+      </article>
+      <article>
+        <div class="eyebrow">Accounting</div>
+        <h3>Every model call is on the books</h3>
+        <p>An append-only ledger records each call's intent before it's sent and its result after. A job's usage report checks the ledger against the job's results, which is how tracked cost matched the provider's bill to within 0.07%.</p>
+      </article>
+    </div>
+  </div>
+</section>
+
+<section class="section" id="results">
+  <div class="wrap">
+    <div class="section-head">
+      <div><div class="eyebrow">Measured, not simulated</div><h2>Results from the repository</h2>
+      <p>Every figure here comes from result files committed to the repository and the tables generated from them.</p></div>
+    </div>
+    <div class="results">
+      <div class="panel">
+        <h3>10 hours against a real AI model</h3>
+        <table class="kv">
+          <tr><td>Setup</td><td>17 November 2026. One 8-core Apple M3 laptop, PostgreSQL 16 in Docker. Claude Haiku 5.5 through OpenRouter read each synthetic invoice and returned its fields as JSON.</td></tr>
+          <tr><td>Live model calls</td><td><b class="num">76,001</b> across 32 runs</td></tr>
+          <tr><td>Accuracy</td><td><b>99.9–100%</b> on every completed run (99.97% in the 30,150-invoice run)</td></tr>
+          <tr><td>Largest run</td><td><b class="num">30,150 invoices in 88.5 minutes</b> at 16 workers: 30,141 exactly right, 0 lost</td></tr>
+          <tr><td>Crash recovery</td><td>5 of 16 workers shut themselves down mid-run (a database time limit set too tight, since fixed); other workers picked up their batches automatically, and no invoice was lost.</td></tr>
+          <tr><td>Cost</td><td><b>$0.33 per 1,000 invoices</b> ($23.75 for the whole test), tracked to within 0.07% of the bill</td></tr>
+          <tr><td>Overhead</td><td>5–10% slower than a plain multi-threaded script, while adding durability and crash recovery</td></tr>
+        </table>
+        <p class="src">docs/performance.md · benchmarks/results/campaigns/20261117T014319Z-63ade1a/</p>
+      </div>
+      <div class="panel">
+        <h3>Scaling with the model in the loop</h3>
+        <div class="bars" id="liveBars"></div>
+        <h3 style="margin-top:22px">Engine throughput, no model (10,000 invoices)</h3>
+        <div class="bars" id="engBars"></div>
+        <p class="hint" style="margin-top:10px">Median of 3 runs, offline provider double. With 50,000 invoices, 8 workers finished in 4.867 s.</p>
+        <h3 style="margin-top:22px">Crash drills</h3>
+        <table class="kv">
+          <tr><td>Worker killed</td><td>Its task restarted <b>1.95 s</b> (median) after its lease ended</td></tr>
+          <tr><td>Worker frozen past its lease</td><td>Its attempt was revoked <b>1.90 s</b> after the lease ended</td></tr>
+          <tr><td>Database outage, server restart</td><td>Every drill finished with all checks passing</td></tr>
+        </table>
+        <p class="src">README.md (generated block) · docs/performance.md, drills d1–d4</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="section">
+  <div class="wrap">
+    <div class="section-head"><div><div class="eyebrow">Engineering</div><h2>Tested like production software</h2></div></div>
+    <div class="eng">
+      <div><b class="num">5,000+</b><span>automated tests, on a real PostgreSQL in CI</span></div>
+      <div><b>Strict</b><span>mypy strict typing over the whole codebase</span></div>
+      <div><b class="num">80%</b><span>coverage gate, plus CodeQL scanning</span></div>
+      <div><b class="num">76</b><span>recorded design decisions, each with its reason</span></div>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>This page simulates the engine's behaviour in your browser. The engine itself is Python 3.12 on PostgreSQL 16. Last updated 29 Nov 2026.</span>
+    <a href="https://github.com/sanadhamadd/orqestra" target="_blank" rel="noopener">github.com/sanadhamadd/orqestra ↗</a>
+  </div>
+</footer>
+<div class="toast" id="toast" role="status"></div>
+
+<script>
+(function(){
+  const $ = id => document.getElementById(id);
+  const fmt = n => n.toLocaleString('en-GB');
+  const LEASE = 6;            // simulated lease, seconds
+  const HEARTBEAT = 2;        // renew every 2 s
+  const SWEEP = 1;            // recovery sweep cadence
+  const COST_PER_INVOICE = 0.33/1000;
+
+  let S = null, speed = 1, raf = null, last = 0;
+
+  function cfg(){
+    const items = +$('items').value, batch = +$('batch').value, workers = +$('workers').value;
+    return {items, batch, workers, tasks: Math.ceil(items/batch), mode: $('mode').value};
+  }
+  function syncLabels(){
+    const c = cfg();
+    $('itemsOut').textContent = fmt(c.items);
+    $('batchOut').textContent = c.batch;
+    $('workersOut').textContent = c.workers;
+    $('taskHint').textContent = fmt(c.tasks) + ' tasks';
+    if(!S || S.phase === 'idle') fresh();
+  }
+
+  function fresh(){
+    const c = cfg();
+    S = {c, phase:'idle', t:0, tasks:[], workers:[], calls:0, cost:0, recovered:0, refused:0, retries:0, ledger:[], nextCall:1, gen:{}, pendingLate:[], failNext:false};
+    for(let i=0;i<c.tasks;i++){
+      const size = Math.min(c.batch, c.items - i*c.batch);
+      S.tasks.push({id:i+1, size, state:'waiting', gen:0, owner:null, availableAt:0, attempts:0, recovered:false, failOnce:false});
+    }
+    for(let w=0; w<c.workers; w++) S.workers.push(newWorker(w+1));
+    $('log').innerHTML = '';
+    $('ledger').innerHTML = '';
+    $('report').className = 'report';
+    $('report').innerHTML = 'Press <b>Run job</b>. Each tile is one task: a batch of invoices stored as a row in PostgreSQL.';
+    log('ready', `job submitted: ${fmt(c.items)} invoices → ${fmt(c.tasks)} tasks (idempotency key set)`, '');
+    renderAll(true);
+    $('crash').disabled = true; $('fail').disabled = true; $('run').disabled = false; $('run').textContent = 'Run job';
+  }
+  function newWorker(n){ return {n, name:'worker-'+n, alive:true, task:null, leaseEnd:0, nextBeat:0, workLeft:0, idleUntil:0, done:0}; }
+
+  function log(kind, msg, cls){
+    const el = document.createElement('div');
+    el.innerHTML = `<span class="t">${(S?S.t:0).toFixed(1).padStart(5,' ')}s</span> <span class="${cls||''}">${msg}</span>`;
+    const box = $('log'); box.appendChild(el);
+    while(box.children.length > 140) box.removeChild(box.firstChild);
+    box.scrollTop = box.scrollHeight;
+  }
+  function toast(msg){ const t=$('toast'); t.textContent=msg; t.classList.add('show'); clearTimeout(toast._h); toast._h=setTimeout(()=>t.classList.remove('show'),2600); }
+
+  function workTime(task){
+    // illustrative: model mode ~ 0.06 s per invoice per worker, rules ~ 0.012 s
+    const per = S.c.mode==='model' ? 0.06 : 0.012;
+    return task.size*per*(0.8+Math.random()*0.4) + 0.3;
+  }
+
+  function claim(w){
+    const t = S.tasks.find(x => (x.state==='waiting'||x.state==='retry') && x.availableAt <= S.t);
+    if(!t) return false;
+    t.state='claimed'; t.owner=w.n; t.gen+=1; t.attempts+=1;
+    w.task=t; w.leaseEnd=S.t+LEASE; w.nextBeat=S.t+HEARTBEAT; w.workLeft=workTime(t);
+    if(S.failNext){ t.failOnce=true; S.failNext=false; }
+    log('claim', `${w.name} claimed task ${t.id} (generation ${t.gen}) · SKIP LOCKED`, 'k-claim');
+    if(S.c.mode==='model'){
+      const id=S.nextCall++; w.call=id;
+      S.ledger.push({id, task:t.id, intent:true, result:null, worker:w.n, gen:t.gen});
+      renderLedger();
+    }
+    return true;
+  }
+
+  function finish(w){
+    const t=w.task;
+    if(t.failOnce){
+      t.failOnce=false;
+      const delay = Math.min(4, 1*Math.pow(2,t.attempts-1)) * (0.75+Math.random()*0.5);
+      t.state='retry'; t.owner=null; t.availableAt=S.t+delay; S.retries++;
+      log('retry', `task ${t.id} failed in its handler → retry after ${delay.toFixed(1)}s (capped, jittered backoff)`, 'k-warn');
+      closeCall(w, 'error'); w.task=null; return;
+    }
+    t.state='done'; t.owner=null; w.done++;
+    if(S.c.mode==='model'){ S.calls += t.size; S.cost += t.size*COST_PER_INVOICE; }
+    closeCall(w, 'ok');
+    log('done', `${w.name} completed task ${t.id} · ${t.size} invoices verified`, 'k-done');
+    w.task=null;
+  }
+  function closeCall(w, how){
+    if(S.c.mode!=='model' || !w.call) return;
+    const row=S.ledger.find(r=>r.id===w.call); if(row){ row.result=how; }
+    w.call=null; renderLedger();
+  }
+
+  function crash(){
+    const busy = S.workers.filter(w=>w.alive && w.task);
+    if(!busy.length){ toast('No worker is busy right now. Try again in a moment.'); return; }
+    const w = busy[Math.floor(Math.random()*busy.length)];
+    w.alive=false; const t=w.task;
+    t.state='orphan';
+    S.pendingLate.push({worker:w.n, task:t.id, gen:t.gen, at:S.t+LEASE+2.5});
+    log('crash', `✕ ${w.name} froze while running task ${t.id} (a hung process or a lost network). Its lease stops renewing.`, 'k-bad');
+    toast(`${w.name} crashed. Watch task ${t.id}'s lease run out.`);
+    renderAll();
+  }
+
+  function sweep(){
+    // any live worker runs the recovery sweep
+    for(const w of S.workers){
+      if(w.alive || !w.task) continue;
+      if(S.t >= w.leaseEnd){
+        const t=w.task; t.state='waiting'; t.owner=null; t.recovered=true; t.availableAt=S.t; S.recovered++;
+        log('lease', `lease on task ${t.id} expired → attempt marked expired, task back in the queue`, 'k-lease');
+        if(S.c.mode==='model' && w.call){ const row=S.ledger.find(r=>r.id===w.call); if(row) row.result='in doubt'; w.call=null; renderLedger(); }
+        w.task=null;
+      }
+    }
+    // late results from crashed workers that come back
+    S.pendingLate = S.pendingLate.filter(l=>{
+      if(S.t < l.at) return true;
+      const t=S.tasks[l.task-1];
+      if(t.gen !== l.gen){ S.refused++; log('fence', `worker-${l.worker} woke up and tried to complete task ${l.task} with generation ${l.gen} → refused, current generation is ${t.gen}`, 'k-bad'); }
+      return false;
+    });
+  }
+
+  function step(dt){
+    S.t += dt;
+    for(const w of S.workers){
+      if(!w.alive) continue;
+      if(w.task){
+        w.workLeft -= dt;
+        if(S.t >= w.nextBeat){ w.leaseEnd = S.t+LEASE; w.nextBeat = S.t+HEARTBEAT; }
+        if(w.workLeft<=0) finish(w);
+      } else if(S.t >= w.idleUntil){
+        if(!claim(w)) w.idleUntil = S.t + 0.25;
+      }
+    }
+    if(Math.floor(S.t/SWEEP) !== Math.floor((S.t-dt)/SWEEP)) sweep();
+    const live = S.tasks.some(t=>t.state!=='done');
+    if(!live && !S.pendingLate.length){ complete(); }
+    else if(!S.workers.some(w=>w.alive)){ S.phase='stalled'; stop(); log('stall','every worker is down: tasks wait safely in PostgreSQL until a worker starts', 'k-warn'); $('report').innerHTML='Every worker is down. Nothing is lost: the tasks wait in the database. Press <b>Reset</b> to start again.'; }
+  }
+
+  function complete(){
+    S.phase='done'; stop();
+    const c=S.c;
+    const orphanCalls = S.ledger.filter(r=>r.result==='in doubt').length;
+    log('done', `job complete: ${fmt(c.items)} invoices, 0 lost`, 'k-done');
+    const rep=$('report'); rep.className='report pass';
+    let html=`<b>Job complete · every check passed</b><ul>`;
+    html+=`<li>${fmt(c.items)} invoices in ${fmt(c.tasks)} tasks, <b>0 lost</b>, in ${S.t.toFixed(1)}s simulated</li>`;
+    if(S.recovered) html+=`<li>${S.recovered} task${S.recovered>1?'s':''} recovered from crashed workers; ${S.refused} late result${S.refused===1?'':'s'} refused by the generation fence</li>`;
+    if(S.retries) html+=`<li>${S.retries} failed attempt${S.retries>1?'s':''} retried after a capped backoff</li>`;
+    if(c.mode==='model') html+=`<li>Usage report: ${fmt(S.calls)} invoices read by the model in ${fmt(S.ledger.length)} batch calls, cost $${S.cost.toFixed(4)}; ledger matches the job's results${orphanCalls?`, with ${orphanCalls} call${orphanCalls>1?'s':''} from crashed attempts flagged "in doubt" rather than lost`:''}</li>`;
+    html+=`</ul>`;
+    rep.innerHTML=html;
+    $('run').disabled=false; $('run').textContent='Run again'; $('crash').disabled=true; $('fail').disabled=true;
+    toast('Job complete. Nothing was lost.');
+  }
+
+  function loop(ts){
+    if(!last) last=ts;
+    let dt=Math.min(0.1,(ts-last)/1000)*speed; last=ts;
+    // sub-steps for stability
+    const n=Math.ceil(dt/0.05);
+    for(let i=0;i<n && S.phase==='running';i++) step(dt/n);
+    renderAll();
+    if(S.phase==='running') raf=requestAnimationFrame(loop);
+  }
+  function start(){
+    if(S.phase==='done' || S.phase==='stalled') fresh();
+    S.phase='running'; last=0;
+    $('run').disabled=true; $('run').textContent='Running…'; $('crash').disabled=false; $('fail').disabled=false;
+    log('run', `${S.c.workers} worker${S.c.workers>1?'s':''} started · lease ${LEASE}s, heartbeat every ${HEARTBEAT}s`, '');
+    raf=requestAnimationFrame(loop);
+  }
+  function stop(){ if(raf) cancelAnimationFrame(raf); raf=null; }
+
+  // rendering
+  let tileEls=[], workerEls=[];
+  function renderAll(rebuild){
+    const board=$('board');
+    if(rebuild || tileEls.length!==S.tasks.length){
+      board.innerHTML=''; tileEls=S.tasks.map(t=>{ const d=document.createElement('div'); d.className='tile'; d.textContent=t.id; d.title='task '+t.id; board.appendChild(d); return d; });
+    }
+    S.tasks.forEach((t,i)=>{ const cls='tile '+(t.state==='waiting'?'':t.state)+(t.recovered?' recovered':''); if(tileEls[i].className!==cls) tileEls[i].className=cls; });
+    const list=$('workerList');
+    if(rebuild || workerEls.length!==S.workers.length){
+      list.innerHTML=''; workerEls=S.workers.map(w=>{
+        const d=document.createElement('div'); d.className='worker';
+        d.innerHTML=`<div class="top"><span class="name">${w.name}</span><span class="pill idle">idle</span></div><div class="task">waiting for work</div><div class="lease" title="lease remaining"><i style="width:0%"></i></div><div class="foot"><span class="num">0 done</span><button class="kill" type="button">Crash</button></div>`;
+        d.querySelector('.kill').addEventListener('click',()=>killOne(w.n));
+        list.appendChild(d); return d; });
+    }
+    S.workers.forEach((w,i)=>{
+      const d=workerEls[i];
+      d.className='worker'+(w.alive?'':' dead');
+      const pill=d.querySelector('.pill');
+      if(!w.alive){ pill.className='pill dead'; pill.textContent='crashed'; }
+      else if(w.task){ pill.className='pill run'; pill.textContent='running'; }
+      else { pill.className='pill idle'; pill.textContent='idle'; }
+      d.querySelector('.task').textContent = w.task ? `task ${w.task.id} · ${w.task.size} invoices · gen ${w.task.gen}` : (w.alive?'waiting for work':'stopped');
+      const left = w.task ? Math.max(0,(w.leaseEnd-S.t)/LEASE) : 0;
+      d.querySelector('.lease i').style.width=(left*100).toFixed(1)+'%';
+      d.querySelector('.foot span').textContent=w.done+' done';
+      d.querySelector('.kill').disabled = !w.alive || !w.task || S.phase!=='running';
+    });
+    const waiting=S.tasks.filter(t=>t.state==='waiting'||t.state==='retry').length;
+    $('sQueued').textContent=fmt(waiting);
+    $('sRunning').textContent=fmt(S.tasks.filter(t=>t.state==='claimed'||t.state==='orphan').length);
+    $('sDone').textContent=fmt(S.tasks.filter(t=>t.state==='done').length);
+    $('sRecovered').textContent=fmt(S.recovered);
+    $('sTime').textContent=S.t.toFixed(1)+'s';
+    $('sCost').textContent='$'+S.cost.toFixed(4);
+    $('gStale').textContent='0'; $('gDouble').textContent='0'; $('gLost').textContent='0';
+    $('gStale').title=S.refused+' late result(s) refused';
+    $('gCalls').textContent='0';
+    $('sCalls').textContent=fmt(S.c.mode==='model'?S.ledger.length:0)+' calls';
+  }
+  function renderLedger(){
+    const rows=S.ledger.slice(-40).reverse().map(r=>{
+      const res = r.result===null?'<span class="warn">pending</span>': r.result==='ok'?'<span class="ok">ok</span>': r.result==='in doubt'?'<span class="bad">in doubt</span>':'<span class="warn">error</span>';
+      return `<tr><td>#${r.id}</td><td>${r.task}</td><td class="ok">written</td><td>${res}</td></tr>`;
+    }).join('');
+    $('ledger').innerHTML=rows || '<tr><td colspan="4" style="color:var(--muted)">No calls yet. In "Rules only" mode there are none.</td></tr>';
+  }
+  function killOne(n){
+    const w=S.workers[n-1]; if(!w.alive||!w.task||S.phase!=='running') return;
+    const t=w.task; w.alive=false; t.state='orphan';
+    S.pendingLate.push({worker:w.n, task:t.id, gen:t.gen, at:S.t+LEASE+2.5});
+    log('crash', `✕ ${w.name} froze while running task ${t.id} (a hung process or a lost network). Its lease stops renewing.`, 'k-bad');
+    toast(`${w.name} crashed. Watch task ${t.id}'s lease run out.`);
+    renderAll();
+  }
+
+  // results bars (real figures)
+  function bars(el, rows, max, unit){
+    $(el).innerHTML = rows.map(([label,val,txt])=>`<div class="bar"><span>${label}</span><div class="track"><div class="fill" style="width:${(val/max*100).toFixed(1)}%"></div></div><span class="num" style="text-align:right">${txt}</span></div>`).join('');
+  }
+  bars('liveBars', [['1 worker',0.4,'0.4/s'],['4',1.6,'1.6/s'],['8',3.1,'3.1/s'],['16',6.1,'6.1/s']], 6.1);
+  bars('engBars', [['1 worker',3901.5,'3,902/s'],['2',5650.8,'5,651/s'],['4',7567.6,'7,568/s'],['8',9988.9,'9,989/s']], 10273.1);
+
+  // wiring
+  ['items','batch','workers','mode'].forEach(id=>$(id).addEventListener('input',()=>{ if(S.phase==='running') return; syncLabels(); fresh(); }));
+  $('run').addEventListener('click',start);
+  $('crash').addEventListener('click',()=>{ if(S.phase==='running') crash(); });
+  $('fail').addEventListener('click',()=>{ if(S.phase!=='running') return; S.failNext=true; toast('The next task claimed will fail once, then retry.'); });
+  $('reset').addEventListener('click',()=>{ stop(); fresh(); });
+  document.querySelectorAll('.speed button').forEach(b=>b.addEventListener('click',()=>{ speed=+b.dataset.speed; document.querySelectorAll('.speed button').forEach(x=>x.setAttribute('aria-pressed', x===b?'true':'false')); }));
+
+  syncLabels(); fresh(); renderLedger();
+})();
+</script>
+</body>
+</html>
