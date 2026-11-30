@@ -91,7 +91,7 @@ other error stops the run at once.
 for the model it stopped in.
 
 **What the owner's recording cost:** the 118 calls of 29 Nov 2026 came back from OpenRouter at $0.00 each, because
-his account routes them to his own model-vendor key (BYOK). Estimated from their tokens at Anthropic's published prices,
+the owner's account routes them to the owner's own model-vendor key (BYOK). Estimated from their tokens at Anthropic's published prices,
 read on 30 Nov 2026 (`models.json`): about $0.033 for the 100 Claude Haiku 5.5 calls (65,649 tokens in, 53,346 out, at
 $0.10 and $0.50 per million) and about $0.106 for the 18 Claude Sonnet 5.5 calls (11,810 in, 8,234 out, at $2 and $10
 per million): about $0.14 in all, well under the $1.00 the run was meant to hold. The recorder of that day counted
@@ -133,7 +133,7 @@ names a price.
 environment. So:
 - **Live mode is for your own key.** Add it as a user-level Codespaces secret named `ORQESTRA_OPENROUTER_API_KEY`
   (GitHub: Settings, Codespaces, Secrets, available to this repository), then restart the Codespace.
-- **Never set a key as a repository-level secret.** The owner's key belongs only in his own Codespaces, as his own user
+- **Never set a key as a repository-level secret.** The owner's key belongs only in the owner's own Codespaces, as a user
   secret.
 
 The page never asks for the key, never shows it and never sends it anywhere. In live mode it says it is using your

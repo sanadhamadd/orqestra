@@ -452,7 +452,7 @@ def test_each_provider_stand_in_keeps_to_the_agreed_shape(case: str) -> None:
     # The reasons are the session's own words, not the page's.
     refusals = {
         "replay": _missing_recording_reason(),
-        "live": "no OpenRouter key is set in this Codespace: add your own as your own "
+        "live": "no OpenRouter key is set in this Codespace: add your own key as a "
         f"user-level Codespaces secret named {API_KEY_ENV}, never a repository one",
     }
     assert "no OpenRouter key is set in this Codespace" in inspect.getsource(Session.providers)

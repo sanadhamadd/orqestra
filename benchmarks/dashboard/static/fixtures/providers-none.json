@@ -7,7 +7,7 @@
   },
   "live": {
    "available": false,
-   "reason": "no OpenRouter key is set in this Codespace: add your own as your own user-level Codespaces secret named ORQESTRA_OPENROUTER_API_KEY, never a repository one"
+   "reason": "no OpenRouter key is set in this Codespace: add your own key as a user-level Codespaces secret named ORQESTRA_OPENROUTER_API_KEY, never a repository one"
   },
   "replay": {
    "available": false,
