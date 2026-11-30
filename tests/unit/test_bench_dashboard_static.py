@@ -28,6 +28,7 @@ from benchmarks.dashboard.session import Session
 from benchmarks.dashboard.snapshot import (
     CardState,
     DocumentStatus,
+    EventKind,
     Phase,
     SampleKind,
     TileState,
@@ -539,6 +540,181 @@ def test_a_refused_report_shows_the_cli_s_words_and_labels_the_dashboard_s_readi
     assert '"the CLI says"' in code
     assert "the dashboard's reading of this extraction job, not the CLI's" in code
     assert "reports.dashboard_reading.includes(name)" in code
+
+
+# --- the guided tour (U1): four steps, read from the snapshot itself -----------------------------
+
+GUIDED_STANDINS = {
+    "idle": STANDINS / "snapshot-idle.json",
+    "finished": STANDINS / "snapshot-finished.json",
+}
+# The events that mean the visitor broke something, and the ones the narrator must explain.
+BREAK_EVENTS = {"paused", "killed", "frozen", "database_cut"}
+NARRATED = BREAK_EVENTS | {
+    "lease_expired",
+    "revoked",
+    "replaced",
+    "database_back",
+    "completed_after_cut",
+}
+# The freeze's endings are measured by the session (D3): the page shows its words, never its own.
+MEASURED = {"thawed", "fenced", "stalled"}
+# Every control and panel that moved into the collapsed Advanced section.
+ADVANCED_IDS = {
+    "invoices",
+    "batch",
+    "workers",
+    "action-start",
+    "action-kill",
+    "action-freeze",
+    "action-cut_database",
+    "action-add_worker",
+    "action-stop",
+    "action-reset",
+    "action-reports",
+    "load-sample",
+    "sample-run",
+    "events",
+    "ledger-intents",
+}
+
+
+class _Within(html.parser.HTMLParser):
+    """The ids found inside the element with ``container`` as its id."""
+
+    def __init__(self, container: str) -> None:
+        super().__init__()
+        self.container = container
+        self.depth = 0
+        self.found: set[str] = set()
+        self.radios: set[str] = set()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        named = dict(attrs)
+        if self.depth:
+            if tag not in {"input", "meta", "link", "br"}:
+                self.depth += 1
+            if named.get("id"):
+                self.found.add(str(named["id"]))
+            if tag == "input" and named.get("name") == "provider":
+                self.radios.add(str(named.get("value")))
+        elif named.get("id") == self.container:
+            self.depth = 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if self.depth and tag not in {"input", "meta", "link", "br"}:
+            self.depth -= 1
+
+
+def within(container: str) -> _Within:
+    parser = _Within(container)
+    parser.feed(text(PAGE))
+    return parser
+
+
+def _map_keys(code: str, name: str) -> set[str]:
+    """The keys of a JavaScript object literal ``const NAME = {...};``, on one line or several."""
+    line = re.search(rf"const {name} = {{([^\n]*)}};", code)
+    if line is not None:
+        return set(re.findall(r"(\w+):", line.group(1)))
+    block = re.search(rf"const {name} = {{\n(.*?)\n}};", code, re.DOTALL)
+    assert block is not None, name
+    return set(re.findall(r"^\s{2}(\w+):", block.group(1), re.MULTILINE))
+
+
+@pytest.mark.parametrize("name", sorted(GUIDED_STANDINS))
+def test_the_guided_stand_ins_keep_to_the_contract(name: str) -> None:
+    snapshot = json.loads(text(GUIDED_STANDINS[name]))
+    validate_snapshot(snapshot)
+    assert snapshot["phase"] == name
+    assert f'{name}: "fixtures/snapshot-{name}.json"' in script_code()
+    if name == "finished":
+        assert {check["name"] for check in snapshot["reports"]["checks"]} >= {
+            "no_lost_tasks",
+            "no_duplicate_results",
+            "no_duplicate_calls",
+        }
+
+
+def test_each_step_comes_from_the_snapshot_s_phase() -> None:
+    step_of = _function(script_code(), "stepOf")
+    for phase in Phase:
+        assert f'case "{phase.value}":' in step_of, phase
+    assert "BREAK_EVENTS.has(event.kind)" in step_of
+    assert _map_keys(script_code(), "BREAKS") == {"kill", "freeze", "cut_database"}
+    code = script_code()
+    block = re.search(r"const BREAK_EVENTS = new Set\(\[(.*?)\]\);", code, re.DOTALL)
+    assert block is not None
+    assert set(re.findall(r'"(\w+)"', block.group(1))) == BREAK_EVENTS
+
+
+def test_the_narrator_explains_every_break_and_leaves_the_measured_endings_to_the_session() -> None:
+    narrated = _map_keys(script_code(), "NARRATOR")
+    assert narrated <= {kind.value for kind in EventKind}
+    assert narrated >= NARRATED
+    assert not narrated & MEASURED
+    assert "words ? words(snapshot, event) : event.text" in _function(script_code(), "narrate")
+
+
+def test_the_break_cards_are_the_drills_and_appear_as_soon_as_a_worker_runs() -> None:
+    tags = page_tags().tags
+    for name in ("kill", "freeze", "cut_database"):
+        cards = [a for t, a in tags if t == "button" and a.get("id") == f"guide-{name}"]
+        assert len(cards) == 1, name
+        assert cards[0].get("data-action") == name, name
+    run = _function(script_code(), "renderRun")
+    assert 'cardsIn(snapshot, "running").length > 0' in run
+    assert 'byId("guide-breaks").hidden = !(step === 3 || running);' in run
+    assert "!action.allowed" in run  # disabled, with the server's reason, when not allowed
+
+
+def test_every_existing_control_is_inside_advanced() -> None:
+    advanced = within("advanced")
+    assert advanced.found >= ADVANCED_IDS, ADVANCED_IDS - advanced.found
+    assert advanced.radios == {provider.value for provider in Provider}
+    reports = within("reports-details")
+    assert {"reports", "report-blocks", "checks", "reports-json"} <= reports.found
+
+
+def test_lost_and_duplicated_are_shown_only_as_the_checks_vouch() -> None:
+    code = script_code()
+    vouched = _function(code, "vouched")
+    assert 'checks.every((check) => check.passed)) return { value: "0"' in vouched
+    result = _function(code, "renderResult")
+    assert 'vouched(reports, ["no_lost_tasks"])' in result
+    assert 'vouched(reports, ["no_duplicate_results", "no_duplicate_calls"])' in result
+    assert "0 lost" not in code
+    assert "0 duplicated" not in code
+
+
+def test_a_run_that_breaks_nothing_says_so_and_the_honesty_line_stays_the_server_s() -> None:
+    code = script_code()
+    result = _function(code, "renderResult")
+    assert '"Run it again and break something"' in result
+    assert 'byId("guide-result-unbroken").hidden = broke' in result
+    assert 'setText("honesty", snapshot.honesty);' in code
+    assert code.count('setText("honesty",') == 1  # the short line never stands in for it
+    assert "You didn't break anything this time" in text(PAGE)
+
+
+def test_start_and_run_again_use_the_agreed_calls() -> None:
+    code = script_code()
+    start = _function(code, "startRun")
+    assert start.index('readJson("providers")') < start.index("fetch(API.start")
+    assert "provider: view.offered.default" in start
+    again = _function(code, "runAgain")
+    assert "fetch(API.reset" in again
+    assert "view.restartPending = true" in again
+    guide = _function(code, "renderGuide")
+    assert 'view.restartPending && snapshot.phase === "idle"' in guide
+
+
+def test_every_engine_word_on_the_page_is_explained() -> None:
+    terms = [a for _, a in page_tags().tags if "term" in (a.get("class") or "").split()]
+    assert len(terms) >= 4
+    assert all((a.get("title") or "").strip() for a in terms)
+    for word in ("lease", "generation", "fenced", "worker"):
+        assert re.search(rf'<dt class="term" title="[^"]+">{word}</dt>', text(PAGE)), word
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

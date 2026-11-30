@@ -30,6 +30,9 @@ const FIXTURES = {
   1: "../../../tests/fixtures/dashboard_snapshot.json",
   double: "../../../tests/fixtures/dashboard_snapshot.json",
   live: "../../../tests/fixtures/dashboard_snapshot_live.json",
+  // The guided tour's first and last steps: before a run, and a finished sample run.
+  idle: "fixtures/snapshot-idle.json",
+  finished: "fixtures/snapshot-finished.json",
 };
 // Fixture mode reads document texts from D6's committed preview data, the same texts the
 // server returns: the live fixture's documents are real sample documents.
@@ -97,6 +100,7 @@ const view = {
   textFailures: new Map(), // id -> why its text could not be had, until the dialog is reopened
   loadedSample: null, // the sample from Load sample data, shown while a snapshot carries none
   offered: null, // the providers a run may use, from GET /api/providers
+  restartPending: false, // Run it again: reset sent, start once the snapshot is idle
   latest: null,
 };
 
@@ -862,6 +866,383 @@ async function runSample() {
   if (chosen.value === "double") view.loadedSample = null; // made-up invoices: no sample to show
 }
 
+// --- the guided tour: four steps, one obvious action at a time ---------------------------------
+
+// Every step is read from the snapshot itself (DEMO-PLAN's contract, unchanged): the phase, and
+// whether this run's events include a break yet. Nothing here decides what happened; the
+// narrator puts the newest event into plain words, and the freeze's ending is always the
+// session's own measured sentence.
+
+// The events that mean the visitor broke something (a kill begins with its pause).
+const BREAK_EVENTS = new Set(["paused", "killed", "frozen", "database_cut"]);
+// Each break button and the event that says it fired.
+const BREAKS = { kill: "killed", freeze: "frozen", cut_database: "database_cut" };
+
+// The newest event in plain words. A kind left out here (the freeze's thawed, fenced and stalled
+// endings among them) is shown in the session's own words.
+const NARRATOR = {
+  submitted: () => "The job is in the queue. The workers are taking batches.",
+  paused: () => "Every worker stops for a moment while the kill picks one that isn't in the middle of a model call.",
+  killed: (snapshot) => killedLine(snapshot),
+  lease_expired: () =>
+    "A lease ran out: nobody renewed it, so the database will hand that batch to another worker.",
+  revoked: () => "The database took the batch back. Its tile shows ↻ until another worker claims it.",
+  replaced: (snapshot, event) => replacedLine(event),
+  restarted: () => "A replacement worker started, so there are as many workers as before.",
+  frozen: (snapshot) => frozenLine(snapshot),
+  database_cut: () => "The database connections are cut for about 5 s. The workers wait and retry.",
+  database_back: () => "The database is back. The workers reconnect and carry on.",
+  completed_after_cut: () => "The first batch after the outage just finished: the work goes on.",
+  job_finished: () => "Every batch is done. Checking the results…",
+};
+
+// The checks' names in plain words; any other check is shown by its own name.
+const CHECK_WORDS = {
+  no_lost_tasks: "No batch was lost",
+  no_duplicate_results: "No result was recorded twice",
+  no_duplicate_calls: "No model call was made twice for the same item",
+  cli_status: "orqestra job status agrees",
+  cli_summary: "orqestra job summary agrees with the known answers",
+  cli_usage: "orqestra job usage agrees with the calls made",
+  completed_after_cut: "Work completed after the database came back",
+};
+
+function stepOf(snapshot) {
+  switch (snapshot.phase) {
+    case "idle":
+    case "failed":
+      return 1;
+    case "starting":
+    case "running":
+      return runEvents(snapshot).some((event) => BREAK_EVENTS.has(event.kind)) ? 3 : 2;
+    case "stopping":
+    case "finished":
+      return 4;
+    default:
+      return 1;
+  }
+}
+
+// This run's events: from its submission on (the log keeps earlier runs' events too).
+function runEvents(snapshot) {
+  const events = snapshot.events;
+  let first = -1;
+  for (let i = 0; i < events.length; i += 1) if (events[i].kind === "submitted") first = i;
+  return first < 0 ? [] : events.slice(first);
+}
+
+function cardsIn(snapshot, state) {
+  return snapshot.cards.filter((card) => card.state === state);
+}
+
+function leaseLeft(card) {
+  if (!card || !card.lease) return null;
+  const elapsed = view.fixture ? 0 : (performance.now() - view.received) / 1000;
+  return Math.max(0, Math.round(card.lease.seconds_left - elapsed));
+}
+
+function killedLine(snapshot) {
+  const card = cardsIn(snapshot, "killed").at(-1);
+  const who = card ? `Worker ${card.number}` : "A worker";
+  const left = leaseLeft(card);
+  if (left === null || left <= 0) {
+    return `${who} is gone. Once its lease runs out, another worker picks up its invoices. Watch for the tile marked ↻.`;
+  }
+  return `${who} is gone. In about ${left} s its lease runs out and another worker picks up its invoices. Watch for the tile marked ↻.`;
+}
+
+function frozenLine(snapshot) {
+  const card = cardsIn(snapshot, "frozen").at(-1);
+  const who = card ? `Worker ${card.number}` : "A worker";
+  return `${who} is frozen, like a laptop that hangs. Its lease runs out while it sleeps, and another worker takes its batch over.`;
+}
+
+function replacedLine(event) {
+  const by = /started by (worker \d+)/.exec(event.text);
+  const who = by ? by[1][0].toUpperCase() + by[1].slice(1) : "Another worker";
+  return `${who} took the batch over. The old worker can no longer write to it.`;
+}
+
+function narrate(snapshot) {
+  const events = runEvents(snapshot);
+  if (events.length === 0) return null;
+  const event = events.reduce((newest, next) => (next.id > newest.id ? next : newest));
+  const words = NARRATOR[event.kind];
+  const text = words ? words(snapshot, event) : event.text;
+  let when = "";
+  if (snapshot.db_now && event.at) {
+    const ago = Math.round((Date.parse(snapshot.db_now) - Date.parse(event.at)) / 1000);
+    when = ago <= 1 ? "now" : `${number(ago)} s ago`;
+  }
+  return { when, text };
+}
+
+function sampleCount(snapshot) {
+  return snapshot.sample ? snapshot.sample.documents.length : 0;
+}
+
+// How far the run is: the sample's documents for a sample run, otherwise the job's batches.
+function progressOf(snapshot) {
+  if (snapshot.sample && snapshot.results) {
+    const total = sampleCount(snapshot);
+    return { done: snapshot.results.processed, total, label: `${number(snapshot.results.processed)} of ${number(total)} invoices done` };
+  }
+  const job = snapshot.job;
+  if (!job) return { done: 0, total: 0, label: "Starting the workers…" };
+  const done = job.counts.succeeded || 0;
+  return { done, total: job.tasks, label: `${number(done)} of ${number(job.tasks)} batches done` };
+}
+
+function aliveWorkers(snapshot) {
+  return snapshot.cards.filter((card) => ["running", "idle", "paused"].includes(card.state)).length;
+}
+
+function honestyShort(snapshot) {
+  const words = {
+    double: "offline double, no model is called",
+    replay: "recorded answers, no live calls",
+    live: "live model calls with your own key, counted and capped",
+  };
+  const parts = ["Real engine, real PostgreSQL, real worker processes", words[snapshot.provider]];
+  if (snapshot.results && snapshot.results.cost_basis === "estimated") parts.push("costs estimated");
+  return parts.join(" · ");
+}
+
+function renderSteps(step) {
+  for (const item of document.querySelectorAll("#steps .step")) {
+    const n = Number(item.dataset.step);
+    item.classList.toggle("step--done", n < step);
+    item.classList.toggle("step--now", n === step);
+    item.querySelector(".step__n").textContent = n < step ? "✓" : String(n);
+    if (n === step) item.setAttribute("aria-current", "step");
+    else item.removeAttribute("aria-current");
+  }
+}
+
+function renderStart(snapshot) {
+  const action = snapshot.actions.start;
+  const button = byId("guide-start-button");
+  const failed = snapshot.phase === "failed";
+  const failure = failed ? runEvents(snapshot).filter((event) => event.kind === "failed_start").at(-1) : null;
+  const warning = byId("guide-start-failed");
+  warning.hidden = !failed;
+  warning.textContent = failed ? `The last start failed: ${failure ? failure.text : "see the event log under Advanced"}.` : "";
+  button.textContent = failed ? "Try again" : "Start the demo";
+  button.disabled = !action.allowed;
+  if (!action.allowed) setText("guide-start-error", action.reason || "");
+  const offered = view.offered;
+  let promise = "";
+  if (offered && offered.default === "double") {
+    promise = `Processes ${number(snapshot.caps.invoices_default)} synthetic invoices with the offline double · no model is called`;
+  } else if (offered) {
+    promise = "Reads the company's invoices with recorded answers, replayed through the real engine · no live model calls";
+  }
+  setText("guide-start-promise", promise);
+}
+
+function renderRun(snapshot, step) {
+  const sampled = Boolean(snapshot.sample);
+  const alive = aliveWorkers(snapshot);
+  setText("guide-run-kicker", `Step ${step} of 4`);
+  if (step === 3) {
+    setText("guide-run-title", "Break it");
+    setText("guide-run-say", "Each break does something real to a running worker or to the database, and the engine has to recover on its own. Try another, or watch it recover.");
+  } else {
+    const what = sampled ? `${number(sampleCount(snapshot))} invoices` : snapshot.job ? `${number(snapshot.job.invoices)} invoices` : "The invoices";
+    setText("guide-run-title", `${what} are being read by ${number(alive)} ${alive === 1 ? "worker" : "workers"}`);
+    setText("guide-run-say", "Each worker takes a batch from the queue, reads it, and records each answer in PostgreSQL. Tiles turn orange as batches finish.");
+  }
+  const progress = progressOf(snapshot);
+  byId("guide-progress-fill").style.transform = `scaleX(${progress.total ? progress.done / progress.total : 0})`;
+  setText("guide-progress", progress.label);
+  setText("guide-workers", snapshot.job ? `${number(alive)} workers · batches of ${number(snapshot.job.batch)}` : "");
+
+  // The breaks come as soon as a worker is running, so even a short run leaves time to act.
+  const running = cardsIn(snapshot, "running").length > 0;
+  byId("guide-breaks").hidden = !(step === 3 || running);
+  setText("guide-breaks-title", step === 3 ? "Try another" : "Try to break it now");
+  const fired = new Set(runEvents(snapshot).map((event) => event.kind));
+  for (const [name, kind] of Object.entries(BREAKS)) {
+    const action = snapshot.actions[name];
+    byId(`guide-${name}`).disabled = !action.allowed;
+    setText(`guide-reason-${name}`, action.allowed ? "" : action.reason || "");
+    byId(`break-${name}`).classList.toggle("break--done", fired.has(kind));
+    byId(`break-${name}-done`).hidden = !fired.has(kind);
+  }
+}
+
+function checkNamed(reports, name) {
+  return reports ? reports.checks.find((check) => check.name === name) : undefined;
+}
+
+// A figure the checks vouch for: "0" only when they passed, never a number they don't give.
+function vouched(reports, names) {
+  const checks = names.map((name) => checkNamed(reports, name));
+  if (!reports || checks.some((check) => check === undefined)) return { value: "…", note: null };
+  if (checks.every((check) => check.passed)) return { value: "0", note: null };
+  return { value: "!", note: "check failed: see the full reports" };
+}
+
+function renderResult(snapshot) {
+  const reports = snapshot.reports;
+  const events = runEvents(snapshot);
+  const broke = events.some((event) => BREAK_EVENTS.has(event.kind));
+  const lost = vouched(reports, ["no_lost_tasks"]);
+  const duplicated = vouched(reports, ["no_duplicate_results", "no_duplicate_calls"]);
+  let title = "Checking the results…";
+  if (snapshot.phase === "stopping") title = "Wrapping up…";
+  else if (lost.value === "0" && duplicated.value === "0") title = "Nothing was lost";
+  else if (lost.value === "!" || duplicated.value === "!") title = "Something didn't add up";
+  setText("guide-result-title", title);
+  byId("guide-result-unbroken").hidden = broke || snapshot.phase !== "finished";
+
+  if (snapshot.sample && snapshot.results) {
+    setText("outcome-exact", `${number(snapshot.results.exact)} / ${number(sampleCount(snapshot))}`);
+    setText("outcome-exact-label", "invoices read exactly right");
+  } else if (snapshot.job) {
+    setText("outcome-exact", `${number(snapshot.job.counts.succeeded || 0)} / ${number(snapshot.job.tasks)}`);
+    setText("outcome-exact-label", "batches done");
+  }
+  setText("outcome-lost", lost.value);
+  setText("outcome-lost-label", lost.note || "lost");
+  setText("outcome-duplicated", duplicated.value);
+  setText("outcome-duplicated-label", duplicated.note || "duplicated");
+
+  const list = byId("outcome-checks");
+  list.replaceChildren();
+  const happened = [];
+  if (events.some((event) => event.kind === "killed")) {
+    happened.push(events.some((event) => event.kind === "replaced") ? "You killed a worker, and another worker finished its batch" : "You killed a worker");
+  }
+  const ending = events.filter((event) => ["thawed", "fenced", "stalled"].includes(event.kind)).at(-1);
+  if (ending) happened.push(ending.text);
+  else if (events.some((event) => event.kind === "frozen")) happened.push("You froze a worker");
+  if (events.some((event) => event.kind === "database_cut")) happened.push("You cut the database for a few seconds");
+  for (const line of happened) {
+    const item = el("li", "outcome__done");
+    item.append(el("span", "mark", "•"), el("span", null, ` ${line}`));
+    list.append(item);
+  }
+  for (const check of reports ? reports.checks : []) {
+    const item = el("li");
+    item.append(tick(check.passed), el("span", null, ` ${CHECK_WORDS[check.name] || check.name.replaceAll("_", " ")}`));
+    list.append(item);
+  }
+
+  const cost = snapshot.results
+    ? costPhrase(snapshot.results.cost_run, snapshot.results.cost_basis, snapshot.results.cost_note)
+    : "";
+  setText(
+    "outcome-cost",
+    cost
+      ? cost[0].toUpperCase() + cost.slice(1)
+      : snapshot.provider === "double"
+        ? "No model calls: the offline double answers in place of a model, so there is no cost."
+        : "",
+  );
+  const again = byId("guide-again");
+  again.textContent = broke || snapshot.phase !== "finished" ? "Run it again" : "Run it again and break something";
+  again.disabled = !snapshot.actions.reset.allowed;
+  if (!snapshot.actions.reset.allowed) setText("guide-again-error", snapshot.actions.reset.reason || "");
+}
+
+function renderCompany(snapshot) {
+  const sample = snapshot.sample ?? view.loadedSample;
+  byId("guide-company").hidden = !sample;
+  if (!sample) return;
+  setText("guide-company-notice", sample.notice);
+  setText("guide-company-name", sample.company.name);
+  setText("guide-company-description", sample.company.description);
+}
+
+function renderGuide(snapshot) {
+  const step = stepOf(snapshot);
+  renderSteps(step);
+  setText("honesty-short", honestyShort(snapshot));
+  byId("guide-start").hidden = step !== 1;
+  byId("guide-run").hidden = !(step === 2 || step === 3);
+  byId("guide-result").hidden = step !== 4;
+  byId("live").hidden = step === 1;
+  if (step === 1) renderStart(snapshot);
+  else if (step === 4) renderResult(snapshot);
+  else renderRun(snapshot, step);
+  // The narrator speaks while there is something to watch; the result card speaks for step 4.
+  const line = step === 2 || step === 3 || snapshot.phase === "stopping" ? narrate(snapshot) : null;
+  byId("narrator").hidden = !line;
+  if (line) {
+    setText("narrator-when", line.when);
+    setText("narrator-text", line.text);
+  }
+  renderCompany(snapshot);
+  if (view.restartPending && snapshot.phase === "idle") {
+    view.restartPending = false;
+    startRun("guide-again-error");
+  }
+}
+
+// Start the demo: the default provider (recorded answers once they exist), through the same
+// POST /api/run as every start (D5, D10).
+async function startRun(errorId) {
+  setText(errorId, "");
+  if (view.fixture) {
+    setText(errorId, "Fixture mode: actions are not sent.");
+    return;
+  }
+  try {
+    view.offered = await readJson("providers"); // it may have changed since the page opened
+  } catch (problem) {
+    setText(errorId, `The options could not be checked: ${problem.message}.`);
+    return;
+  }
+  renderChoice();
+  const options = {
+    method: "POST",
+    headers: { [TOKEN_HEADER]: token(), "Content-Type": "application/json" },
+    body: JSON.stringify({ ...formValues(), provider: view.offered.default }),
+  };
+  try {
+    const response = await fetch(API.start, options);
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      setText(errorId, body.reason || `Refused (${response.status}).`);
+    }
+  } catch {
+    setText(errorId, "The dashboard server did not answer.");
+  }
+}
+
+// Run it again: reset (POST /api/reset), then start once the snapshot says the page is idle.
+async function runAgain() {
+  setText("guide-again-error", "");
+  if (view.fixture) {
+    setText("guide-again-error", "Fixture mode: actions are not sent.");
+    return;
+  }
+  const options = {
+    method: "POST",
+    headers: { [TOKEN_HEADER]: token(), "Content-Type": "application/json" },
+    body: JSON.stringify({}),
+  };
+  try {
+    const response = await fetch(API.reset, options);
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      setText("guide-again-error", body.reason || `Refused (${response.status}).`);
+      return;
+    }
+  } catch {
+    setText("guide-again-error", "The dashboard server did not answer.");
+    return;
+  }
+  view.restartPending = true;
+}
+
+function openDetails(id) {
+  const details = byId(id);
+  details.open = true;
+  details.scrollIntoView({ block: "start" });
+}
+
 // --- the loop --------------------------------------------------------------------------------
 
 function render(snapshot) {
@@ -876,6 +1257,7 @@ function render(snapshot) {
   renderEvents(snapshot);
   renderReports(snapshot);
   renderSample(snapshot);
+  renderGuide(snapshot);
 }
 
 async function poll() {
@@ -893,7 +1275,7 @@ async function poll() {
 async function loadFixture() {
   const path = FIXTURES[fixtureName];
   if (!path) {
-    setText("connection", `Unknown fixture "${fixtureName}": use double or live.`);
+    setText("connection", `Unknown fixture "${fixtureName}": use idle, double, live or finished.`);
     return;
   }
   try {
@@ -919,12 +1301,19 @@ function start() {
   byId("document-close").addEventListener("click", closeDocument);
   byId("load-sample").addEventListener("click", () => loadSample());
   byId("sample-run-button").addEventListener("click", runSample);
+  byId("guide-start-button").addEventListener("click", () => startRun("guide-start-error"));
+  byId("guide-again").addEventListener("click", runAgain);
+  byId("guide-company-link").addEventListener("click", (click) => {
+    click.preventDefault();
+    openDetails("sample-details");
+  });
   byId("document-dialog").addEventListener("close", () => {
     view.openDocument = null;
     if (view.returnTo) view.returnTo.focus();
   });
   window.requestAnimationFrame(animateLeases);
   loadRouter();
+  loadSample(false); // the company card and the default provider, before anything runs
   if (view.fixture) {
     loadFixture();
   } else {
