@@ -1,10 +1,23 @@
 {
+ "cost_label": "estimated from tokens at Anthropic's published prices",
  "hard_reader": {
   "id": "anthropic/claude-sonnet-5.5",
-  "name": "Claude Sonnet 5.5"
+  "name": "Claude Sonnet 5.5",
+  "price": {
+   "in_per_mtok": "2.00",
+   "out_per_mtok": "10.00",
+   "read_on": "2026-11-30",
+   "source": "https://platform.claude.com/docs/en/about-claude/pricing"
+  }
  },
  "reader": {
   "id": "anthropic/claude-haiku-5.5",
-  "name": "Claude Haiku 5.5"
+  "name": "Claude Haiku 5.5",
+  "price": {
+   "in_per_mtok": "0.10",
+   "out_per_mtok": "0.50",
+   "read_on": "2026-11-30",
+   "source": "https://platform.claude.com/docs/en/about-claude/pricing (the row for prompts up to 100,000 tokens)"
+  }
  }
 }
