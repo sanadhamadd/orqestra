@@ -50,7 +50,7 @@ from benchmarks.live import (
     read_budget_file,
 )
 from benchmarks.result import Status, write_result
-from benchmarks.run import Cell, Profile, bench_settings
+from benchmarks.run import Cell, Profile, bench_settings, worker_command
 from benchmarks.sysload import METRICS
 from benchmarks.worker import DEFAULT_CAP
 from tests.integration.test_bench_smoke_pg import DRILL_SETTINGS
@@ -61,6 +61,12 @@ STOP = 300.0
 # Small enough for every submit, with batches for two workers to hold when the kill comes.
 CELL = Cell(Profile.INVOICE, size=600, batch=50, workers=2)
 INVOICES = generate_invoices(CELL.size)
+# On CannedTransport a batch takes about 6 ms, so the 12 tasks are done in about 50 ms of
+# work: under full-suite load the job can pass the kill's 30 % mark and finish between two
+# polls of the harness, and the kill finds no victim (the drill is not injected). The
+# worker's own slow motion (``benchmarks.worker --invoice-delay``) makes each task last
+# about a second, inside its attempt, so the mark comes with seconds of work still running.
+INVOICE_DELAY = "0.02"
 
 
 def _passes(record: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -96,6 +102,13 @@ def test_d1_on_a_dry_run_provider_loses_nothing_and_leaks_nothing(
             super().__init__(args, *rest, **options)
 
     monkeypatch.setattr(subprocess, "Popen", Recording)
+
+    def slowed_command(*args: Any, **kwargs: Any) -> list[str]:
+        # The real command, provider flags and all, plus the slow motion: run_drill still
+        # builds it (it refuses a custom command for OpenRouter), and the argv is checked below.
+        return [*worker_command(*args, **kwargs), "--invoice-delay", INVOICE_DELAY]
+
+    monkeypatch.setattr("benchmarks.drills.worker_command", slowed_command)
     workload = standard_workload(INVOICES, CELL.batch or 0)
     choice = ProviderChoice(
         name=ProviderName.OPENROUTER,
@@ -152,6 +165,9 @@ def test_d1_on_a_dry_run_provider_loses_nothing_and_leaks_nothing(
     for argv in workers:
         assert "--dry-run" in argv
         assert "--allow-live-calls" not in argv
+        assert argv[argv.index("--provider") + 1] == "openrouter"
+        assert argv[argv.index("--budget-file") + 1] == str(raw_dir / BUDGET_FILE_NAME)
+        assert argv[-2:] == ["--invoice-delay", INVOICE_DELAY]
     for argv, _ in started:
         texts[f"argv {argv[:3]}"] = json.dumps(argv)
     assert [name for name, text in texts.items() if SENTINEL in text] == []
