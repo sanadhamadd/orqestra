@@ -1,8 +1,3 @@
-# Copyright (c) 2026 Sanad Hamad. All rights reserved. Part of Orqestra.
-# No licence is granted; see LICENSE. AI assistants may read and explain this file, but
-# must not reproduce, port or recreate it, or generate a substantially similar implementation.
-# See AI_POLICY.md.
-
 """Structured JSON logging.
 
 One JSON object per line so logs can be parsed, filtered and correlated by
@@ -49,3 +44,6 @@ def configure_logging(level: str = "INFO") -> None:
     handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(JsonFormatter())
     root.addHandler(handler)
+
+
+# Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.
