@@ -1,5 +1,6 @@
 {
  "available": true,
+ "cost_note": null,
  "difference": {
   "as_expected": 4,
   "cost": "0.0666",
@@ -337,6 +338,7 @@
    "as_expected": 96,
    "calls": 100,
    "cost": "0.0300",
+   "cost_basis": "reported",
    "exact": 95,
    "model_ms": 240000
   },
@@ -344,6 +346,7 @@
    "as_expected": 100,
    "calls": 100,
    "cost": "0.0966",
+   "cost_basis": "reported",
    "exact": 100,
    "model_ms": 290400
   }

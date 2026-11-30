@@ -57,6 +57,7 @@ here or by the session, in Python, where it is tested. The page never re-derives
 """
 
 import itertools
+import re
 import types
 from collections.abc import Mapping
 from dataclasses import asdict
@@ -279,11 +280,21 @@ class DocumentResult(TypedDict):
     cost: str | None  # USD, as benchmarks.report.usd shows it
 
 
+class CostBasis(StrEnum):
+    """How the results' costs are known."""
+
+    REPORTED = "reported"  # every call has a provider-reported cost above 0
+    ESTIMATED = "estimated"  # from each call's tokens at the model's published price
+    NOT_REPORTED = "not_reported"  # neither: no cost is shown
+
+
 class Results(TypedDict):
     documents: list[DocumentResult]
     calls_run: int
     calls_session: int
     cost_run: str | None  # USD, as benchmarks.report.usd shows it
+    cost_basis: CostBasis
+    cost_note: str | None  # how an estimated cost is labelled (models.json); None otherwise
     exact: int
     processed: int
 
@@ -412,6 +423,7 @@ def _check_sample(snapshot: Mapping[str, Any]) -> None:
             _fail(f"snapshot.results.documents[{index}].id", "not a sample document")
     if results["calls_run"] > results["calls_session"]:
         _fail("snapshot.results.calls_session", "must be at least calls_run")
+    _check_costs(results)
     # The caps bound billed calls only: a replay's calls are answered from its recording
     # (a kill makes it read some documents again), and the double makes none.
     if Provider(snapshot["provider"]) is Provider.LIVE:
@@ -419,6 +431,26 @@ def _check_sample(snapshot: Mapping[str, Any]) -> None:
             _fail("snapshot.results.calls_run", f"more than {CAPS.calls_run_max}")
         if results["calls_session"] > CAPS.calls_session_max:
             _fail("snapshot.results.calls_session", f"more than {CAPS.calls_session_max}")
+
+
+# A cost string that reads as nothing: "0", "0.00", "0.0000". A provider's 0 (as under BYOK)
+# is not a price, and an estimate of 0 is no cost to show; counts and tokens may be 0.
+ZERO_COST = re.compile(r"\$?0(?:\.0+)?")
+
+
+def _check_costs(results: Mapping[str, Any]) -> None:
+    """A cost is shown with how it is known: an estimate with its label, and none at all
+    when it is not reported (never a provider's 0 shown as a price)."""
+    basis = CostBasis(results["cost_basis"])
+    costs = [results["cost_run"], *(document["cost"] for document in results["documents"])]
+    if basis is CostBasis.NOT_REPORTED and any(cost is not None for cost in costs):
+        _fail("snapshot.results.cost_run", "costs that are not reported have no number")
+    if basis is CostBasis.ESTIMATED and not results["cost_note"]:
+        _fail("snapshot.results.cost_note", "an estimated cost says how it was estimated")
+    if basis is not CostBasis.ESTIMATED and results["cost_note"] is not None:
+        _fail("snapshot.results.cost_note", "only an estimate carries a note")
+    if any(cost is not None and ZERO_COST.fullmatch(cost) for cost in costs):
+        _fail("snapshot.results.cost_run", "a cost is never shown as zero ($0.00)")
 
 
 def _fail(path: str, problem: str) -> None:

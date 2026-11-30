@@ -18,12 +18,17 @@ ledger would record it, to ``recordings/<role>.json`` (``benchmarks.dashboard.re
 - every request first reserves a call from a fresh ``CallBudget`` of
   ``MAX_RECORDING_CALLS`` (the documents, plus room to retry a throttled one): none
   left, no request;
-- every request first passes the cost check: the reported cost so far, plus a reserve
-  for the call (``RESERVE_FACTOR`` times the dearest call of that model so far, or
-  ``FIRST_RESERVE`` before its first), must stay within ``MAX_USD``. A reply that reports
-  no cost stops the run, since the check could not be kept. One call can still cost more
-  than its reserve, by at most its own price above it; a spend limit on the key itself
-  is the hard bound (docs/demo-recordings.md);
+- every request first passes the cost check: the cost so far, plus a reserve for the
+  call, must stay within ``MAX_USD``. A call counts at the cost the provider reports, or,
+  when it reports 0 or nothing (as on a BYOK account, which routes calls to the user's
+  own vendor key), at its tokens times the model's published price (``models.json``).
+  With a price, the reserve is the call's worst case (``worst_case``: every byte of its
+  request a token, and the largest reply ``EXTRACT_MAX_TOKENS`` allows), so the cap holds
+  by construction; without one, ``RESERVE_FACTOR`` times the dearest call of that model so
+  far, or ``FIRST_RESERVE`` before its first. A reply with neither a cost nor a price
+  stops the run, since the check could not be kept. The spend limit that binds is where
+  the calls are billed: the OpenRouter key, or on a BYOK account the model vendor's
+  console (docs/demo-recordings.md);
 - a throttled or unavailable reply is tried again, at most ``TRIES`` times a document;
   any other error stops the run at once;
 - a role's file is written, atomically, only once every one of its documents is
@@ -62,6 +67,7 @@ from benchmarks.dashboard.replay import (
     READER,
     RECORDINGS_DIR,
     ROLES,
+    Price,
     Recording,
     Reply,
     documents_for,
@@ -86,6 +92,8 @@ from benchmarks.run import Profile, worker_command
 from benchmarks.worker import ROUTE
 from orqestra.calls.provider import ProviderTransientError
 from orqestra.providers.openrouter import (
+    EXTRACT_MAX_TOKENS,
+    EXTRACT_SYSTEM_PROMPT,
     USAGE_UNIT,
     ExtractionRequest,
     OpenRouterConfig,
@@ -95,6 +103,7 @@ from orqestra.providers.openrouter import (
 MAX_USD = Decimal("1.00")  # the recording's cost cap, in USAGE_UNIT (OpenRouter's US dollars)
 MAX_RECORDING_CALLS = 130  # 118 documents and 12 retries at most
 FIRST_RESERVE = Decimal("0.10")
+REQUEST_FRAMING_BYTES = 1_024  # the request's JSON around the prompt and document
 RESERVE_FACTOR = 3
 TRIES = 3
 RECORDING_CALL_TIMEOUT = timedelta(seconds=60)
@@ -232,6 +241,7 @@ def record(
     allow_paid_calls: bool,
     force: bool,
     models: Mapping[str, str],
+    prices: Mapping[str, Price | None] | None = None,
     directory: Path = RECORDINGS_DIR,
     emit: Emit,
     provider_for: Callable[[OpenRouterConfig], OpenRouterProvider] = _real_provider,
@@ -261,7 +271,10 @@ def record(
             provider = provider_for(_config(model, environ))
             calls_before, cost_before = spend.calls, spend.total
             try:
-                replies = _read_all(provider, documents_for(role, every), budget, spend, sleep)
+                price = (prices or {}).get(role)
+                replies = _read_all(
+                    provider, documents_for(role, every), budget, spend, sleep, price
+                )
             except _Stop as stop:
                 emit(
                     {
@@ -302,14 +315,18 @@ def _read_all(
     budget: CallBudget,
     spend: _Spend,
     sleep: Callable[[float], None],
+    price: Price | None = None,
 ) -> dict[str, Reply]:
-    """One answered call per document, within both caps; ``_Stop`` otherwise."""
+    """One answered call per document, within both caps; ``_Stop`` otherwise. A call counts
+    against the cost cap at its reported cost, or, when the provider reports 0 or nothing,
+    at its tokens times the model's published ``price``."""
     dearest: Decimal | None = None
     replies: dict[str, Reply] = {}
     for document in documents:
         tries = 0
         while True:
-            reserve = FIRST_RESERVE if dearest is None else dearest * RESERVE_FACTOR
+            seen = FIRST_RESERVE if dearest is None else dearest * RESERVE_FACTOR
+            reserve = seen if price is None else max(worst_case(document.text, price), seen)
             if spend.total + reserve > MAX_USD:
                 msg = (
                     f"the cost cap: {format(spend.total, 'f')} spent, and the next call's "
@@ -338,12 +355,17 @@ def _read_all(
                 msg = f"{document_id(document)}: the call failed ({type(exc).__name__})"
                 raise _Stop(msg) from None
             break
-        cost = _reported_cost(report.usage)
-        if cost is None:
-            msg = f"{document_id(document)}: the reply reported no cost, so the cap cannot hold"
+        reported = _reported_cost(report.usage)
+        charged = _charged(reported, report.input_tokens, report.output_tokens, price)
+        if charged is None:
+            msg = (
+                f"{document_id(document)}: the reply reported no cost and the model has no "
+                "published price, so the cap cannot hold"
+            )
             raise _Stop(msg)
-        spend.total += cost
-        dearest = cost if dearest is None else max(dearest, cost)
+        cost = Decimal(0) if reported is None else reported  # the provider's own, as recorded
+        spend.total += charged
+        dearest = charged if dearest is None else max(dearest, charged)
         replies[document_id(document)] = Reply(
             text_sha256(document.text),
             report.content,
@@ -362,6 +384,31 @@ def _config(model: str, environ: Mapping[str, str]) -> OpenRouterConfig:
     found = credential_from(environ)
     assert found is not None  # checked by record() before any call
     return OpenRouterConfig(credential=found, route_models={ROUTE: model})
+
+
+def worst_case(document: str, price: Price) -> Decimal:
+    """The most an extraction call on ``document`` can cost at ``price``: every byte of the
+    request (the system prompt, the document and room for the request's framing) counted
+    as an input token, since a token is at least one byte, and the longest reply the
+    adapter allows (``EXTRACT_MAX_TOKENS``)."""
+    request = len(EXTRACT_SYSTEM_PROMPT.encode("utf-8")) + len(document.encode("utf-8"))
+    return price.of(request + REQUEST_FRAMING_BYTES, EXTRACT_MAX_TOKENS)
+
+
+def _charged(
+    reported: Decimal | None,
+    input_tokens: int | None,
+    output_tokens: int | None,
+    price: Price | None,
+) -> Decimal | None:
+    """What a call counts against the cost cap: the provider's cost when it reported one
+    above 0; otherwise, as on a BYOK account that reports 0, its tokens at the published
+    ``price``; None when neither is known (the run then stops, fail closed)."""
+    if reported is not None and reported > 0:
+        return reported
+    if price is not None:
+        return price.of(input_tokens, output_tokens)
+    return None
 
 
 def _reported_cost(usage: object) -> Decimal | None:
@@ -432,6 +479,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         allow_paid_calls=args.allow_paid_calls,
         force=args.force,
         models=models,
+        prices={role: model.price for role, model in named.items()},
         emit=_print,
     )
 

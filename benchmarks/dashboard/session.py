@@ -89,12 +89,19 @@ from benchmarks.dashboard.live import (
     settle_session_calls,
 )
 from benchmarks.dashboard.replay import (
+    ESTIMATED,
+    NOT_REPORTED,
     READER,
     RECORDINGS_DIR,
+    REPORTED,
+    CallCost,
     Model,
+    Price,
     Recording,
     RecordingError,
+    cost_of,
     has_key_shape,
+    load_cost_label,
     load_models,
     load_recording,
     recording_path,
@@ -108,6 +115,7 @@ from benchmarks.dashboard.snapshot import (
     Actions,
     Card,
     CardState,
+    CostBasis,
     DocumentResult,
     DocumentStatus,
     Event,
@@ -405,7 +413,8 @@ _READ_DUPLICATE_RESULTS = (
 )
 _READ_ITEMS = "SELECT result FROM tasks WHERE job_id = %s AND state = 'succeeded'"
 _READ_CALLS = (
-    "SELECT c.item_index, r.outcome, r.latency_ms, r.reported_amount FROM provider_calls c "
+    "SELECT c.item_index, r.outcome, r.latency_ms, r.reported_amount, r.input_tokens, "
+    "r.output_tokens FROM provider_calls c "
     "LEFT JOIN provider_call_results r ON r.attempt_id = c.attempt_id "
     "AND r.call_seq = c.call_seq WHERE c.job_id = %s ORDER BY c.attempt_id, c.call_seq"
 )
@@ -437,6 +446,12 @@ class CallRow:
     outcome: str | None  # None: no result recorded (yet)
     latency_ms: int | None
     reported_amount: str | None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+
+    def cost(self) -> CallCost:
+        reported = None if self.reported_amount is None else Decimal(self.reported_amount)
+        return CallCost(reported, self.input_tokens, self.output_tokens)
 
 
 @dataclass(frozen=True, slots=True)
@@ -526,8 +541,17 @@ class Reader:
                     for item in _item_results(result):
                         items[int(item["index"])] = item
                 calls = [
-                    CallRow(index, outcome, latency, None if amount is None else str(amount))
-                    for index, outcome, latency, amount in self.conn.execute(_READ_CALLS, (job_id,))
+                    CallRow(
+                        index,
+                        outcome,
+                        latency,
+                        None if amount is None else str(amount),
+                        tokens_in,
+                        tokens_out,
+                    )
+                    for index, outcome, latency, amount, tokens_in, tokens_out in self.conn.execute(
+                        _READ_CALLS, (job_id,)
+                    )
                 ]
         assert ledger is not None
         return Rows(now, tasks, attempts, int(ledger[0]), int(ledger[1]), items, calls)
@@ -705,7 +729,11 @@ def field_text(name: str, value: object) -> str | None:
 
 
 def document_result(
-    document: Document, item: Mapping[str, Any] | None, calls: Sequence[CallRow]
+    document: Document,
+    item: Mapping[str, Any] | None,
+    calls: Sequence[CallRow],
+    basis: str = NOT_REPORTED,
+    price: Price | None = None,
 ) -> DocumentResult:
     """What the run made of one sample document: its status against the expected one, each
     field read against the correct answer, and its calls, latency and cost from the ledger."""
@@ -737,7 +765,6 @@ def document_result(
             status = DocumentStatus.MALFORMED
     expected_status = DocumentStatus(document.expected_status.value)
     answered = [call for call in calls if call.outcome == "answered"]
-    amounts = [call.reported_amount for call in calls if call.reported_amount is not None]
     return {
         "id": document_id(document),
         "status": status,
@@ -748,30 +775,51 @@ def document_result(
         "fields": fields,
         "calls": len(calls),
         "latency_ms": answered[-1].latency_ms if answered else None,
-        "cost": usd(_sum_text(amounts)) if amounts else None,
+        "cost": _shown_cost(calls, basis, price),
     }
 
 
-def _sum_text(amounts: Sequence[str]) -> str:
-    return format(sum((Decimal(amount) for amount in amounts), Decimal(0)), "f")
+def _shown_cost(calls: Sequence[CallRow], basis: str, price: Price | None) -> str | None:
+    """``calls``' cost as the run's ``basis`` shows costs: reported, estimated from tokens at
+    ``price``, or none. A document with no call has no cost."""
+    if not calls or basis == NOT_REPORTED:
+        return None
+    if basis == REPORTED:
+        total = sum((call.cost().reported or Decimal(0) for call in calls), Decimal(0))
+    else:
+        assert price is not None
+        total = sum((price.of(c.input_tokens, c.output_tokens) for c in calls), Decimal(0))
+    return None if total == 0 else usd(format(total, "f"))  # nothing billed: no cost to show
 
 
-def sample_results(documents: Sequence[Document], rows: Rows, calls_session: int) -> Results:
+def sample_results(
+    documents: Sequence[Document],
+    rows: Rows,
+    calls_session: int,
+    price: Price | None = None,
+    cost_label: str | None = None,
+) -> Results:
     """The ``results`` section: every document's result and the run's totals."""
     by_index: dict[int, list[CallRow]] = {}
     for call in rows.calls:
         if call.item_index is not None:
             by_index.setdefault(call.item_index, []).append(call)
+    basis, total = cost_of([call.cost() for call in rows.calls], price)
+    if basis == ESTIMATED and cost_label is None:
+        basis, total = NOT_REPORTED, None  # an estimate is never shown without its label
     found = [
-        document_result(document, rows.items.get(document.index), by_index.get(document.index, []))
+        document_result(
+            document, rows.items.get(document.index), by_index.get(document.index, []), basis, price
+        )
         for document in documents
     ]
-    amounts = [call.reported_amount for call in rows.calls if call.reported_amount is not None]
     return {
         "documents": found,
         "calls_run": len(rows.calls),
         "calls_session": max(calls_session, len(rows.calls)),
-        "cost_run": usd(_sum_text(amounts)) if amounts else None,
+        "cost_run": None if not total else usd(format(total, "f")),
+        "cost_basis": CostBasis(basis),
+        "cost_note": cost_label if basis == ESTIMATED else None,
         "exact": sum(1 for result in found if result["exact"]),
         "processed": sum(1 for result in found if result["status"] != DocumentStatus.PENDING),
     }
@@ -1129,6 +1177,7 @@ class Session:
         self._recording: Recording | None = None
         self._replay_refusal: str | None = None
         self._models_refusal: str | None = None
+        self._cost_label: str | None = None
         self._load_recordings()
         self._published: Snapshot = self._build_snapshot()
 
@@ -1137,6 +1186,7 @@ class Session:
         any check is never replayed, and the reason is what the page says."""
         try:
             self._models = load_models(self._parts.recordings / "models.json")
+            self._cost_label = load_cost_label(self._parts.recordings / "models.json")
         except (OSError, ValueError) as exc:
             self._models_refusal = f"the model names cannot be read: {_first(exc)}"
         try:
@@ -1151,8 +1201,8 @@ class Session:
             live = self._models_refusal
         elif not live_available(self._parts.environ):
             live = (
-                "no OpenRouter key is set in this Codespace: add your own as a Codespaces "
-                f"secret named {API_KEY_ENV}"
+                "no OpenRouter key is set in this Codespace: add your own as your own "
+                f"user-level Codespaces secret named {API_KEY_ENV}, never a repository one"
             )
         elif run_allowance(read_session_calls(self._calls_path)) == 0:
             live = f"this Codespace's {CAPS.calls_session_max} live calls are spent"
@@ -1199,13 +1249,24 @@ class Session:
             return self._published
 
     def close(self) -> None:
-        """Stop any run in the one order, then end both threads."""
+        """Stop any run in the one order, then end both threads.
+
+        The conductor ends first (its last step stops the run). Then a reports run that is
+        queued is dropped and one in progress is waited for, bounded by ``REPORTS_AWAIT``, as
+        before a reset: when ``close`` returns, no CLI process still reads the schema, so the
+        server may drop it (D5).
+        """
         self._closing.set()
-        self._report_jobs.put(None)
-        for thread in self._threads:
+        conductors = [t for t in self._threads if t.name == "dashboard-conductor"]
+        for thread in conductors:
             thread.join(CLOSE_JOIN)
         if not self._threads:  # never opened: the conductor's own cleanup did not run
             self._end_run(Phase.FINISHED, None)
+        self._await_reports()
+        self._report_jobs.put(None)
+        for thread in self._threads:
+            if thread not in conductors:
+                thread.join(CLOSE_JOIN)
 
     # --- the conductor ---
 
@@ -1777,7 +1838,9 @@ class Session:
         page shows every one); and a live run's call cap, once, when it is reached."""
         if run.documents is None:
             return
-        results = sample_results(run.documents, rows, self._calls_session(run, rows))
+        results = sample_results(
+            run.documents, rows, self._calls_session(run, rows), *self._pricing()
+        )
         for document, result in zip(run.documents, results["documents"], strict=True):
             if result["status"] == DocumentStatus.PENDING or document.index in run.told_documents:
                 continue
@@ -2083,11 +2146,35 @@ class Session:
             "results": view["results"],
         }
 
+    def _pricing(self) -> tuple[Price | None, str | None]:
+        """The reader's published price and the label an estimate carries (models.json)."""
+        price = self._models[READER].price if self._models is not None else None
+        return price, self._cost_label
+
+    def _replay_costs(self) -> str | None:
+        """How the replay line says its costs are shown, when they are not the provider's."""
+        assert self._recording is not None
+        replies = self._recording.replies.values()
+        calls = [CallCost(r.cost, r.prompt_tokens, r.completion_tokens) for r in replies]
+        basis, _ = cost_of(calls, self._pricing()[0])
+        if basis == REPORTED:
+            return None
+        if basis == ESTIMATED and self._cost_label is not None:
+            return self._cost_label
+        return "not reported"
+
     def _honesty(self, provider: Provider, model: str | None) -> str:
-        """The page's line for a sample run: a replay names what it replays, from the data."""
+        """The page's line for a sample run: a replay names what it replays, from the data,
+        and says how its costs are shown when they are not the provider's own."""
         if provider is Provider.REPLAY and self._recording is not None:
             name = self._models[READER].name if self._models is not None else self._recording.model
-            return honesty_line(provider, model, name=name, recorded_on=self._recording.recorded_on)
+            return honesty_line(
+                provider,
+                model,
+                name=name,
+                recorded_on=self._recording.recorded_on,
+                costs=self._replay_costs(),
+            )
         return honesty_line(provider, model)
 
     def _provider_view(self, run: Run | None, rows: Rows | None) -> dict[str, Any]:
@@ -2114,7 +2201,9 @@ class Session:
             model = None
         results = None
         if run is not None and run.documents is not None and rows is not None:
-            results = sample_results(run.documents, rows, self._calls_session(run, rows))
+            results = sample_results(
+                run.documents, rows, self._calls_session(run, rows), *self._pricing()
+            )
         return {
             "provider": provider,
             "model": model,

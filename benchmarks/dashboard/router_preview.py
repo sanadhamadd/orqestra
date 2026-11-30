@@ -35,17 +35,23 @@ import sys
 from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from benchmarks import extract
 from benchmarks.dashboard.replay import (
+    ESTIMATED,
     HARD_READER,
+    NOT_REPORTED,
     READER,
+    REPORTED,
+    CallCost,
     Model,
     Recording,
     RecordingError,
     Reply,
+    cost_of,
     documents_for,
+    load_cost_label,
     load_models,
     load_recording,
     recording_path,
@@ -81,10 +87,13 @@ class Outcome:
     status: str
     exact: bool
     latency_ms: int
-    cost: Decimal
+    cost: Decimal | None  # None: not reported
 
 
-def outcome(document: Document, reply: Reply) -> Outcome:
+_UNSET: Any = object()
+
+
+def outcome(document: Document, reply: Reply, cost: Decimal | None = _UNSET) -> Outcome:
     """The reply read and judged as the extraction workload does, and scored like the
     dashboard's results: exact when the status is the expected one and every field is right."""
     read = extract.parse_reply(reply.content)
@@ -92,7 +101,28 @@ def outcome(document: Document, reply: Reply) -> Outcome:
     fields = read.as_json() if isinstance(read, extract.Reading) else None
     scored = extract.score(document.expected, fields)
     exact = status == document.expected_status.value and scored.exact_documents == 1
-    return Outcome(status, exact, reply.latency_ms, reply.cost)
+    return Outcome(status, exact, reply.latency_ms, reply.cost if cost is _UNSET else cost)
+
+
+def _costs(
+    recording: Recording, model: Model, label: str | None
+) -> tuple[str, dict[str, Decimal | None]]:
+    """How ``recording``'s costs are known (``replay.cost_of``), and each reply's cost so.
+    An estimate is never shown without its ``label``: without one it is not reported."""
+    replies = recording.replies
+    calls = [CallCost(r.cost, r.prompt_tokens, r.completion_tokens) for r in replies.values()]
+    basis, _ = cost_of(calls, model.price)
+    if basis == ESTIMATED and label is None:
+        basis = NOT_REPORTED
+    shown: dict[str, Decimal | None] = {}
+    for key, reply in replies.items():
+        if basis == REPORTED:
+            shown[key] = reply.cost
+        elif basis == ESTIMATED and model.price is not None:
+            shown[key] = model.price.of(reply.prompt_tokens, reply.completion_tokens)
+        else:
+            shown[key] = None
+    return basis, shown
 
 
 def route(document: Document) -> str:
@@ -112,17 +142,29 @@ def preview(
     documents: Sequence[Document] | None = None,
     *,
     source: str = "recorded",
+    label: str | None = None,
 ) -> dict[str, Any]:
-    """The comparison of an all-reader run with a routed run, from the two recordings."""
+    """The comparison of an all-reader run with a routed run, from the two recordings.
+
+    Costs are shown as ``replay.cost_of`` decides: reported, estimated from each reply's
+    tokens at the model's published price (``label`` says so), or not reported (None).
+    """
     every = list(documents if documents is not None else sample_documents())
     recordings = {READER: reader, HARD_READER: hard_reader}
+    costs = {role: _costs(recordings[role], models[role], label) for role in (READER, HARD_READER)}
     alone: list[tuple[Document, Outcome]] = []
     routed: list[tuple[Document, Outcome]] = []
     for document in every:
         key = document_id(document)
-        alone.append((document, outcome(document, reader.replies[key])))
-        routed.append((document, outcome(document, recordings[route(document)].replies[key])))
-    runs = {"all_reader": _run(alone), "routed": _run(routed)}
+        role = route(document)
+        alone.append((document, outcome(document, reader.replies[key], costs[READER][1][key])))
+        routed.append(
+            (document, outcome(document, recordings[role].replies[key], costs[role][1][key]))
+        )
+    runs = {
+        "all_reader": _run(alone, [costs[READER][0]]),
+        "routed": _run(routed, [costs[READER][0], costs[HARD_READER][0]]),
+    }
     hard = [
         {
             "id": document_id(document),
@@ -155,10 +197,11 @@ def preview(
             name: {k: v for k, v in run.items() if k != "cost_decimal"}
             for name, run in runs.items()
         },
+        "cost_note": label if any(r["cost_basis"] == ESTIMATED for r in runs.values()) else None,
         "difference": {
-            "cost": _signed_usd(
-                runs["routed"]["cost_decimal"] - runs["all_reader"]["cost_decimal"]
-            ),
+            "cost": None
+            if runs["routed"]["cost_decimal"] is None or runs["all_reader"]["cost_decimal"] is None
+            else _signed_usd(runs["routed"]["cost_decimal"] - runs["all_reader"]["cost_decimal"]),
             "model_ms": runs["routed"]["model_ms"] - runs["all_reader"]["model_ms"],
             "exact": runs["routed"]["exact"] - runs["all_reader"]["exact"],
             "as_expected": runs["routed"]["as_expected"] - runs["all_reader"]["as_expected"],
@@ -167,11 +210,23 @@ def preview(
     }
 
 
-def _run(pairs: Sequence[tuple[Document, Outcome]]) -> dict[str, Any]:
-    cost = sum((o.cost for _, o in pairs), Decimal(0))
+def _run(pairs: Sequence[tuple[Document, Outcome]], bases: Sequence[str]) -> dict[str, Any]:
+    known = [o.cost for _, o in pairs]
+    cost = (
+        None
+        if any(c is None for c in known)
+        else sum((cast(Decimal, c) for c in known), Decimal(0))
+    )
+    if cost is None:
+        basis = NOT_REPORTED
+    elif all(b == REPORTED for b in bases):
+        basis = REPORTED
+    else:
+        basis = ESTIMATED
     return {
         "calls": len(pairs),
-        "cost": usd(format(cost, "f")),
+        "cost": None if cost is None else usd(format(cost, "f")),
+        "cost_basis": basis,
         "cost_decimal": cost,
         "model_ms": sum(o.latency_ms for _, o in pairs),
         "exact": sum(o.exact for _, o in pairs),
@@ -184,7 +239,7 @@ def _shown(result: Outcome) -> dict[str, Any]:
         "status": result.status,
         "exact": result.exact,
         "latency_ms": result.latency_ms,
-        "cost": usd(format(result.cost, "f")),
+        "cost": None if result.cost is None else usd(format(result.cost, "f")),
     }
 
 
@@ -203,7 +258,9 @@ def recorded(directory: Path | None = None) -> dict[str, Any]:
         hard_reader = load_recording(recording_path(HARD_READER, where), HARD_READER, documents)
     except RecordingError as refused:
         return unavailable(str(refused))
-    return preview(reader, hard_reader, models, documents)
+    return preview(
+        reader, hard_reader, models, documents, label=load_cost_label(where / "models.json")
+    )
 
 
 # --- the fixture: made-up answers, for the page's fixture mode only ---------------------------

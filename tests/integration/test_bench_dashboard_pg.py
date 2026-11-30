@@ -24,6 +24,7 @@ import psycopg
 import pytest
 from psycopg import sql
 
+from benchmarks.dashboard import Provider
 from benchmarks.dashboard.session import (
     CutDatabase,
     Freeze,
@@ -41,7 +42,8 @@ from tests.integration.postgres import connect_verified, with_search_path
 pytestmark = pytest.mark.integration
 
 BOUND = 150.0
-RUN = Start(invoices=200, batch=10, workers=4)
+# The offline double, named: with the owner's recordings committed, a run's default is replay.
+RUN = Start(invoices=200, batch=10, workers=4, provider=Provider.DOUBLE)
 TICKS = ("no_lost_tasks", "no_duplicate_results", "no_duplicate_calls", "cli_status", "cli_summary")
 
 
@@ -249,7 +251,7 @@ def test_cutting_the_database_shows_the_outage_and_loses_nothing(dash: Dash) -> 
 
 
 def test_stop_and_reset_leave_no_worker_and_a_fresh_schema(dash: Dash) -> None:
-    running = _running(dash, Start(invoices=200, batch=10, workers=2))
+    running = _running(dash, Start(invoices=200, batch=10, workers=2, provider=Provider.DOUBLE))
     pids = [card["pid"] for card in running["cards"]]
     assert dash.session.request(Stop()) is None
     stopped = _wait(dash, lambda s: s["phase"] is Phase.FINISHED, "the stop")
@@ -261,7 +263,7 @@ def test_stop_and_reset_leave_no_worker_and_a_fresh_schema(dash: Dash) -> None:
     assert _rows(
         dash.url, "SELECT count(*) FROM pg_tables WHERE schemaname = current_schema()"
     ) == [(0,)]
-    again = _running(dash, Start(invoices=200, batch=10, workers=2))
+    again = _running(dash, Start(invoices=200, batch=10, workers=2, provider=Provider.DOUBLE))
     assert again["run_id"] != running["run_id"]
     assert dash.session.request(Stop()) is None
     finished = _wait(dash, lambda s: s["phase"] is Phase.FINISHED, "the second stop")
