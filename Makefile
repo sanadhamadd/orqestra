@@ -18,6 +18,11 @@
 	db-up require-bench-db demo dashboard dashboard-bg dashboard-smoke
 
 DASHBOARD_PORT ?= 8765
+# uv, for the dashboard targets: the one on PATH, else the per-user install the Codespace's
+# setup script makes (pip --user, ~/.local/bin). A Codespace puts ~/.local/bin on its
+# terminals' PATH (remoteEnv) but not on its lifecycle commands', and postStartCommand runs
+# make dashboard-bg as one of those.
+DASHBOARD_UV := $(shell command -v uv 2>/dev/null || echo "$(HOME)/.local/bin/uv")
 
 sync:
 	uv sync --frozen
@@ -77,15 +82,15 @@ demo: require-bench-db
 # background on every start (.devcontainer/devcontainer.json); a second start exits at
 # once, since one server at a time holds build/dashboard/server.lock.
 dashboard: require-bench-db
-	uv run python -m benchmarks.dashboard --port $(DASHBOARD_PORT)
+	"$(DASHBOARD_UV)" run python -m benchmarks.dashboard --port $(DASHBOARD_PORT)
 
 dashboard-bg: require-bench-db
 	@mkdir -p build/dashboard
-	@nohup uv run python -m benchmarks.dashboard --port $(DASHBOARD_PORT) \
+	@nohup "$(DASHBOARD_UV)" run python -m benchmarks.dashboard --port $(DASHBOARD_PORT) \
 		>> build/dashboard/server.log 2>&1 < /dev/null &
 	@echo "dashboard starting on http://127.0.0.1:$(DASHBOARD_PORT)/ (log: build/dashboard/server.log)"
 
 # Start the dashboard as a Codespace does, check it over HTTP, then stop it (no suite lane:
 # it needs the orqestra_bench database).
 dashboard-smoke: require-bench-db
-	uv run python -m benchmarks.dashboard.smoke
+	"$(DASHBOARD_UV)" run python -m benchmarks.dashboard.smoke
