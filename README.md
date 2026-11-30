@@ -7,7 +7,7 @@
 
 # Orqestra
 
-**[Watch the short demo film](#watch-the-film)**
+**[Watch the short demo film](#watch-the-film)** · **[Run the live demo in your own Codespace](#try-orqestra-in-your-own-codespace)**
 
 Orqestra is a general-purpose engine for running large-scale data analytics and AI tasks reliably on PostgreSQL: independent workers share a durable task queue, recover automatically from crashes and track the cost of every model call.
 
