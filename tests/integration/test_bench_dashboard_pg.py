@@ -13,22 +13,27 @@ server will, and assert outcomes read from PostgreSQL, never a timing; ``BOUND``
 stops a hung run.
 """
 
+import json
 import os
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 import psycopg
 import pytest
 from psycopg import sql
 
 from benchmarks.dashboard import Provider
+from benchmarks.dashboard.replay import RECORDINGS_DIR
 from benchmarks.dashboard.session import (
+    REAL_PARTS,
     CutDatabase,
     Freeze,
     Kill,
+    Parts,
     Reset,
     Session,
     Start,
@@ -56,6 +61,28 @@ class Dash:
 
 @pytest.fixture
 def dash(database_url: str, schema_prefix: str, tmp_path: Path) -> Iterator[Dash]:
+    yield from _dash(database_url, schema_prefix, tmp_path, REAL_PARTS)
+
+
+@pytest.fixture
+def replay_dash(database_url: str, schema_prefix: str, tmp_path: Path) -> Iterator[Dash]:
+    # The owner's committed recordings, with each answer's latency cut to a few
+    # milliseconds so a whole sample run fits in a test: the answers are unchanged.
+    parts = replace(REAL_PARTS, recordings=_fast_recordings(tmp_path / "recordings"), environ={})
+    yield from _dash(database_url, schema_prefix, tmp_path, parts)
+
+
+def _fast_recordings(directory: Path) -> Path:
+    directory.mkdir(parents=True)
+    for name in ("models.json", "reader.json", "hard_reader.json"):
+        data = json.loads((RECORDINGS_DIR / name).read_text(encoding="utf-8"))
+        for reply in data.get("replies", {}).values():
+            reply["latency_ms"] = 5
+        (directory / name).write_text(json.dumps(data), encoding="utf-8")
+    return directory
+
+
+def _dash(database_url: str, schema_prefix: str, tmp_path: Path, parts: Parts) -> Iterator[Dash]:
     name = f"{schema_prefix}{uuid.uuid4().hex[:12]}"
     identifier = sql.Identifier(name)
     with connect_verified(database_url) as conn:
@@ -70,7 +97,7 @@ def dash(database_url: str, schema_prefix: str, tmp_path: Path) -> Iterator[Dash
 
     url = with_search_path(database_url, name)
     _await_no_workers(url)
-    session = Session(url, reset, tmp_path / "dashboard")
+    session = Session(url, reset, tmp_path / "dashboard", parts=parts)
     session.open()
     try:
         yield Dash(session, url, resets)
@@ -277,3 +304,64 @@ def test_start_is_refused_while_another_worker_is_connected(dash: Dash) -> None:
     assert refused["phase"] is Phase.IDLE
     assert "no benchmarks alongside" in refused["events"][-1]["text"]
     assert refused["cards"] == []
+
+
+def _doc(reports: Any, name: str) -> dict[str, Any]:
+    document = reports[name]
+    assert isinstance(document, dict), (name, reports["refused"])
+    return document
+
+
+def _no_nulls(snapshot: Snapshot) -> None:
+    reports = snapshot["reports"]
+    assert reports is not None
+    for name in ("status", "summary", "usage"):
+        document = reports[name]
+        assert document is not None, (name, reports["refused"])
+        assert [key for key, value in document.items() if value is None] == [], name
+
+
+def test_a_double_run_s_reports_are_the_cli_s_own_figures(dash: Dash) -> None:
+    _running(dash, Start(invoices=200, batch=10, workers=3, provider=Provider.DOUBLE))
+    ticks = _ticks(dash)
+    assert all(ticks[name] for name in TICKS), ticks
+    snapshot = dash.session.snapshot()
+    reports = snapshot["reports"]
+    assert reports is not None
+    assert (reports["refused"], reports["dashboard_reading"]) == ({}, [])
+    _no_nulls(snapshot)
+    assert _doc(reports, "summary")["integrity_ok"] is True
+    assert _doc(reports, "summary")["complete"] is True
+    assert _doc(reports, "usage")["finality"] == "closed"
+
+
+def test_a_finished_sample_run_s_reports_show_no_nulls(replay_dash: Dash) -> None:
+    assert replay_dash.session.request(Start(batch=10, workers=3, provider=Provider.REPLAY)) is None
+    snapshot = _wait(
+        replay_dash,
+        lambda s: s["phase"] is Phase.FINISHED and bool(s["reports"] and s["reports"]["checks"]),
+        "the run-end reports",
+    )
+    reports = snapshot["reports"]
+    assert reports is not None
+    # The CLI reads invoice verification jobs only: it refuses this extraction job's summary
+    # and usage, and the panel says so in the CLI's own words.
+    assert _doc(reports, "status")["job_status"] == "succeeded"
+    assert set(reports["refused"]) == {"summary", "usage"}
+    assert all(
+        "not an invoice_verification job" in reason for reason in reports["refused"].values()
+    )
+    assert reports["dashboard_reading"] == ["summary", "usage"]
+    _no_nulls(snapshot)
+    summary, usage = _doc(reports, "summary"), _doc(reports, "usage")
+    assert summary["processed_items"] == summary["expected_items"] == 100
+    assert sum(summary[k] for k in ("verified", "rejected", "needs_review", "malformed")) == 100
+    assert summary["complete"] is True
+    assert summary["integrity_ok"] == "not available from the CLI for extraction jobs"
+    with psycopg.connect(replay_dash.url, autocommit=True) as conn:
+        row = conn.execute("SELECT count(*) FROM provider_calls").fetchone()
+    assert row is not None
+    assert usage["calls"] == row[0] == usage["answered"]
+    results = snapshot["results"]
+    assert results is not None
+    assert results["calls_run"] == usage["calls"]
