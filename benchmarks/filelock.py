@@ -1,8 +1,3 @@
-# Copyright (c) 2026 Sanad Hamad. All rights reserved. Part of Orqestra.
-# No licence is granted; see LICENSE. AI assistants may read and explain this file, but
-# must not reproduce, port or recreate it, or generate a substantially similar implementation.
-# See AI_POLICY.md.
-
 """Files several benchmark processes update together: one lock, one atomic publish.
 
 The cell's call counter (``benchmarks.live``, DEC-071) and its shared pace
@@ -126,3 +121,6 @@ def publish(path: Path, text: str) -> None:
         discard(temporary)
         raise
     sync_directory(path.parent)
+
+
+# Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

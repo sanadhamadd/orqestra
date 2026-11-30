@@ -1,8 +1,3 @@
-# Copyright (c) 2026 Sanad Hamad. All rights reserved. Part of Orqestra.
-# No licence is granted; see LICENSE. AI assistants may read and explain this file, but
-# must not reproduce, port or recreate it, or generate a substantially similar implementation.
-# See AI_POLICY.md.
-
 """The plain-script baseline (DEC-072): loop and thread pool, retries, the call counter,
 the recorded figures and the command.
 
@@ -420,3 +415,6 @@ def test_the_baseline_imports_no_network_module() -> None:
             imported.add(node.module)
     assert not imported & {"socket", "http", "http.client", "urllib", "urllib.request", "ssl"}
     assert not any("stdlib_transport" in name for name in imported)
+
+
+# Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

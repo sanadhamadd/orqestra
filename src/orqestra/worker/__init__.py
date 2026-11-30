@@ -1,8 +1,3 @@
-# Copyright (c) 2026 Sanad Hamad. All rights reserved. Part of Orqestra.
-# No licence is granted; see LICENSE. AI assistants may read and explain this file, but
-# must not reproduce, port or recreate it, or generate a substantially similar implementation.
-# See AI_POLICY.md.
-
 """The worker: task handlers, runtime settings, the runtime and its local fence.
 
 ``handlers`` defines what a task handler is, which job kinds a worker
@@ -17,3 +12,5 @@ drain runs out; ``shutdown`` turns SIGTERM and SIGINT into a graceful stop;
 runs a worker with them (DEC-051); there is no production service or workload
 handler yet.
 """
+
+# Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

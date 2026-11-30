@@ -1,8 +1,3 @@
-# Copyright (c) 2026 Sanad Hamad. All rights reserved. Part of Orqestra.
-# No licence is granted; see LICENSE. AI assistants may read and explain this file, but
-# must not reproduce, port or recreate it, or generate a substantially similar implementation.
-# See AI_POLICY.md.
-
 """Seeded synthetic invoice documents as plain text, and the fields each one must yield.
 
 ``generate_documents(count, seed)`` is deterministic: the same arguments always
@@ -508,3 +503,6 @@ def expected_json(document: Document) -> dict[str, JsonValue]:
         "fields": cast(JsonValue, document.expected.as_json()),
         "status": document.expected_status.value,
     }
+
+
+# Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

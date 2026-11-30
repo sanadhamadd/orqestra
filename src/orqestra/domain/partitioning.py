@@ -1,8 +1,3 @@
-# Copyright (c) 2026 Sanad Hamad. All rights reserved. Part of Orqestra.
-# No licence is granted; see LICENSE. AI assistants may read and explain this file, but
-# must not reproduce, port or recreate it, or generate a substantially similar implementation.
-# See AI_POLICY.md.
-
 """Deterministic task partitioning: an ordered list of items into fixed-size batches (DEC-052).
 
 A pure function, no I/O. ``partition`` splits the items, in order and with
@@ -81,3 +76,6 @@ def _check_key_prefix(key_prefix: object) -> None:
     if "\x00" in key_prefix:  # PostgreSQL text cannot hold NUL
         msg = "key_prefix must not contain a NUL character"
         raise ValueError(msg)
+
+
+# Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

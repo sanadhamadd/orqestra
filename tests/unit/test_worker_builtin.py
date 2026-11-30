@@ -1,8 +1,3 @@
-# Copyright (c) 2026 Sanad Hamad. All rights reserved. Part of Orqestra.
-# No licence is granted; see LICENSE. AI assistants may read and explain this file, but
-# must not reproduce, port or recreate it, or generate a substantially similar implementation.
-# See AI_POLICY.md.
-
 """The built-in diagnostic handlers (DEC-051), through the real outcome boundary."""
 
 import math
@@ -136,3 +131,6 @@ def test_the_built_in_handlers_form_a_valid_registry_bounded_by_the_settings() -
     assert isinstance(outcome, AttemptFailed)
     assert outcome.kind is FailureKind.PERMANENT
     assert all(kind.startswith(builtin.DIAGNOSTIC_PREFIX) for kind in builtin.KINDS)
+
+
+# Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.
