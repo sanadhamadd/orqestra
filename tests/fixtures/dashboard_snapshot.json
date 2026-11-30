@@ -456,7 +456,9 @@
       "bound": 640
     },
     "checks": [],
-    "refreshed_at": "2026-11-29T10:00:28.500000+00:00"
+    "refreshed_at": "2026-11-29T10:00:28.500000+00:00",
+    "refused": {},
+    "dashboard_reading": []
   },
   "actions": {
     "start": {

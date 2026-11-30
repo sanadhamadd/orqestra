@@ -850,6 +850,7 @@ class ReportRequest:
     prepared: DemoTasks | None  # the mix's oracle; None for a sample run
     tasks: int
     cap: int  # the calls an attempt may make
+    items: int  # the invoices or documents the job holds
     expected_calls: Mapping[int, int]
     drills: tuple[tuple[str, Drill], ...]  # (label, drill), the run's drills that fired
     fleet: DrillFleet
@@ -877,17 +878,92 @@ def read_reports(request: ReportRequest) -> Reports:
         ["job", "usage", job, "--max-provider-calls-per-attempt", str(request.cap)], "usage"
     )
     checks: list[OracleCheck] = []
+    shown: dict[str, dict[str, Any] | None] = {}
+    refused: dict[str, str] = {}
+    for name, result, keys in (
+        ("status", status, STATUS_KEYS),
+        ("summary", summary, SUMMARY_KEYS),
+        ("usage", usage, USAGE_KEYS),
+    ):
+        reason = cli_refusal(result)
+        if reason is None:
+            shown[name] = _cli_condensed(result, keys)
+        else:
+            refused[name], shown[name] = reason, None
+    reading: list[str] = []
     with read_only_connection(request.url) as conn:
         refreshed = _scalar(conn, _READ_NOW)
         if request.with_checks:
             checks = _oracle_checks(conn, request, status, summary, usage)
+        if request.prepared is None:  # an extraction job: the CLI reads invoice jobs only
+            own = extraction_reading(conn, request.job_id, request.items)
+            for name in ("summary", "usage"):
+                if name in refused:
+                    shown[name] = own[name]
+                    reading.append(name)
     return {
-        "status": _cli_condensed(status, STATUS_KEYS),
-        "summary": _cli_condensed(summary, SUMMARY_KEYS),
-        "usage": _cli_condensed(usage, USAGE_KEYS),
+        "status": shown["status"],
+        "summary": shown["summary"],
+        "usage": shown["usage"],
         "checks": checks,
         "refreshed_at": refreshed.isoformat(),
+        "refused": refused,
+        "dashboard_reading": reading,
     }
+
+
+# What an extraction job's reading says where only the CLI could say it.
+NOT_FROM_CLI = "not available from the CLI for extraction jobs"
+
+
+def cli_refusal(result: CliResult) -> str | None:
+    """The CLI's own message when a command refused (exit not 0, or not ``status: ok``)."""
+    if result.returncode == 0 and result.document.get("status") == "ok":
+        return None
+    error = result.document.get("error")
+    return str(error) if error else f"the command failed (exit {result.returncode})"
+
+
+def extraction_reading(
+    conn: Conn, job_id: uuid.UUID, expected_items: int
+) -> dict[str, dict[str, Any]]:
+    """An extraction job's summary and usage, read by the dashboard from the run's rows: the
+    item results of its succeeded tasks, its tasks' states and its usage ledger. The CLI's
+    ``job summary`` and ``job usage`` read invoice verification jobs only (DEC kinds), so
+    what only they could say (integrity, finality, the budget verdict) is ``NOT_FROM_CLI``."""
+    items: list[Mapping[str, Any]] = []
+    for (result,) in conn.execute(_READ_ITEMS, (job_id,)):
+        items.extend(_item_results(result))
+    statuses = [str(item.get("status")) for item in items]
+    calls = [CallRow(*row) for row in conn.execute(_READ_CALLS, (job_id,))]
+    answered = {call.item_index for call in calls if call.outcome == "answered"}
+    states = [str(state) for _, state, _ in conn.execute(_READ_TASKS, (job_id,))]
+    return {
+        "summary": {
+            "verified": statuses.count("verified"),
+            "rejected": statuses.count("rejected"),
+            "needs_review": statuses.count("needs_review"),
+            "malformed": sum(1 for s in statuses if s not in KNOWN_ITEM_STATUSES),
+            "provider_assisted_items": sum(1 for item in items if item.get("index") in answered),
+            "processed_items": len(items),
+            "expected_items": expected_items,
+            "complete": bool(states)
+            and all(state == "succeeded" for state in states)
+            and len(items) == expected_items,
+            "integrity_ok": NOT_FROM_CLI,
+        },
+        "usage": {
+            "finality": NOT_FROM_CLI,
+            "calls": len(calls),
+            "answered": sum(1 for call in calls if call.outcome == "answered"),
+            "failed": sum(1 for call in calls if call.outcome == "failed"),
+            "unresolved": sum(1 for call in calls if call.outcome is None),
+            "budget": NOT_FROM_CLI,
+        },
+    }
+
+
+KNOWN_ITEM_STATUSES = frozenset({"verified", "rejected", "needs_review"})
 
 
 def _oracle_checks(
@@ -2007,6 +2083,7 @@ class Session:
                 run.prepared,
                 len(run.keys),
                 run.cap,
+                run.invoices,
                 run.expected_calls,
                 fired,
                 run.fleet,

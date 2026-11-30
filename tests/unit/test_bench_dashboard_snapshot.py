@@ -359,3 +359,34 @@ def test_a_replay_line_may_say_how_its_costs_are_shown() -> None:
         "no live calls are made; costs are estimated from tokens at a vendor's published prices."
     )
     validate_snapshot(snapshot)
+
+
+# --- the Reports panel never shows a null (G1) ---------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("change", "problem"),
+    [
+        (lambda r: r["summary"].update(verified=None), "never shown as null"),
+        (lambda r: r.update(refused={"summary": "refused"}), "no figures of its own"),
+        (lambda r: r.update(dashboard_reading=["usage"]), "only a refused document"),
+        (lambda r: r.update(refused={"reports": "x"}), "names only"),
+    ],
+)
+def test_a_report_is_the_cli_s_its_refusal_or_the_dashboard_s_reading(
+    change: Any, problem: str
+) -> None:
+    snapshot = copy.deepcopy(fixture())
+    change(snapshot["reports"])
+    with pytest.raises(ValueError, match=problem):
+        validate_snapshot(snapshot)
+
+
+def test_a_refused_report_with_the_dashboard_s_reading_is_valid() -> None:
+    snapshot = copy.deepcopy(fixture())
+    snapshot["reports"].update(
+        refused={"summary": "job x is not an invoice_verification job", "usage": "the same"},
+        dashboard_reading=["summary"],
+        usage=None,
+    )
+    validate_snapshot(snapshot)

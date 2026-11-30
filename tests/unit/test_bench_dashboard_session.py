@@ -289,6 +289,8 @@ def _reports(world: World) -> Callable[[ReportRequest], Reports]:
             "usage": None,
             "checks": checks,
             "refreshed_at": NOW.isoformat(),
+            "refused": {},
+            "dashboard_reading": [],
         }
 
     return read
@@ -983,3 +985,23 @@ def test_close_waits_for_a_reports_run_before_it_returns(tmp_path: Path) -> None
     closing.join(10.0)
     assert not closing.is_alive()
     assert world.log.index("reports.end") < len(world.log)
+
+
+@pytest.mark.parametrize(
+    ("code", "document", "reason"),
+    [
+        (0, {"status": "ok", "verified": 1}, None),
+        (
+            1,
+            {"status": "error", "error": "job j is not an invoice_verification job"},
+            "job j is not an invoice_verification job",
+        ),
+        (1, {}, "the command failed (exit 1)"),
+        (0, {"status": "error", "error": "refused"}, "refused"),
+    ],
+)
+def test_a_cli_refusal_is_read_from_its_exit_and_its_own_message(
+    tmp_path: Path, code: int, document: dict[str, Any], reason: str | None
+) -> None:
+    result = CliResult(code, document, tmp_path / "x.log")
+    assert session_module.cli_refusal(result) == reason
