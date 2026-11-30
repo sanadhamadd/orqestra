@@ -9,7 +9,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-UV_VERSION=0.8.24  # .devcontainer/uv-requirements.txt and CI's setup-uv pin the same version
+UV_VERSION=0.13.10  # .devcontainer/uv-requirements.txt and CI's setup-uv pin the same version
 
 echo "== uv ${UV_VERSION}, hash-pinned"
 python3 -m pip install --user --disable-pip-version-check --require-hashes --only-binary=:all: \
