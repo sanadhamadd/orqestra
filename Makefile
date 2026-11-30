@@ -23,6 +23,13 @@ DASHBOARD_PORT ?= 8765
 # terminals' PATH (remoteEnv) but not on its lifecycle commands', and postStartCommand runs
 # make dashboard-bg as one of those.
 DASHBOARD_UV := $(shell command -v uv 2>/dev/null || echo "$(HOME)/.local/bin/uv")
+# dashboard-bg's server runs in a session of its own, so it outlives the shell that started
+# it: a Codespace ends postStartCommand by killing its whole process group a few
+# milliseconds after the command returns, and nohup ... & does not leave that group. The
+# launcher forks; the child calls setsid(2) and says so through a pipe, then becomes the
+# server; the launcher returns only once it has heard that, so nothing is left to kill.
+# Perl, because it is on every Debian image and on macOS, which has no setsid command.
+DASHBOARD_DETACH := perl -MPOSIX -e 'pipe(my $$r, my $$w) or die "pipe: $$!\n"; defined(my $$pid = fork) or die "fork: $$!\n"; if (!$$pid) { close $$r; defined POSIX::setsid() or die "setsid: $$!\n"; syswrite $$w, "1"; close $$w; exec @ARGV or die "exec: $$!\n" } close $$w; sysread($$r, my $$ok, 1) or die "the dashboard did not detach\n"'
 
 sync:
 	uv sync --frozen
@@ -86,8 +93,8 @@ dashboard: require-bench-db
 
 dashboard-bg: require-bench-db
 	@mkdir -p build/dashboard
-	@nohup "$(DASHBOARD_UV)" run python -m benchmarks.dashboard --port $(DASHBOARD_PORT) \
-		>> build/dashboard/server.log 2>&1 < /dev/null &
+	@$(DASHBOARD_DETACH) nohup "$(DASHBOARD_UV)" run python -m benchmarks.dashboard --port $(DASHBOARD_PORT) \
+		>> build/dashboard/server.log 2>&1 < /dev/null
 	@echo "dashboard starting on http://127.0.0.1:$(DASHBOARD_PORT)/ (log: build/dashboard/server.log)"
 
 # Start the dashboard as a Codespace does, check it over HTTP, then stop it (no suite lane:
