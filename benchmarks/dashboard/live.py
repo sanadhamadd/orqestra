@@ -359,8 +359,13 @@ def _read_all(
         charged = _charged(reported, report.input_tokens, report.output_tokens, price)
         if charged is None:
             msg = (
-                f"{document_id(document)}: the reply reported no cost and the model has no "
-                "published price, so the cap cannot hold"
+                f"{document_id(document)}: the reply reported no cost and "
+                + (
+                    "the model has no published price"
+                    if price is None
+                    else "the reply has no token counts"
+                )
+                + ", so the cap cannot hold"
             )
             raise _Stop(msg)
         cost = Decimal(0) if reported is None else reported  # the provider's own, as recorded
@@ -403,10 +408,11 @@ def _charged(
 ) -> Decimal | None:
     """What a call counts against the cost cap: the provider's cost when it reported one
     above 0; otherwise, as on a BYOK account that reports 0, its tokens at the published
-    ``price``; None when neither is known (the run then stops, fail closed)."""
+    ``price``; None when that cannot be known: no price, or a reply without its token counts,
+    which would otherwise count as $0 (the run then stops, fail closed)."""
     if reported is not None and reported > 0:
         return reported
-    if price is not None:
+    if price is not None and input_tokens is not None and output_tokens is not None:
         return price.of(input_tokens, output_tokens)
     return None
 

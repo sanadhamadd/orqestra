@@ -633,3 +633,25 @@ def test_the_worst_case_bounds_what_a_call_can_cost() -> None:
     request_bytes = len(document.encode("utf-8")) + len(EXTRACT_SYSTEM_PROMPT.encode("utf-8"))
     assert worst >= price.of(request_bytes, EXTRACT_MAX_TOKENS)
     assert worst < Decimal("0.05")  # about two cents for a sample invoice on the dearer model
+
+
+class Uncounted(Scripted):
+    """A canned model whose replies report a cost of 0 and no token counts at all."""
+
+    def post(
+        self, *, path: str, headers: Mapping[str, str], body: bytes, deadline: Deadline
+    ) -> HttpExchange:
+        exchange = super().post(path=path, headers=headers, body=body, deadline=deadline)
+        answer = json.loads(exchange.read(10**7, deadline))
+        answer["usage"] = {"cost": 0}
+        return CannedExchange(json.dumps(answer).encode("utf-8"))
+
+
+def test_a_reply_without_its_token_counts_stops_the_recording(tmp_path: Path) -> None:
+    # With a price but no token counts, the estimate would be $0 and the cap would not hold.
+    transport = Uncounted(cost="0")
+    code, lines = _record(tmp_path, transport, prices={READER: CHEAP, HARD_READER: CHEAP})
+    assert code == 1
+    assert "token counts" in lines[0]["stopped"]
+    assert transport.requests == 1
+    assert not recording_path(READER, tmp_path).exists()

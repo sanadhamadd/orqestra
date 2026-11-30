@@ -1201,7 +1201,7 @@ class Session:
             live = self._models_refusal
         elif not live_available(self._parts.environ):
             live = (
-                "no OpenRouter key is set in this Codespace: add your own as your own "
+                "no OpenRouter key is set in this Codespace: add your own key as a "
                 f"user-level Codespaces secret named {API_KEY_ENV}, never a repository one"
             )
         elif run_allowance(read_session_calls(self._calls_path)) == 0:
