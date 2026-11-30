@@ -25,13 +25,49 @@ for word. Timings are "this machine, this run", not benchmark results.
 
   ```sh
   python -m http.server --bind 127.0.0.1 --directory . 8000
-  # http://127.0.0.1:8000/benchmarks/dashboard/static/index.html?fixture=double
-  # http://127.0.0.1:8000/benchmarks/dashboard/static/index.html?fixture=live
+  # http://127.0.0.1:8000/benchmarks/dashboard/static/index.html?fixture=idle      (step 1)
+  # http://127.0.0.1:8000/benchmarks/dashboard/static/index.html?fixture=live      (step 2)
+  # http://127.0.0.1:8000/benchmarks/dashboard/static/index.html?fixture=double    (step 3)
+  # http://127.0.0.1:8000/benchmarks/dashboard/static/index.html?fixture=finished  (step 4)
   # add &doc=sample-018 to open one sample document
   # add &load=1 to press Load sample data, and &providers=none, replay or all for which options are available
   ```
 
-## The panels
+## The guided tour
+
+The page walks a visitor through one story in four steps: send in a company's invoices, break things while they are
+processed, and see that nothing is lost. A header across the top (1 Start, 2 Watch, 3 Break it, 4 Result) shows where
+you are, and each step has one obvious next action. The step is read from the snapshot itself (its phase, and whether
+this run's events include a break yet), so the page never decides on its own what happened.
+
+1. **Start.** One button, **Start the demo**, runs the server's default provider: the recorded answers on the
+   fictional company's 100 invoices once the recordings are committed, otherwise the offline double on synthetic
+   invoices. The line under the button says which.
+2. **Watch.** The guide card says how many invoices are being read by how many workers, with a progress bar, and the
+   live workers and batches appear below it. As soon as a worker is running, **Try to break it now** offers the three
+   breaks, so even a short run leaves time to act.
+3. **Break it.** Three cards, each with one plain sentence on what will happen: **Kill a worker** (like pulling the
+   plug), **Freeze a worker** (like a laptop that hangs) and **Cut the database** (like losing Wi-Fi for 5 s). A button
+   the server won't allow right now is greyed out with its reason. Each card is marked done once its break has
+   happened.
+4. **Result.** A card with the invoices read exactly right, and **0 lost** and **0 duplicated** only when the engine's
+   own checks passed; a failed check says so and points to the full reports. The checks are listed as ticks, with the
+   cost as the ledger records it. **Run it again** resets and starts a new run. If the run ended before anything was
+   broken, the card says so and the button reads **Run it again and break something**.
+
+**The narrator.** A line under the guide card puts the newest event into plain words, for example "Worker 3 is gone.
+In about 6 s its lease runs out and another worker picks up its invoices. Watch for the tile marked ↻." The freeze's
+endings are always the session's own measured sentence (below), never a prediction.
+
+**Plain words.** The engine's terms (worker, lease, generation, fenced) are explained in "Words on this page" and on
+hover, and the batches' legend reads waiting, being read, done, and handed back after a crash. The one-line summary at
+the top opens **How this works**, which holds the full honesty line, word for word, as the server sends it.
+
+Everything else is still there, folded away: **Advanced** holds the job's size, the provider choice, Start, Add worker,
+Stop, Reset, the PostgreSQL panel and the event log; **See the full reports** holds the reports; and **The company's
+invoices** and **Router preview** open below the tour.
+
+## Under Advanced and the folded sections
 
 **Run.** The job's size: invoices, batch size and the number of workers to start, within the limits the server
 enforces (at most 200 tasks, so the grid shows every one). The buttons are enabled only when the action is possible

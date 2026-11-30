@@ -6,7 +6,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
   <!-- The dashboard server writes its per-process token here; the page sends it with every action. -->
   <meta name="orqestra-token" content="">
-  <title>Orqestra, live</title>
+  <title>Orqestra, live demo</title>
   <link rel="stylesheet" href="dashboard.css">
   <script type="module" src="dashboard.js"></script>
 </head>
@@ -14,107 +14,190 @@
   <header class="masthead">
     <div class="masthead__title">
       <span class="masthead__mark" aria-hidden="true"></span>
-      <h1>Orqestra, live</h1>
+      <h1>Orqestra, live demo</h1>
       <span id="provider" class="mode provider--double">offline double</span>
       <span id="fixture-label" class="mode mode--fixture" hidden>fixture</span>
     </div>
-    <p id="honesty" class="honesty">Real engine, real PostgreSQL, real worker processes. Provider: an offline double, no model is called. Slowed for visibility: each invoice waits 0.2 s inside the handler.</p>
-    <p id="live-hint" class="hint" hidden>To run with a real model, add your own key as a user-level Codespaces secret named ORQESTRA_OPENROUTER_API_KEY, never a repository one (docs/dashboard.md). The page never asks for it.</p>
+    <details id="how" class="how">
+      <summary><span id="honesty-short" class="masthead__short">Real engine, real PostgreSQL, real worker processes</span> · <span class="how__open">How this works</span></summary>
+      <p id="honesty" class="honesty">Real engine, real PostgreSQL, real worker processes. Provider: an offline double, no model is called. Slowed for visibility: each invoice waits 0.2 s inside the handler.</p>
+      <p>Orqestra spreads work across several worker processes that share a queue of tasks in PostgreSQL. Each worker claims a batch, holds a lease on it while it works, and records each result in the database. If a worker dies or hangs, its lease runs out and another worker takes the batch over; every write is checked against who holds the batch now, so a stale worker can't overwrite anything.</p>
+      <p id="live-hint" class="hint" hidden>To run with a real model, add your own key as a user-level Codespaces secret named ORQESTRA_OPENROUTER_API_KEY, never a repository one (docs/dashboard.md). The page never asks for it.</p>
+    </details>
     <p id="connection" class="hint" role="status"></p>
   </header>
 
+  <ol id="steps" class="steps" aria-label="Where you are in the demo">
+    <li class="step" data-step="1"><span class="step__n">1</span><span>Start</span></li>
+    <li class="step" data-step="2"><span class="step__n">2</span><span>Watch</span></li>
+    <li class="step" data-step="3"><span class="step__n">3</span><span>Break it</span></li>
+    <li class="step" data-step="4"><span class="step__n">4</span><span>Result</span></li>
+  </ol>
+
   <main>
-    <div class="layout">
-      <aside class="side">
-        <section class="panel controls" aria-labelledby="controls-title">
-          <h2 id="controls-title">Run</h2>
-          <div class="controls__form">
-            <label class="field">
-              <span class="field__name">Invoices</span>
-              <input id="invoices" type="number" inputmode="numeric" step="1">
-              <input id="invoices-range" type="range" step="50" aria-label="Invoices">
-            </label>
-            <label class="field">
-              <span class="field__name">Batch</span>
-              <input id="batch" type="number" inputmode="numeric" step="1">
-              <input id="batch-range" type="range" step="5" aria-label="Batch">
-            </label>
-            <label class="field">
-              <span class="field__name">Workers</span>
-              <input id="workers" type="number" inputmode="numeric" step="1">
-              <input id="workers-range" type="range" step="1" aria-label="Workers">
-            </label>
-            <p id="tasks-hint" class="field__hint num"></p>
-          </div>
-          <div class="controls__buttons">
-            <div class="action"><button type="button" id="action-start" data-action="start">Start</button><span class="action__reason" id="reason-start"></span></div>
-            <div class="action"><button type="button" id="action-kill" data-action="kill">Kill a worker</button><span class="action__reason" id="reason-kill"></span></div>
-            <div class="action"><button type="button" id="action-freeze" data-action="freeze">Freeze a worker</button><span class="action__reason" id="reason-freeze"></span></div>
-            <div class="action"><button type="button" id="action-cut_database" data-action="cut_database">Cut the database</button><span class="action__reason" id="reason-cut_database"></span></div>
-            <div class="action"><button type="button" id="action-add_worker" data-action="add_worker">Add worker</button><span class="action__reason" id="reason-add_worker"></span></div>
-            <div class="action"><button type="button" id="action-stop" data-action="stop">Stop</button><span class="action__reason" id="reason-stop"></span></div>
-            <div class="action"><button type="button" id="action-reset" data-action="reset">Reset</button><span class="action__reason" id="reason-reset"></span></div>
-            <div class="action"><button type="button" id="action-reports" data-action="reports">Read the reports</button><span class="action__reason" id="reason-reports"></span></div>
-            <div class="action action--wide"><button type="button" id="load-sample">Load sample data</button><span class="action__reason" id="reason-load-sample"></span></div>
-          </div>
-          <p id="action-error" class="hint" role="alert"></p>
+    <div class="guided">
+      <div class="guided__main">
+        <!-- Step 1: start -->
+        <section id="guide-start" class="guide" aria-labelledby="guide-start-title">
+          <p class="guide__kicker">Step 1 of 4</p>
+          <h2 id="guide-start-title">Process a company's invoices, then try to break it</h2>
+          <p class="guide__say">Orqestra spreads work across several worker processes that share a queue in PostgreSQL. You'll send in a batch of invoices, watch them being read, then pull the plug on a worker and see that nothing is lost.</p>
+          <p id="guide-start-failed" class="guide__warning" hidden></p>
+          <button type="button" id="guide-start-button" class="primary">Start the demo</button>
+          <p id="guide-start-promise" class="guide__under"></p>
+          <p id="guide-start-error" class="guide__under guide__error" role="alert"></p>
         </section>
 
-        <section class="panel database" aria-labelledby="database-title">
-          <h2 id="database-title">PostgreSQL</h2>
-          <dl class="facts">
-            <dt>Run</dt><dd id="run" class="num">no run yet</dd>
-            <dt>Phase</dt><dd><span id="phase" class="badge phase--idle">idle</span></dd>
-            <dt>Job</dt><dd id="job-status">—</dd>
-            <dt>Invoices</dt><dd id="job-invoices" class="num">—</dd>
-            <dt>Tasks</dt><dd id="job-tasks" class="num">—</dd>
-            <dt>Database clock</dt><dd id="db-now" class="num">—</dd>
-          </dl>
-          <h3>Tasks by state</h3>
-          <dl id="counts" class="facts facts--counts"></dl>
-          <h3>Provider ledger</h3>
-          <dl class="facts">
-            <dt>Call intents</dt><dd id="ledger-intents" class="num">0</dd>
-            <dt>Call results</dt><dd id="ledger-results" class="num">0</dd>
-          </dl>
-        </section>
-      </aside>
-      <div class="stage">
-        <section class="panel workers" aria-labelledby="workers-title">
-          <h2 id="workers-title">Workers</h2>
-          <div id="cards" class="cards"></div>
+        <!-- Steps 2 and 3: watch, then break it -->
+        <section id="guide-run" class="guide" aria-labelledby="guide-run-title" hidden>
+          <p id="guide-run-kicker" class="guide__kicker">Step 2 of 4</p>
+          <h2 id="guide-run-title">The invoices are being read</h2>
+          <p id="guide-run-say" class="guide__say">Each worker takes a batch from the queue, reads it, and records each answer in PostgreSQL.</p>
+          <div class="progress">
+            <div class="progress__bar"><span id="guide-progress-fill" class="progress__fill"></span></div>
+            <p class="progress__label"><span id="guide-progress" class="num"></span><span id="guide-workers"></span></p>
+          </div>
+          <div id="guide-breaks" class="breaks-block" hidden>
+            <h3 id="guide-breaks-title">Try to break it now</h3>
+            <div class="breaks">
+              <div class="break" id="break-kill">
+                <span class="break__done" id="break-kill-done" hidden>done</span>
+                <h4>Kill a worker</h4>
+                <p>Like pulling the plug. Its unfinished work is taken over by another worker.</p>
+                <button type="button" id="guide-kill" class="secondary" data-action="kill">Kill a worker</button>
+                <span class="action__reason" id="guide-reason-kill"></span>
+              </div>
+              <div class="break" id="break-freeze">
+                <span class="break__done" id="break-freeze-done" hidden>done</span>
+                <h4>Freeze a worker</h4>
+                <p>Like a laptop that hangs. When it wakes up, its stale result is refused.</p>
+                <button type="button" id="guide-freeze" class="secondary" data-action="freeze">Freeze a worker</button>
+                <span class="action__reason" id="guide-reason-freeze"></span>
+              </div>
+              <div class="break" id="break-cut_database">
+                <span class="break__done" id="break-cut_database-done" hidden>done</span>
+                <h4>Cut the database</h4>
+                <p>Like losing Wi-Fi for 5 s. Everyone waits, then carries on.</p>
+                <button type="button" id="guide-cut_database" class="secondary" data-action="cut_database">Cut the database</button>
+                <span class="action__reason" id="guide-reason-cut_database"></span>
+              </div>
+            </div>
+          </div>
         </section>
 
-        <div class="board">
-          <section class="panel tasks" aria-labelledby="tasks-title">
-            <h2 id="tasks-title">Tasks</h2>
-            <p class="legend">
-              <span class="legend__item"><span class="tile tile--queued" aria-hidden="true"></span>queued</span>
-              <span class="legend__item"><span class="tile tile--running" aria-hidden="true"></span>running</span>
-              <span class="legend__item"><span class="tile tile--requeued" aria-hidden="true">↻</span>requeued</span>
-              <span class="legend__item"><span class="tile tile--succeeded" aria-hidden="true"></span>succeeded</span>
-              <span class="legend__item"><span class="tile tile--failed" aria-hidden="true"></span>failed</span>
-              <span class="legend__item"><span class="tile tile--cancelled" aria-hidden="true">×</span>cancelled</span>
-            </p>
-            <ol id="tiles" class="tiles" aria-label="Tasks, in order"></ol>
-            <p class="legend__note">The small number on each tile is its generation: it rises each time the task is claimed again.</p>
+        <!-- Step 4: the result -->
+        <section id="guide-result" class="guide" aria-labelledby="guide-result-title" hidden>
+          <p class="guide__kicker">Step 4 of 4</p>
+          <h2 id="guide-result-title">Checking the results…</h2>
+          <p id="guide-result-unbroken" class="guide__say" hidden>You didn't break anything this time. Run it again, and try one of the three breaks while the workers are running.</p>
+          <div class="outcome">
+            <div class="outcome__figure"><span id="outcome-exact" class="outcome__big num">…</span><span id="outcome-exact-label">read exactly right</span></div>
+            <div class="outcome__figure"><span id="outcome-lost" class="outcome__big num">…</span><span id="outcome-lost-label">lost</span></div>
+            <div class="outcome__figure"><span id="outcome-duplicated" class="outcome__big num">…</span><span id="outcome-duplicated-label">duplicated</span></div>
+          </div>
+          <ul id="outcome-checks" class="outcome__checks"></ul>
+          <p id="outcome-cost" class="guide__under"></p>
+          <div class="guide__actions">
+            <button type="button" id="guide-again" class="primary">Run it again</button>
+            <span id="guide-again-error" class="guide__under guide__error" role="alert"></span>
+          </div>
+          <details id="reports-details" class="more">
+            <summary>See the full reports</summary>
+            <section id="reports" class="panel reports" aria-labelledby="reports-title" hidden>
+              <h2 id="reports-title">Reports</h2>
+              <p class="hint">The real <code>orqestra job status</code>, <code>job summary</code> and <code>job usage</code> output, checked against the generated invoices' known outcome.</p>
+              <div id="report-blocks" class="report-blocks"></div>
+              <ul id="checks" class="checks"></ul>
+              <details class="raw">
+                <summary>Show JSON</summary>
+                <pre id="reports-json" class="num"></pre>
+              </details>
+            </section>
+          </details>
+        </section>
+
+        <!-- What is happening now, in plain words -->
+        <p id="narrator" class="narrator" aria-live="polite" hidden><span id="narrator-when" class="narrator__when"></span><span id="narrator-text"></span></p>
+
+        <!-- The live view: the workers and the tasks -->
+        <div id="live" class="live" hidden>
+          <section class="panel workers" aria-labelledby="workers-title">
+            <h2 id="workers-title">Workers</h2>
+            <div id="cards" class="cards"></div>
           </section>
-
-          <section class="panel events" aria-labelledby="events-title">
-            <h2 id="events-title">Events</h2>
-            <ol id="events" class="event-log" aria-live="polite"></ol>
+          <section class="panel tasks" aria-labelledby="tasks-title">
+            <h2 id="tasks-title">Batches of invoices</h2>
+            <p class="legend">
+              <span class="legend__item" title="Waiting in the queue for a worker"><span class="tile tile--queued" aria-hidden="true"></span>waiting</span>
+              <span class="legend__item" title="A worker holds it now"><span class="tile tile--running" aria-hidden="true"></span>being read</span>
+              <span class="legend__item" title="Requeued: its worker crashed or hung, so the database handed it back to the queue"><span class="tile tile--requeued" aria-hidden="true">↻</span>handed back after a crash</span>
+              <span class="legend__item" title="Every invoice in the batch has its result"><span class="tile tile--succeeded" aria-hidden="true"></span>done</span>
+              <span class="legend__item" title="The batch failed for good"><span class="tile tile--failed" aria-hidden="true"></span>failed</span>
+              <span class="legend__item" title="The batch was cancelled"><span class="tile tile--cancelled" aria-hidden="true">×</span>cancelled</span>
+            </p>
+            <ol id="tiles" class="tiles" aria-label="Batches, in order"></ol>
+            <p class="legend__note">The small number on each tile is its <span class="term" title="Generation: how many times the batch has been claimed. Every write is checked against it, so a worker that lost the batch can't change it.">generation</span>: it rises each time the batch is claimed again.</p>
           </section>
         </div>
+      </div>
 
-        <section id="sample" class="panel sample" aria-labelledby="sample-title" hidden>
-          <h2 id="sample-title">The sample company</h2>
-          <p id="sample-notice" class="notice"></p>
-          <div class="sample__head">
-            <article id="company" class="company"></article>
-            <p id="results-line" class="results-line num" hidden></p>
-          </div>
+      <aside class="guided__side">
+        <section id="guide-company" class="panel company-card" aria-labelledby="guide-company-title" hidden>
+          <h2 id="guide-company-title">The company</h2>
+          <p id="guide-company-notice" class="notice"></p>
+          <p><strong id="guide-company-name"></strong></p>
+          <p id="guide-company-description"></p>
+          <p><a href="#sample-details" id="guide-company-link">Look at the invoices</a></p>
+        </section>
+
+        <section class="panel glossary" aria-labelledby="glossary-title">
+          <h2 id="glossary-title">Words on this page</h2>
+          <dl class="glossary__list">
+            <dt class="term" title="A program that takes batches of invoices from the queue and reads them">worker</dt><dd>a separate process that reads invoices</dd>
+            <dt class="term" title="How long a worker may hold a batch without checking in">lease</dt><dd>a worker's time-limited hold on a batch; it renews it while it works</dd>
+            <dt class="term" title="How many times a batch has been claimed">generation</dt><dd>rises each time a batch is claimed again; stale writes are refused</dd>
+            <dt class="term" title="A worker that lost its batch and stopped itself before writing">fenced</dt><dd>a worker that stopped itself because its batch was no longer its own</dd>
+          </dl>
+        </section>
+
+        <details id="advanced" class="advanced">
+          <summary>Advanced</summary>
+          <section class="panel controls" aria-labelledby="controls-title">
+            <h2 id="controls-title">Run</h2>
+            <div class="controls__form">
+              <label class="field">
+                <span class="field__name">Invoices</span>
+                <input id="invoices" type="number" inputmode="numeric" step="1">
+                <input id="invoices-range" type="range" step="50" aria-label="Invoices">
+              </label>
+              <label class="field">
+                <span class="field__name">Batch</span>
+                <input id="batch" type="number" inputmode="numeric" step="1">
+                <input id="batch-range" type="range" step="5" aria-label="Batch">
+              </label>
+              <label class="field">
+                <span class="field__name">Workers</span>
+                <input id="workers" type="number" inputmode="numeric" step="1">
+                <input id="workers-range" type="range" step="1" aria-label="Workers">
+              </label>
+              <p id="tasks-hint" class="field__hint num"></p>
+            </div>
+            <div class="controls__buttons">
+              <div class="action"><button type="button" id="action-start" data-action="start">Start</button><span class="action__reason" id="reason-start"></span></div>
+              <div class="action"><button type="button" id="action-kill" data-action="kill">Kill a worker</button><span class="action__reason" id="reason-kill"></span></div>
+              <div class="action"><button type="button" id="action-freeze" data-action="freeze">Freeze a worker</button><span class="action__reason" id="reason-freeze"></span></div>
+              <div class="action"><button type="button" id="action-cut_database" data-action="cut_database">Cut the database</button><span class="action__reason" id="reason-cut_database"></span></div>
+              <div class="action"><button type="button" id="action-add_worker" data-action="add_worker">Add worker</button><span class="action__reason" id="reason-add_worker"></span></div>
+              <div class="action"><button type="button" id="action-stop" data-action="stop">Stop</button><span class="action__reason" id="reason-stop"></span></div>
+              <div class="action"><button type="button" id="action-reset" data-action="reset">Reset</button><span class="action__reason" id="reason-reset"></span></div>
+              <div class="action"><button type="button" id="action-reports" data-action="reports">Read the reports</button><span class="action__reason" id="reason-reports"></span></div>
+              <div class="action action--wide"><button type="button" id="load-sample">Load sample data</button><span class="action__reason" id="reason-load-sample"></span></div>
+            </div>
+            <p id="action-error" class="hint" role="alert"></p>
+          </section>
+
           <div id="sample-run" class="sample-run" hidden>
-            <h3>Run the sample</h3>
+            <h3>Who reads the invoices</h3>
             <fieldset class="choice">
               <legend>Who reads the documents</legend>
               <label class="choice__option">
@@ -139,34 +222,61 @@
             <p id="sample-run-none" class="hint"></p>
             <div class="action"><button type="button" id="sample-run-button">Run</button><span class="action__reason" id="sample-run-error" role="alert"></span></div>
           </div>
-          <div id="gallery" class="kinds"></div>
-        </section>
 
-        <section id="router" class="panel router" aria-labelledby="router-title" hidden>
-          <h2 id="router-title">Router preview</h2>
-          <p class="router__label">Simulation of a planned feature</p>
-          <p class="router__what">Orqestra has no model router. This is what one would have done, worked out from recorded answers; no model is called.</p>
-          <p id="router-note" class="notice"></p>
-          <p id="router-reason" class="hint"></p>
-          <div id="router-runs" class="router__runs"></div>
-          <p id="router-rule" class="hint"></p>
-          <div id="router-hard"></div>
-          <p id="router-source" class="hint num"></p>
-        </section>
+          <section class="panel database" aria-labelledby="database-title">
+            <h2 id="database-title">PostgreSQL</h2>
+            <dl class="facts">
+              <dt>Run</dt><dd id="run" class="num">no run yet</dd>
+              <dt>Phase</dt><dd><span id="phase" class="badge phase--idle">idle</span></dd>
+              <dt>Job</dt><dd id="job-status">—</dd>
+              <dt>Invoices</dt><dd id="job-invoices" class="num">—</dd>
+              <dt>Tasks</dt><dd id="job-tasks" class="num">—</dd>
+              <dt>Database clock</dt><dd id="db-now" class="num">—</dd>
+            </dl>
+            <h3>Tasks by state</h3>
+            <dl id="counts" class="facts facts--counts"></dl>
+            <h3>Provider ledger</h3>
+            <dl class="facts">
+              <dt>Call intents</dt><dd id="ledger-intents" class="num">0</dd>
+              <dt>Call results</dt><dd id="ledger-results" class="num">0</dd>
+            </dl>
+          </section>
 
-        <section id="reports" class="panel reports" aria-labelledby="reports-title" hidden>
-          <h2 id="reports-title">Reports</h2>
-          <p class="hint">The real <code>orqestra job status</code>, <code>job summary</code> and <code>job usage</code> output, checked against the generated invoices' known outcome.</p>
-          <div id="report-blocks" class="report-blocks"></div>
-          <ul id="checks" class="checks"></ul>
-          <details class="raw">
-            <summary>Show JSON</summary>
-            <pre id="reports-json" class="num"></pre>
-          </details>
-        </section>
-      </div>
+          <section class="panel events" aria-labelledby="events-title">
+            <h2 id="events-title">Events</h2>
+            <ol id="events" class="event-log" aria-live="off"></ol>
+          </section>
+        </details>
+      </aside>
     </div>
 
+    <details id="sample-details" class="more more--wide">
+      <summary>The company's invoices</summary>
+      <section id="sample" class="panel sample" aria-labelledby="sample-title" hidden>
+        <h2 id="sample-title">The sample company</h2>
+        <p id="sample-notice" class="notice"></p>
+        <div class="sample__head">
+          <article id="company" class="company"></article>
+          <p id="results-line" class="results-line num" hidden></p>
+        </div>
+        <div id="gallery" class="kinds"></div>
+      </section>
+    </details>
+
+    <details id="router-details" class="more more--wide">
+      <summary>Router preview (a planned feature)</summary>
+      <section id="router" class="panel router" aria-labelledby="router-title" hidden>
+        <h2 id="router-title">Router preview</h2>
+        <p class="router__label">Simulation of a planned feature</p>
+        <p class="router__what">Orqestra has no model router. This is what one would have done, worked out from recorded answers; no model is called.</p>
+        <p id="router-note" class="notice"></p>
+        <p id="router-reason" class="hint"></p>
+        <div id="router-runs" class="router__runs"></div>
+        <p id="router-rule" class="hint"></p>
+        <div id="router-hard"></div>
+        <p id="router-source" class="hint num"></p>
+      </section>
+    </details>
   </main>
 
   <dialog id="document-dialog" class="document" aria-labelledby="document-title">
