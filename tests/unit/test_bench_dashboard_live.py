@@ -30,14 +30,24 @@ from benchmarks.dashboard.live import (
     run_allowance,
     settle_session_calls,
 )
-from benchmarks.dashboard.replay import HARD_READER, READER, load_recording, recording_path
+from benchmarks.dashboard.replay import (
+    HARD_READER,
+    READER,
+    Price,
+    load_recording,
+    recording_path,
+)
 from benchmarks.dashboard.sample import sample_documents
 from benchmarks.dashboard.session import CallRow, Rows, Session, Start, Stop
 from benchmarks.dashboard.snapshot import EventKind, Phase, validate_snapshot
 from benchmarks.demo import CliResult
 from benchmarks.live import API_KEY_ENV, CannedExchange, CannedTransport, document_key
 from benchmarks.run import process_environment
-from orqestra.providers.openrouter import OpenRouterProvider
+from orqestra.providers.openrouter import (
+    EXTRACT_MAX_TOKENS,
+    EXTRACT_SYSTEM_PROMPT,
+    OpenRouterProvider,
+)
 from orqestra.providers.transport import Deadline, HttpExchange, TransportFailure, TransportTimeout
 from tests.unit.test_bench_dashboard_session import FakeReader, World, _parts
 
@@ -84,6 +94,7 @@ def _record(
     allow: bool = True,
     force: bool = False,
     environ: Mapping[str, str] | None = None,
+    prices: Mapping[str, Price | None] | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
     lines: list[dict[str, Any]] = []
     code = record(
@@ -91,6 +102,7 @@ def _record(
         allow_paid_calls=allow,
         force=force,
         models=MODELS,
+        prices=prices,
         directory=directory,
         emit=lines.append,
         provider_for=lambda config: OpenRouterProvider(config, transport),
@@ -507,3 +519,117 @@ def test_no_line_the_recorder_prints_holds_the_key(tmp_path: Path, case: str) ->
     printed = json.dumps(lines)
     assert KEY not in printed
     assert KEY[len("sk-or-v1-") :] not in printed  # not even the key without its prefix
+
+
+# --- costs on a BYOK account, reported as 0 (D12) -------------------------------------------
+
+DEAR = Price(Decimal("1000"), Decimal("1000"), "a test price", "2026-11-30")
+CHEAP = Price(Decimal("0.10"), Decimal("0.50"), "a test price", "2026-11-30")
+
+
+def test_a_reported_zero_counts_against_the_cap_at_its_tokens(tmp_path: Path) -> None:
+    transport = Scripted(cost="0")  # BYOK: OpenRouter reports 0 for every call
+    code, lines = _record(tmp_path, transport, prices={READER: DEAR, HARD_READER: DEAR})
+    assert code == 1
+    assert "the cost cap" in lines[0]["stopped"]
+    assert transport.requests == 0  # its worst case alone could pass $1.00: no request at all
+    assert Decimal(lines[-1]["cost"]) == 0
+    assert not recording_path(READER, tmp_path).exists()
+
+
+def test_a_reported_zero_without_a_price_stops_the_recording(tmp_path: Path) -> None:
+    transport = Scripted(cost="0")
+    code, lines = _record(tmp_path, transport)
+    assert code == 1
+    assert "no published price" in lines[0]["stopped"]
+    assert transport.requests == 1
+
+
+def test_a_byok_recording_keeps_the_reported_zero_and_counts_the_estimate(tmp_path: Path) -> None:
+    transport = Scripted(cost="0")
+    code, lines = _record(tmp_path, transport, prices={READER: CHEAP, HARD_READER: CHEAP})
+    assert code == 0
+    assert Decimal(lines[-1]["cost"]) > 0  # what the cap counted: the estimate
+    reader = load_recording(recording_path(READER, tmp_path), READER)
+    assert {reply.cost for reply in reader.replies.values()} == {Decimal(0)}  # as reported
+
+
+def _priced_session(tmp_path: Path, *, price: bool) -> Session:
+    recordings = tmp_path / "recordings"
+    recordings.mkdir(parents=True)
+    priced = {"in_per_mtok": "0.10", "out_per_mtok": "0.50", "source": "s", "read_on": "2026-11-30"}
+    models: dict[str, Any] = {
+        r: {"id": m, "name": m, "price": priced if price else None} for r, m in MODELS.items()
+    }
+    models["cost_label"] = "estimated from tokens at a vendor's published prices"
+    (recordings / "models.json").write_text(json.dumps(models))
+    prices = {READER: CHEAP, HARD_READER: CHEAP}
+    assert _record(recordings, Scripted(cost="0"), prices=prices)[0] == 0
+    world = World(recordings=recordings)
+    parts = replace(_parts(world), reader=lambda url: cast(Any, ZeroReader(world)), environ={})
+    return Session("postgresql:///x", lambda: None, tmp_path / "dashboard", parts=parts)
+
+
+class ZeroReader(SampleReader):
+    """The sample rows, with every call reported at 0 (BYOK) and its token counts."""
+
+    def read(self, job_id: Any, *, sample: bool = False) -> Rows:
+        rows = super().read(job_id, sample=sample)
+        calls = [
+            CallRow(c.item_index, c.outcome, c.latency_ms, "0", 1_000, 2_000) for c in rows.calls
+        ]
+        return replace(rows, calls=calls)
+
+
+def test_a_byok_replay_shows_costs_estimated_from_tokens_never_zero(tmp_path: Path) -> None:
+    session = _priced_session(tmp_path, price=True)
+    assert session.request(Start(batch=10, workers=2)) is None
+    session.tick()
+    snapshot = session.snapshot()
+    validate_snapshot(snapshot)
+    results = snapshot["results"]
+    assert results is not None
+    assert results["cost_basis"] == "estimated"
+    assert results["cost_note"] == "estimated from tokens at a vendor's published prices"
+    assert results["cost_run"] == "0.0033"  # 3 calls of 1,000 in and 2,000 out at 0.10/0.50
+    assert results["documents"][0]["cost"] == "0.0011"
+    assert snapshot["honesty"].endswith(
+        "no live calls are made; costs are estimated from tokens at a vendor's published prices."
+    )
+    assert "0.0000" not in json.dumps(snapshot)
+
+
+def test_without_a_price_a_byok_cost_is_not_reported(tmp_path: Path) -> None:
+    session = _priced_session(tmp_path, price=False)
+    assert session.request(Start(batch=10, workers=2)) is None
+    session.tick()
+    snapshot = session.snapshot()
+    validate_snapshot(snapshot)
+    results = snapshot["results"]
+    assert results is not None
+    assert (results["cost_basis"], results["cost_run"], results["cost_note"]) == (
+        "not_reported",
+        None,
+        None,
+    )
+    assert all(document["cost"] is None for document in results["documents"])
+    assert snapshot["honesty"].endswith("no live calls are made; costs are not reported.")
+
+
+def test_the_worst_case_reserve_keeps_the_counted_cost_within_the_cap(tmp_path: Path) -> None:
+    pricey = Price(Decimal("50"), Decimal("50"), "a test price", "2026-11-30")
+    transport = Scripted(cost="0")
+    code, lines = _record(tmp_path, transport, prices={READER: pricey, HARD_READER: pricey})
+    assert code == 1
+    assert "the cost cap" in lines[0]["stopped"]
+    assert 10 < transport.requests < 118  # a good share of the calls, then the cap
+    assert Decimal(lines[-1]["cost"]) <= live.MAX_USD  # by construction, never past it
+
+
+def test_the_worst_case_bounds_what_a_call_can_cost() -> None:
+    document = sample_documents()[0].text
+    price = Price(Decimal("2"), Decimal("10"), "a test price", "2026-11-30")
+    worst = live.worst_case(document, price)
+    request_bytes = len(document.encode("utf-8")) + len(EXTRACT_SYSTEM_PROMPT.encode("utf-8"))
+    assert worst >= price.of(request_bytes, EXTRACT_MAX_TOKENS)
+    assert worst < Decimal("0.05")  # about two cents for a sample invoice on the dearer model

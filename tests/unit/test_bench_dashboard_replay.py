@@ -21,13 +21,20 @@ from benchmarks import extract
 from benchmarks.dashboard import DASHBOARD_SETTINGS
 from benchmarks.dashboard.live import record
 from benchmarks.dashboard.replay import (
+    ESTIMATED,
     HARD_READER,
+    NOT_REPORTED,
     READER,
     REPLAY_PROVIDER,
+    REPORTED,
+    CallCost,
+    Price,
     RecordingError,
     ReplayTransport,
+    cost_of,
     documents_for,
     has_key_shape,
+    load_cost_label,
     load_models,
     load_recording,
     recording_path,
@@ -288,3 +295,88 @@ def test_the_replay_worker_refuses_a_bad_recording(
 def test_a_replayed_call_is_recorded_under_its_own_provider_name() -> None:
     assert REPLAY_PROVIDER == "openrouter-replay"
     assert REPLAY_PROVIDER != "openrouter"
+
+
+# --- the owner's recordings and their costs (D12) -----------------------------------------
+
+PRICE = Price(Decimal("0.10"), Decimal("0.50"), "a test price", "2026-11-30")
+
+
+def test_the_owners_recordings_are_committed_and_load_as_recorded() -> None:
+    reader = load_recording(recording_path(READER), READER)
+    hard = load_recording(recording_path(HARD_READER), HARD_READER)
+    assert (len(reader.replies), len(hard.replies)) == (100, 18)
+    assert reader.recorded_on == hard.recorded_on == "2026-11-29"
+    # BYOK: OpenRouter reported 0 for every call, and the recordings keep it as reported.
+    replies = [*reader.replies.values(), *hard.replies.values()]
+    assert {reply.cost for reply in replies} == {Decimal(0)}
+    assert sum(r.prompt_tokens or 0 for r in reader.replies.values()) == 65_649
+    assert sum(r.completion_tokens or 0 for r in reader.replies.values()) == 53_346
+
+
+def test_the_committed_models_carry_their_published_prices_and_the_label() -> None:
+    models = load_models()
+    for model in models.values():
+        assert model.price is not None
+        assert model.price.read_on == "2026-11-30"
+        assert model.price.source.startswith("https://")
+    assert load_cost_label() == "estimated from tokens at Anthropic's published prices"
+
+
+@pytest.mark.parametrize(
+    ("calls", "price", "expected"),
+    [
+        (
+            [CallCost(Decimal("0.002"), 1, 1), CallCost(Decimal("0.001"), 1, 1)],
+            PRICE,
+            (REPORTED, Decimal("0.003")),
+        ),
+        ([CallCost(Decimal(0), 1_000, 2_000)], PRICE, (ESTIMATED, Decimal("0.0011"))),
+        ([CallCost(None, 1_000, 2_000)], PRICE, (ESTIMATED, Decimal("0.0011"))),
+        ([CallCost(Decimal(0), 1_000, 2_000)], None, (NOT_REPORTED, None)),
+        # one call reported 0: the whole run is estimated, every call from its own tokens
+        (
+            [CallCost(Decimal("0.5"), 1_000, 0), CallCost(Decimal(0), 0, 2_000)],
+            PRICE,
+            (ESTIMATED, Decimal("0.0011")),
+        ),
+    ],
+    ids=["reported", "byok-zero", "none-reported", "no-price", "mixed"],
+)
+def test_a_cost_is_reported_estimated_or_not_reported(
+    calls: list[CallCost], price: Price | None, expected: tuple[str, Decimal | None]
+) -> None:
+    assert cost_of(calls, price) == expected
+
+
+@pytest.mark.parametrize(
+    ("price", "problem"),
+    [
+        (
+            {"in_per_mtok": "-1", "out_per_mtok": "1", "source": "s", "read_on": "2026-11-30"},
+            "in_per_mtok",
+        ),
+        (
+            {"in_per_mtok": "1", "out_per_mtok": "NaN", "source": "s", "read_on": "2026-11-30"},
+            "out_per_mtok",
+        ),
+        (
+            {"in_per_mtok": "1", "out_per_mtok": "1", "source": " ", "read_on": "2026-11-30"},
+            "source",
+        ),
+        ({"in_per_mtok": "1", "out_per_mtok": "1", "source": "s", "read_on": "30 Nov"}, "date"),
+        ({"in_per_mtok": "1", "out_per_mtok": "1", "source": "s"}, "exactly"),
+    ],
+)
+def test_a_price_must_be_complete_and_sound(tmp_path: Path, price: object, problem: str) -> None:
+    path = tmp_path / "models.json"
+    path.write_text(
+        json.dumps(
+            {
+                READER: {"id": "a", "name": "A", "price": price},
+                HARD_READER: {"id": "b", "name": "B"},
+            }
+        )
+    )
+    with pytest.raises(RecordingError, match=problem):
+        load_models(path)

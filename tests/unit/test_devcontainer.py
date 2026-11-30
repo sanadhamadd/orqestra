@@ -11,10 +11,14 @@ benchmark database guard accepts it), the ports that are never forwarded, and uv
 installed at CI's version with pinned hashes.
 """
 
+import contextlib
 import json
 import os
 import re
+import shutil
+import signal
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -75,8 +79,8 @@ def test_only_the_dashboard_port_is_forwarded_and_postgres_never_is() -> None:
     assert "visibility" not in text  # a forwarded port keeps Codespaces' private default
 
 
-def test_nothing_starts_on_its_own_yet() -> None:
-    assert "postStartCommand" not in config()  # the dashboard's start is added with it
+def test_only_the_dashboard_starts_on_its_own() -> None:
+    assert config()["postStartCommand"] == "make dashboard-bg"  # the dashboard, nothing else
 
 
 def test_the_benchmark_url_passes_the_guard_and_the_quickstart_url_does_not() -> None:
@@ -183,3 +187,110 @@ def test_there_are_no_codespaces_prebuilds() -> None:
     assert not (ROOT / ".github" / "codespaces").exists()
     for workflow in (ROOT / ".github" / "workflows").glob("*.yml"):
         assert "codespaces" not in workflow.read_text(encoding="utf-8").lower()
+
+
+# --- the start-up command finds uv (a Codespace's lifecycle commands lack ~/.local/bin) -------
+
+MAKE = shutil.which("make")
+
+
+def fake_uv(directory: Path, said: Path) -> None:
+    """A uv that only records how it was called."""
+    directory.mkdir(parents=True)
+    uv = directory / "uv"
+    uv.write_text(f'#!/bin/sh\necho "$@" >> "{said}"\n')
+    uv.chmod(0o755)
+
+
+def lifecycle_env(home: Path, path: str = "/usr/bin:/bin") -> dict[str, str]:
+    """A lifecycle command's environment: no ~/.local/bin on PATH, only what a container sets."""
+    return {
+        "PATH": path,
+        "HOME": str(home),
+        "ORQESTRA_BENCH_DATABASE_URL": "postgresql://orqestra_local@localhost:5432/orqestra_bench",
+        "DASHBOARD_PORT": "1",
+    }
+
+
+def run_make(target: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    assert MAKE is not None
+    return subprocess.run(
+        [MAKE, "-s", "-C", str(ROOT), target], env=env, capture_output=True, text=True, timeout=60
+    )
+
+
+@pytest.mark.skipif(MAKE is None, reason="make is not installed")
+@pytest.mark.parametrize("target", ["dashboard", "dashboard-smoke"])
+def test_the_dashboard_targets_find_the_per_user_uv_without_it_on_path(
+    tmp_path: Path, target: str
+) -> None:
+    said = tmp_path / "said"
+    fake_uv(tmp_path / "home" / ".local" / "bin", said)
+    done = run_make(target, lifecycle_env(tmp_path / "home"))
+    assert done.returncode == 0, done.stderr
+    assert said.read_text().startswith("run python -m benchmarks.dashboard")
+
+
+@pytest.mark.skipif(MAKE is None, reason="make is not installed")
+def test_the_codespace_start_up_command_finds_uv_without_it_on_path(tmp_path: Path) -> None:
+    # postStartCommand runs exactly this, with no ~/.local/bin on PATH (D5b).
+    assert config()["postStartCommand"] == "make dashboard-bg"
+    said = tmp_path / "said"
+    fake_uv(tmp_path / "home" / ".local" / "bin", said)
+    done = run_make("dashboard-bg", lifecycle_env(tmp_path / "home"))
+    assert done.returncode == 0, done.stderr
+    deadline = time.monotonic() + 10.0
+    while not said.exists() and time.monotonic() < deadline:  # nohup runs it in the background
+        time.sleep(0.05)
+    assert said.read_text().strip() == "run python -m benchmarks.dashboard --port 1"
+
+
+@pytest.mark.skipif(MAKE is None, reason="make is not installed")
+def test_the_background_server_outlives_the_start_up_command_s_process_group(
+    tmp_path: Path,
+) -> None:
+    # A Codespace ends postStartCommand by killing its whole process group (D5c): the server
+    # dashboard-bg starts must already be in a session of its own by then.
+    said = tmp_path / "said"
+    uv_dir = tmp_path / "home" / ".local" / "bin"
+    uv_dir.mkdir(parents=True)
+    uv = uv_dir / "uv"
+    uv.write_text(
+        "#!/bin/sh\n"
+        f'ps -o pgid= -p $$ | tr -d " " > "{said}.pgid"\n'
+        "sleep 2\n"  # still running when the group is killed
+        f'echo survived > "{said}"\n'
+    )
+    uv.chmod(0o755)
+    assert MAKE is not None
+    start_up = subprocess.Popen(
+        [MAKE, "-s", "-C", str(ROOT), "dashboard-bg"],
+        env=lifecycle_env(tmp_path / "home"),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,  # the lifecycle command's own process group
+    )
+    assert start_up.wait(timeout=30) == 0
+    group = start_up.pid
+    # At once, as the Codespace does a few milliseconds after the command returns: the
+    # server must be out of the group already, not merely on its way out.
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(group, signal.SIGKILL)
+    deadline = time.monotonic() + 10.0
+    pgid_file = Path(f"{said}.pgid")
+    while not said.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert pgid_file.read_text().strip() != str(group)  # it runs in a group of its own
+    assert said.exists(), "the server was killed with the start-up command's process group"
+
+
+@pytest.mark.skipif(MAKE is None, reason="make is not installed")
+def test_a_uv_on_path_is_still_the_one_used(tmp_path: Path) -> None:
+    on_path, per_user = tmp_path / "on-path", tmp_path / "per-user"
+    fake_uv(tmp_path / "bin", on_path)
+    fake_uv(tmp_path / "home" / ".local" / "bin", per_user)
+    env = lifecycle_env(tmp_path / "home", f"{tmp_path / 'bin'}:/usr/bin:/bin")
+    done = run_make("dashboard", env)
+    assert done.returncode == 0, done.stderr
+    assert on_path.exists()
+    assert not per_user.exists()

@@ -9,6 +9,7 @@ from recorded answers, labelled as a simulation, with nothing invented on the re
 Also the page's document-text failure cache (B's D9 note), which lives in the same files.
 """
 
+import dataclasses
 import json
 import re
 from decimal import Decimal
@@ -24,7 +25,9 @@ from benchmarks.dashboard.replay import (
     MODELS_JSON,
     READER,
     dump_recording,
+    load_cost_label,
     load_models,
+    load_recording,
     recording_path,
 )
 from benchmarks.dashboard.router_preview import (
@@ -244,3 +247,31 @@ def test_a_refused_text_is_not_asked_for_again_until_the_dialog_reopens() -> Non
     assert show.index("view.textFailures.has(id)") < show.index("loadText(id)")
     assert "view.textFailures.set(id, problem)" in show
     assert "view.textFailures.delete(id)" in opened
+
+
+def test_the_real_preview_estimates_its_costs_and_never_shows_a_zero() -> None:
+    text = PREVIEW_JSON.read_text(encoding="utf-8")
+    real = json.loads(text)
+    assert real["available"] is True
+    assert real["cost_note"] == load_cost_label()
+    for run in real["runs"].values():
+        assert run["cost_basis"] == "estimated"
+        assert Decimal(run["cost"]) > 0
+    assert '"0.0000"' not in text
+    assert real["difference"]["cost"] is not None
+
+
+def test_without_a_price_a_routed_cost_is_not_reported(tmp_path: Path) -> None:
+    models = load_models()
+    reader = load_recording(recording_path(READER), READER)
+    hard = load_recording(recording_path(HARD_READER), HARD_READER)
+    unpriced = {**models, HARD_READER: dataclasses.replace(models[HARD_READER], price=None)}
+    data = router_preview.preview(reader, hard, unpriced, label=load_cost_label())
+    assert data["runs"]["all_reader"]["cost_basis"] == "estimated"
+    assert data["runs"]["routed"] == {
+        **data["runs"]["routed"],
+        "cost": None,
+        "cost_basis": "not_reported",
+    }
+    assert data["difference"]["cost"] is None
+    assert all(pair["hard_reader"]["cost"] is None for pair in data["hard"])

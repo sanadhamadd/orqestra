@@ -42,6 +42,7 @@ A 1:19 narrated explainer: how Orqestra splits a job into tasks, how workers cla
 - [What's built / what's next](#whats-built--whats-next)
 - [Architecture](#architecture)
 - [Demonstration](#demonstration)
+- [Try Orqestra in your own Codespace](#try-orqestra-in-your-own-codespace)
 - [Performance](#performance)
 - [Quickstart](#quickstart): [Database](#database), [A complete run with a diagnostic worker](#a-complete-run-with-a-diagnostic-worker)
 - [Using Orqestra](#using-orqestra): the full reference, in [docs/usage.md](docs/usage.md)
@@ -139,6 +140,32 @@ The workers run `python -m benchmarks.worker`, because invoice verification is n
 registered with `orqestra worker run` (DEC-062), and the provider is the offline
 `SeparatorReader` double. [docs/demo.md](docs/demo.md) explains every printed line and the
 claim it supports.
+
+## Try Orqestra in your own Codespace
+
+[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/sanadhamadd/orqestra)
+
+To evaluate Orqestra without installing anything, open the repository in your own GitHub
+Codespace. It starts the Docker Compose PostgreSQL, installs the locked environment, and
+opens a live dashboard in a browser tab once it is ready. The dashboard runs the real
+engine against that PostgreSQL. You start a job and watch real worker processes claim its
+tasks, and you can kill a worker (a real SIGKILL), freeze one (SIGSTOP), or cut every
+worker's database connection for 5 seconds. You then see what PostgreSQL recorded:
+leases running out, tasks taken back, and the job still finishing with nothing lost or
+done twice.
+
+By default no model is called. The workers use the offline double, or a replay of real
+model answers recorded once, when those recordings are present. Real model calls on the
+sample company's 100 invoices need your own OpenRouter key, set as your own Codespaces
+secret `ORQESTRA_OPENROUTER_API_KEY`. They are capped at 100 calls a run and 300 a
+Codespace, and the key is never shown. Without a key, the offline double runs. The model
+router the dashboard shows is a planned feature, not part of Orqestra: its figures are
+simulated from recorded answers.
+
+The dashboard listens on 127.0.0.1 only, and only its port, 8765, is forwarded, privately
+to you. Never make a port public: PostgreSQL in the Codespace trusts every local connection.
+[docs/dashboard.md](docs/dashboard.md) explains each panel, and
+[docs/demo-recordings.md](docs/demo-recordings.md) the recorded and live modes.
 
 ## Performance
 

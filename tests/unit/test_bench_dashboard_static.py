@@ -452,8 +452,8 @@ def test_each_provider_stand_in_keeps_to_the_agreed_shape(case: str) -> None:
     # The reasons are the session's own words, not the page's.
     refusals = {
         "replay": _missing_recording_reason(),
-        "live": "no OpenRouter key is set in this Codespace: add your own as a Codespaces "
-        f"secret named {API_KEY_ENV}",
+        "live": "no OpenRouter key is set in this Codespace: add your own as your own "
+        f"user-level Codespaces secret named {API_KEY_ENV}, never a repository one",
     }
     assert "no OpenRouter key is set in this Codespace" in inspect.getsource(Session.providers)
     for name, availability in offered["providers"].items():
@@ -513,3 +513,17 @@ def test_the_loaded_sample_is_shown_until_a_run_s_snapshot_carries_one() -> None
 def test_each_file_carries_the_copyright_header(path: Path) -> None:
     head = text(path).splitlines()[:3]
     assert any(HEADER in line for line in head)
+
+
+def test_every_cost_the_page_prints_says_how_it_is_known() -> None:
+    # A cost reaches the page only through costValue, costPhrase or signedCost, which show it
+    # as reported, estimated with its note, or "cost not reported": never a bare "$0.00".
+    code = script_code()
+    printers = ("costValue", "costPhrase", "signedCost")
+    rest = code
+    for name in printers:
+        rest = rest.replace(_function(code, name), "")
+    assert "$${" not in rest
+    for name in ("cost_basis", "cost_note"):
+        assert f"results.{name}" in code
+    assert "cost not reported" in _function(code, "costPhrase")

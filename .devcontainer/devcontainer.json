@@ -27,5 +27,7 @@
   },
   // uv is installed per user by the setup script.
   "remoteEnv": {"PATH": "${containerEnv:HOME}/.local/bin:${containerEnv:PATH}"},
-  "postCreateCommand": "bash scripts/devcontainer_setup.sh"
+  "postCreateCommand": "bash scripts/devcontainer_setup.sh",
+  // The dashboard, in the background, on every start (owner's decision): port 8765 above.
+  "postStartCommand": "make dashboard-bg"
 }

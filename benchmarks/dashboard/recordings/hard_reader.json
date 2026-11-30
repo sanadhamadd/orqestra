@@ -1,0 +1,180 @@
+{
+ "complete": true,
+ "format": 1,
+ "model": "anthropic/claude-sonnet-5.5",
+ "prompt_version": "extract-invoice.v2",
+ "recorded_on": "2026-11-29",
+ "replies": {
+  "sample-004": {
+   "completion_tokens": 596,
+   "content": "{\"vendor_name\":\"FROSSITH SOFTWARE OY\",\"invoice_number\":\"IN-2026-000003\",\"issue_date\":\"2026-03-07\",\"due_date\":null,\"currency\":\"SEK\",\"line_items\":[{\"description\":\"Recycled safety gloves\",\"quantity\":18,\"unit_price\":\"55.16\"},{\"description\":\"Heavy-duty cable assemblies\",\"quantity\":42,\"unit_price\":\"48.03\"},{\"description\":\"Heavy-duty printer toner\",\"quantity\":2,\"unit_price\":\"3.33\"},{\"description\":\"Custom printer toner\",\"quantity\":9,\"unit_price\":\"58.28\"},{\"description\":\"Compact printer toner\",\"quantity\":18,\"unit_price\":\"1012.42\"}],\"subtotal\":\"21764.88\",\"tax\":\"2176.49\",\"total\":\"23941.37\"}",
+   "cost": "0",
+   "document_sha256": "610038e11b3ac667c9814c2a91fcebf39d958f09d1776ce454db3560380f67b5",
+   "latency_ms": 3678,
+   "model_served": "anthropic/claude-sonnet-5.5",
+   "prompt_tokens": 639
+  },
+  "sample-018": {
+   "completion_tokens": 449,
+   "content": "{\"vendor_name\":\"Quarnava Hardware Inc.\",\"invoice_number\":\"BL-2026-000017\",\"issue_date\":\"2026-08-14\",\"due_date\":\"2026-09-28\",\"currency\":\"USD\",\"line_items\":[{\"description\":\"Heavy-duty pallet wrap\",\"quantity\":46,\"unit_price\":\"5.44\"},{\"description\":\"Compact office chairs\",\"quantity\":19,\"unit_price\":\"24.90\"},{\"description\":\"Compact pallet wrap\",\"quantity\":5,\"unit_price\":\"277.77\"}],\"subtotal\":\"2112.19\",\"tax\":\"158.41\",\"total\":\"2280.06\"}",
+   "cost": "0",
+   "document_sha256": "b5b596405418820e05f47522ea6b0cd8cf4cf160579f0d91bab91873a408102f",
+   "latency_ms": 2977,
+   "model_served": "anthropic/claude-sonnet-5.5",
+   "prompt_tokens": 625
+  },
+  "sample-030": {
+   "completion_tokens": 399,
+   "content": "{\"vendor_name\":\"Wexlava Catering Ltd\",\"invoice_number\":\"IN-2026-000029\",\"issue_date\":\"2026-08-20\",\"due_date\":\"2026-10-19\",\"currency\":\"AUD\",\"line_items\":[{\"description\":\"Compact LED panels\",\"quantity\":10,\"unit_price\":\"79.86\"},{\"description\":\"Standard LED panels\",\"quantity\":31,\"unit_price\":\"917.41\"},{\"description\":\"Annual cable assemblies\",\"quantity\":3,\"unit_price\":\"706.36\"},{\"description\":\"Custom support hours\",\"quantity\":14,\"unit_price\":\"11.68\"}],\"subtotal\":\"31520.91\",\"tax\":\"3152.09\",\"total\":\"34673.00\"}",
+   "cost": "0",
+   "document_sha256": "d09a68a60efcb4bfff7bea653d2e663606b6b2ea501f8865a53c09519b0be990",
+   "latency_ms": 3449,
+   "model_served": "anthropic/claude-sonnet-5.5",
+   "prompt_tokens": 646
+  },
+  "sample-042": {
+   "completion_tokens": 706,
+   "content": "{\"vendor_name\":\"Pellusk Print Works\",\"invoice_number\":\"IN-2026-000041\",\"issue_date\":\"2026-07-10\",\"due_date\":\"2026-07-24\",\"currency\":\"GBP\",\"line_items\":[{\"description\":\"Compact server rack rental\",\"quantity\":26,\"unit_price\":\"211.60\"},{\"description\":\"Heavy-duty support hours\",\"quantity\":43,\"unit_price\":\"17.04\"},{\"description\":\"Heavy-duty support hours\",\"quantity\":20,\"unit_price\":\"77.88\"},{\"description\":\"Premium calibration service\",\"quantity\":24,\"unit_price\":\"18.72\"},{\"description\":\"Compact training session\",\"quantity\":41,\"unit_price\":\"17.79\"},{\"description\":\"Custom pallet wrap\",\"quantity\":36,\"unit_price\":\"19.39\"},{\"description\":\"Heavy-duty calibration service\",\"quantity\":41,\"unit_price\":\"8.78\"}],\"subtotal\":\"10028.61\",\"tax\":\"501.43\",\"total\":\"10530.04\"}",
+   "cost": "0",
+   "document_sha256": "d375c0dc2e80c6be17e02548fddf2a6b963eba30503838a3df8ca97cc9f700c5",
+   "latency_ms": 5365,
+   "model_served": "anthropic/claude-sonnet-5.5",
+   "prompt_tokens": 727
+  },
+  "sample-048": {
+   "completion_tokens": 445,
+   "content": "{\"vendor_name\":\"Thalent Instruments AG\",\"invoice_number\":\"BL-2026-000047\",\"issue_date\":\"2026-02-04\",\"due_date\":\"2026-04-05\",\"currency\":\"CHF\",\"line_items\":[{\"description\":\"Custom calibration service\",\"quantity\":37,\"unit_price\":\"14.99\"},{\"description\":\"Custom packing crates\",\"quantity\":38,\"unit_price\":\"28.76\"},{\"description\":\"Annual safety gloves\",\"quantity\":27,\"unit_price\":\"1465.12\"},{\"description\":\"Annual training session\",\"quantity\":24,\"unit_price\":\"5.46\"}],\"subtotal\":\"41336.79\",\"tax\":\"0.00\",\"total\":\"41336.79\"}",
+   "cost": "0",
+   "document_sha256": "5ae23cf7cb9455d0fcf9b8c30f46ac77468619783ca52be7865817ea5628c1bc",
+   "latency_ms": 2919,
+   "model_served": "anthropic/claude-sonnet-5.5",
+   "prompt_tokens": 660
+  },
+  "sample-054": {
+   "completion_tokens": 482,
+   "content": "{\"vendor_name\":\"Veltora Logistics GmbH\",\"invoice_number\":null,\"issue_date\":\"2026-07-30\",\"due_date\":\"2026-09-28\",\"currency\":\"EUR\",\"line_items\":[{\"description\":\"Premium cable assemblies\",\"quantity\":35,\"unit_price\":\"132.03\"},{\"description\":\"Recycled training session\",\"quantity\":23,\"unit_price\":\"57.49\"},{\"description\":\"Recycled safety gloves\",\"quantity\":30,\"unit_price\":\"5.04\"},{\"description\":\"Custom LED panels\",\"quantity\":9,\"unit_price\":\"172.89\"},{\"description\":\"Heavy-duty label rolls\",\"quantity\":44,\"unit_price\":\"49.07\"},{\"description\":\"Compact LED panels\",\"quantity\":15,\"unit_price\":\"27.33\"},{\"description\":\"Heavy-duty calibration service\",\"quantity\":15,\"unit_price\":\"287.11\"}],\"subtotal\":\"14526.21\",\"tax\":\"1452.62\",\"total\":\"15978.83\"}",
+   "cost": "0",
+   "document_sha256": "b5a95e8147dfc0cb42bd2ab6db91e6eaa61cf31c0fb71fe5e6edcab0b2a9df0f",
+   "latency_ms": 2969,
+   "model_served": "anthropic/claude-sonnet-5.5",
+   "prompt_tokens": 723
+  },
+  "sample-068": {
+   "completion_tokens": 550,
+   "content": "{\"vendor_name\":\"Corvilo Supply Co.\",\"invoice_number\":\"BL-2026-000067\",\"issue_date\":\"2026-04-03\",\"due_date\":\"2026-05-03\",\"currency\":\"CAD\",\"line_items\":[{\"description\":\"Recycled pallet wrap\",\"quantity\":15,\"unit_price\":\"1302.63\"},{\"description\":\"Premium printer toner\",\"quantity\":20,\"unit_price\":\"712.59\"},{\"description\":\"Recycled printer toner\",\"quantity\":36,\"unit_price\":\"65.92\"},{\"description\":\"Annual safety gloves\",\"quantity\":49,\"unit_price\":\"245.09\"},{\"description\":\"Heavy-duty calibration service\",\"quantity\":37,\"unit_price\":\"421.70\"},{\"description\":\"Compact training session\",\"quantity\":49,\"unit_price\":\"180.01\"}],\"subtotal\":\"72597.17\",\"tax\":\"0.00\",\"total\":\"72622.94\"}",
+   "cost": "0",
+   "document_sha256": "da4545c13073e8208ce695d9eb40746a71a2f2aaad9a8eec081156de41ec8618",
+   "latency_ms": 4195,
+   "model_served": "anthropic/claude-sonnet-5.5",
+   "prompt_tokens": 761
+  },
+  "sample-080": {
+   "completion_tokens": 209,
+   "content": "{\"vendor_name\":\"Frossith Software Oy\",\"invoice_number\":\"IN-2026-000079\",\"issue_date\":\"2026-12-21\",\"due_date\":\"2027-02-04\",\"currency\":\"SEK\",\"line_items\":[{\"description\":\"Heavy-duty safety gloves\",\"quantity\":36,\"unit_price\":\"24.56\"},{\"description\":\"Premium steel brackets\",\"quantity\":5,\"unit_price\":\"3.45\"},{\"description\":\"Heavy-duty label rolls\",\"quantity\":7,\"unit_price\":\"1581.59\"}],\"subtotal\":\"11972.54\",\"tax\":\"897.94\",\"total\":\"12870.48\"}",
+   "cost": "0",
+   "document_sha256": "f73c75c8b5b5ebafe03d12c581a47689b326c80980a4056b5ddb53f6f75c8e8a",
+   "latency_ms": 2155,
+   "model_served": "anthropic/claude-sonnet-5.5",
+   "prompt_tokens": 598
+  },
+  "sample-091": {
+   "completion_tokens": 553,
+   "content": "{\"vendor_name\":\"Frossith Software Oy\",\"invoice_number\":\"IN-2026-000091\",\"issue_date\":\"2026-11-08\",\"due_date\":\"2027-01-07\",\"currency\":\"SEK\",\"line_items\":[{\"description\":\"Compact printer toner\",\"quantity\":24,\"unit_price\":\"20.86\"},{\"description\":\"Heavy-duty label rolls\",\"quantity\":29,\"unit_price\":\"1269.62\"},{\"description\":\"Annual steel brackets\",\"quantity\":13,\"unit_price\":\"645.57\"},{\"description\":\"Standard calibration service\",\"quantity\":47,\"unit_price\":\"9.72\"},{\"description\":\"Heavy-duty server rack rental\",\"quantity\":5,\"unit_price\":\"6.69\"},{\"description\":\"Standard server rack rental\",\"quantity\":26,\"unit_price\":\"445.51\"},{\"description\":\"Recycled support hours\",\"quantity\":40,\"unit_price\":\"2.97\"}],\"subtotal\":\"57904.38\",\"tax\":\"2895.22\",\"total\":\"60799.60\"}",
+   "cost": "0",
+   "document_sha256": "82264eb891782db31148f5796f9841a1da702c3bf3b866e49059fdce612b25d0",
+   "latency_ms": 3578,
+   "model_served": "anthropic/claude-sonnet-5.5",
+   "prompt_tokens": 738
+  },
+  "sample-092": {
+   "completion_tokens": 409,
+   "content": "{\"vendor_name\":\"Frossith Software Oy\",\"invoice_number\":\"IN-2026-000097\",\"issue_date\":\"2026-02-16\",\"due_date\":\"2026-04-02\",\"currency\":\"SEK\",\"line_items\":[{\"description\":\"Heavy-duty training session\",\"quantity\":24,\"unit_price\":\"2.95\"},{\"description\":\"Custom server rack rental\",\"quantity\":38,\"unit_price\":\"3.01\"}],\"subtotal\":\"185.18\",\"tax\":\"9.26\",\"total\":\"194.44\"}",
+   "cost": "0",
+   "document_sha256": "0e0900f8ebc3b7d6d44804f9127c08dae5c8c766cd7d9e32be8b82cda1ffaa42",
+   "latency_ms": 2917,
+   "model_served": "anthropic/claude-sonnet-5.5",
+   "prompt_tokens": 636
+  },
+  "sample-093": {
+   "completion_tokens": 381,
+   "content": "{\"vendor_name\":\"Wexlava Catering Ltd\",\"invoice_number\":null,\"issue_date\":\"2026-08-28\",\"due_date\":\"2026-10-12\",\"currency\":\"AUD\",\"line_items\":[{\"description\":\"Heavy-duty site survey\",\"quantity\":44,\"unit_price\":\"378.54\"},{\"description\":\"Custom training session\",\"quantity\":29,\"unit_price\":\"1721.35\"},{\"description\":\"Annual office chairs\",\"quantity\":18,\"unit_price\":\"177.59\"}],\"subtotal\":\"69771.53\",\"tax\":\"3488.58\",\"total\":\"73260.11\"}",
+   "cost": "0",
+   "document_sha256": "ae946686eed9d5eed08b74013a1d3845498fa5dd7d0f88021e16465a8320ddc2",
+   "latency_ms": 2798,
+   "model_served": "anthropic/claude-sonnet-5.5",
+   "prompt_tokens": 576
+  },
+  "sample-094": {
+   "completion_tokens": 816,
+   "content": "{\"vendor_name\":\"Thalent Instruments AG\",\"invoice_number\":\"INV-2026-000117\",\"issue_date\":\"2026-02-25\",\"due_date\":\"2026-03-27\",\"currency\":\"CHF\",\"line_items\":[{\"description\":\"Custom steel brackets\",\"quantity\":48,\"unit_price\":\"9.71\"},{\"description\":\"Heavy-duty LED panels\",\"quantity\":39,\"unit_price\":\"367.51\"},{\"description\":\"Custom support hours\",\"quantity\":44,\"unit_price\":\"4.66\"},{\"description\":\"Standard server rack rental\",\"quantity\":43,\"unit_price\":\"62.76\"},{\"description\":\"Custom pallet wrap\",\"quantity\":28,\"unit_price\":\"104.16\"},{\"description\":\"Heavy-duty office chairs\",\"quantity\":23,\"unit_price\":\"6.44\"},{\"description\":\"Heavy-duty printer toner\",\"quantity\":43,\"unit_price\":\"71.96\"},{\"description\":\"Custom packing crates\",\"quantity\":11,\"unit_price\":\"536.11\"}],\"subtotal\":\"29758.78\",\"tax\":\"2231.91\",\"total\":\"32003.60\"}",
+   "cost": "0",
+   "document_sha256": "d28f3ad44391c220cccb821a1dee875e28b40bee69bee9a69887f1a47d6a8f61",
+   "latency_ms": 5286,
+   "model_served": "anthropic/claude-sonnet-5.5",
+   "prompt_tokens": 758
+  },
+  "sample-095": {
+   "completion_tokens": 777,
+   "content": "{\"vendor_name\":\"CORVILO SUPPLY CO.\",\"invoice_number\":\"IN-2026-000129\",\"issue_date\":\"2026-05-15\",\"due_date\":\"2026-06-29\",\"currency\":\"CAD\",\"line_items\":[{\"description\":\"Compact safety gloves\",\"quantity\":48,\"unit_price\":\"30.38\"},{\"description\":\"Recycled packing crates\",\"quantity\":15,\"unit_price\":\"1529.16\"},{\"description\":\"Recycled printer toner\",\"quantity\":47,\"unit_price\":\"50.99\"},{\"description\":\"Heavy-duty packing crates\",\"quantity\":43,\"unit_price\":\"522.93\"},{\"description\":\"Custom server rack rental\",\"quantity\":19,\"unit_price\":\"26.39\"},{\"description\":\"Custom cable assemblies\",\"quantity\":7,\"unit_price\":\"21.35\"},{\"description\":\"Annual safety gloves\",\"quantity\":12,\"unit_price\":\"1074.17\"}],\"subtotal\":\"62819.06\",\"tax\":\"0.00\",\"total\":\"62819.06\"}",
+   "cost": "0",
+   "document_sha256": "4699aa5ebaa54928320a9f2df8f77a4c74ad13179759fd7a7b43b266ca412e01",
+   "latency_ms": 4759,
+   "model_served": "anthropic/claude-sonnet-5.5",
+   "prompt_tokens": 710
+  },
+  "sample-096": {
+   "completion_tokens": 142,
+   "content": "{\"vendor_name\":\"Corvilo Supply Co.\",\"invoice_number\":\"IN-2026-000141\",\"issue_date\":\"2026-08-06\",\"due_date\":\"2026-09-05\",\"currency\":\"CAD\",\"line_items\":[{\"description\":\"Heavy-duty pallet wrap\",\"quantity\":4,\"unit_price\":\"10.76\"}],\"subtotal\":\"43.04\",\"tax\":\"3.23\",\"total\":\"46.27\"}",
+   "cost": "0",
+   "document_sha256": "6c11063f5feda298f76b53799055c66c4cec180375dcdfa084a24cb2ff17a47f",
+   "latency_ms": 1242,
+   "model_served": "anthropic/claude-sonnet-5.5",
+   "prompt_tokens": 567
+  },
+  "sample-097": {
+   "completion_tokens": 485,
+   "content": "{\"vendor_name\":\"Wexlava Catering Ltd\",\"invoice_number\":\"INV-2026-000147\",\"issue_date\":\"2026-03-13\",\"due_date\":\"2026-05-12\",\"currency\":\"AUD\",\"line_items\":[{\"description\":\"Custom support hours\",\"quantity\":33,\"unit_price\":\"1123.99\"},{\"description\":\"Custom packing crates\",\"quantity\":12,\"unit_price\":\"68.92\"},{\"description\":\"Standard cable assemblies\",\"quantity\":23,\"unit_price\":\"8.11\"}],\"subtotal\":\"38105.24\",\"tax\":\"3810.52\",\"total\":\"41915.76\"}",
+   "cost": "0",
+   "document_sha256": "13724d6e08748c77a96146ae766635d43e69235a0205a5d2f110cd034b902e82",
+   "latency_ms": 3038,
+   "model_served": "anthropic/claude-sonnet-5.5",
+   "prompt_tokens": 687
+  },
+  "sample-098": {
+   "completion_tokens": 312,
+   "content": "{\"vendor_name\":\"WEXLAVA CATERING LTD\",\"invoice_number\":\"INV-2026-000153\",\"issue_date\":\"2026-04-07\",\"due_date\":null,\"currency\":\"AUD\",\"line_items\":[{\"description\":\"Heavy-duty support hours\",\"quantity\":23,\"unit_price\":\"121.44\"},{\"description\":\"Heavy-duty support hours\",\"quantity\":46,\"unit_price\":\"99.98\"},{\"description\":\"Premium steel brackets\",\"quantity\":28,\"unit_price\":\"1001.18\"},{\"description\":\"Premium cable assemblies\",\"quantity\":47,\"unit_price\":\"7.06\"},{\"description\":\"Heavy-duty pallet wrap\",\"quantity\":39,\"unit_price\":\"5.14\"},{\"description\":\"Heavy-duty calibration service\",\"quantity\":27,\"unit_price\":\"945.84\"}],\"subtotal\":\"61495.20\",\"tax\":\"6149.52\",\"total\":\"67644.72\"}",
+   "cost": "0",
+   "document_sha256": "a88bc50b9a04b61eb19cadfdea5b85e2cf60379da930c883d3b545ab5ccd1756",
+   "latency_ms": 1863,
+   "model_served": "anthropic/claude-sonnet-5.5",
+   "prompt_tokens": 675
+  },
+  "sample-099": {
+   "completion_tokens": 379,
+   "content": "{\"vendor_name\":\"Frossith Software Oy\",\"invoice_number\":\"IN-2026-000167\",\"issue_date\":\"2026-01-13\",\"due_date\":\"2026-01-27\",\"currency\":\"SEK\",\"line_items\":[{\"description\":\"Heavy-duty office chairs\",\"quantity\":17,\"unit_price\":\"14.44\"},{\"description\":\"Premium safety gloves\",\"quantity\":3,\"unit_price\":\"169.00\"}],\"subtotal\":\"752.48\",\"tax\":\"37.62\",\"total\":\"792.22\"}",
+   "cost": "0",
+   "document_sha256": "34d820f3df735912c73463a404e964836c385977dd2a63fbb58d1706ffc969d5",
+   "latency_ms": 3477,
+   "model_served": "anthropic/claude-sonnet-5.5",
+   "prompt_tokens": 553
+  },
+  "sample-100": {
+   "completion_tokens": 144,
+   "content": "{\"vendor_name\":\"Veltora Logistics GmbH\",\"invoice_number\":\"INV-2026-000179\",\"issue_date\":\"2026-10-10\",\"due_date\":\"2026-10-24\",\"currency\":\"EUR\",\"line_items\":[{\"description\":\"Heavy-duty support hours\",\"quantity\":37,\"unit_price\":\"1251.10\"}],\"subtotal\":\"46290.70\",\"tax\":\"4629.07\",\"total\":\"50919.77\"}",
+   "cost": "0",
+   "document_sha256": "cac2d2a4de4267b7d69387446790f653742a19e12ea0ba6fe2d7ff92d29d5d32",
+   "latency_ms": 2017,
+   "model_served": "anthropic/claude-sonnet-5.5",
+   "prompt_tokens": 531
+  }
+ },
+ "role": "hard_reader",
+ "sample_sha256": "7f9404af3b49601f26461ca5e93ad53ea14e5348611acba4aec73740a37f24bc",
+ "totals": {
+  "calls": 18,
+  "completion_tokens": 8234,
+  "cost": "0",
+  "prompt_tokens": 11810
+ },
+ "usage_unit": "openrouter_credits"
+}

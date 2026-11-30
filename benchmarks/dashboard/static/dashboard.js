@@ -432,12 +432,12 @@ function renderSample(snapshot) {
   const line = byId("results-line");
   line.hidden = results === null;
   if (results !== null) {
-    const cost = results.cost_run === null ? "—" : `$${results.cost_run}`;
+    const cost = costPhrase(results.cost_run, results.cost_basis, results.cost_note);
     line.textContent =
       `${number(results.processed)} of ${number(sample.documents.length)} processed, ` +
       `${number(results.exact)} exactly right · ${number(results.calls_run)} calls this run ` +
       `(cap ${snapshot.caps.calls_run_max}), ${number(results.calls_session)} this session ` +
-      `(cap ${snapshot.caps.calls_session_max}) · cost ${cost}`;
+      `(cap ${snapshot.caps.calls_session_max}) · ${cost}`;
   }
 
   const gallery = byId("gallery");
@@ -533,7 +533,10 @@ function fillDocument(id) {
   }
   box.append(table);
   const latency = result.latency_ms === null ? "—" : `${number(result.latency_ms)} ms`;
-  const cost = result.cost === null ? "—" : `$${result.cost}`;
+  const results = view.latest ? view.latest.results : null;
+  const cost = results
+    ? costPhrase(result.cost, results.cost_basis, results.cost_note)
+    : "cost not reported";
   const calls = `${result.calls} ${result.calls === 1 ? "call" : "calls"}`;
   box.append(el("p", "num", `${calls} · ${latency} · ${cost}`));
 }
@@ -638,6 +641,27 @@ function factsBox(title, entries) {
   return panel;
 }
 
+// --- costs: shown with how they are known ----------------------------------------------------
+
+// A cost as the server says it is known (cost_basis): reported, estimated from tokens (with the
+// label the data gives, cost_note), or not reported. A provider's 0, as under BYOK, is never a
+// price: the server sends no number then.
+function costValue(amount, basis, note) {
+  if (basis === "not_reported" || amount === null || amount === undefined) return null;
+  return basis === "estimated" ? `≈ $${amount}, ${note}` : `$${amount}`;
+}
+
+function costPhrase(amount, basis, note) {
+  const value = costValue(amount, basis, note);
+  return value === null ? "cost not reported" : `cost ${value}`;
+}
+
+function signedCost(amount, note) {
+  if (amount === null || amount === undefined) return "not reported";
+  const shown = amount.startsWith("-") ? `−$${amount.slice(1)}` : `+$${amount}`;
+  return note ? `${shown}, ${note}` : shown;
+}
+
 function renderRouter(router) {
   byId("router").hidden = false;
   setText("router-note", router.note || "");
@@ -656,13 +680,13 @@ function renderRouter(router) {
   const of = (count) => `${number(count)} of ${number(router.documents)}`;
   const figures = (run) => [
     ["model calls", number(run.calls)],
-    ["cost", `$${run.cost}`],
+    ["cost", costValue(run.cost, run.cost_basis, router.cost_note) ?? "not reported"],
     ["model time, summed", seconds(run.model_ms)],
     ["exactly right", of(run.exact)],
     ["status as expected", of(run.as_expected)],
   ];
   const difference = router.difference;
-  const cost = difference.cost.startsWith("-") ? `−$${difference.cost.slice(1)}` : `+$${difference.cost}`;
+  const cost = signedCost(difference.cost, router.cost_note);
   runs.append(
     factsBox(`All ${reader.name}`, figures(router.runs.all_reader)),
     factsBox(

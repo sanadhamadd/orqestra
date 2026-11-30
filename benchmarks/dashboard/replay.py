@@ -41,7 +41,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from pydantic import SecretStr, ValidationError
 
@@ -84,28 +84,116 @@ def has_key_shape(text: str) -> bool:
 
 
 @dataclass(frozen=True, slots=True)
+class Price:
+    """A model's published price per million input and output tokens, and where it was read."""
+
+    in_per_mtok: Decimal
+    out_per_mtok: Decimal
+    source: str
+    read_on: str  # YYYY-MM-DD
+
+    def of(self, input_tokens: int | None, output_tokens: int | None) -> Decimal:
+        """What a call with these token counts costs at this price."""
+        tokens_in, tokens_out = input_tokens or 0, output_tokens or 0
+        return (tokens_in * self.in_per_mtok + tokens_out * self.out_per_mtok) / MTOK
+
+
+@dataclass(frozen=True, slots=True)
 class Model:
     id: str  # the provider's model id
     name: str  # what the page calls it
+    price: Price | None = None  # None: no published price, so costs are not reported
+
+
+MTOK = Decimal(1_000_000)
+MODEL_KEYS = {"id", "name", "price"}
+PRICE_KEYS = {"in_per_mtok", "out_per_mtok", "source", "read_on"}
+COST_LABEL = "cost_label"  # models.json: how an estimated cost is labelled, as data
 
 
 def load_models(path: Path = MODELS_JSON) -> dict[str, Model]:
-    """The two model roles from ``models.json``, each an ``id`` and a ``name``."""
+    """The two model roles from ``models.json``: each an ``id``, a ``name`` and, optionally,
+    a ``price``. Model names, prices and the cost label are data, never code."""
     data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or set(data) != set(ROLES):
+    if not isinstance(data, dict) or set(data) - {COST_LABEL} != set(ROLES):
         msg = f"{path.name} must name exactly {', '.join(ROLES)}"
         raise RecordingError(msg)
     found = {}
     for role in ROLES:
         entry = data[role]
-        if not isinstance(entry, dict) or set(entry) != {"id", "name"}:
-            msg = f"{path.name}: {role} must have exactly an id and a name"
+        if not isinstance(entry, dict) or not {"id", "name"} <= set(entry) <= MODEL_KEYS:
+            msg = f"{path.name}: {role} must have an id, a name and at most a price"
             raise RecordingError(msg)
         if not all(isinstance(entry[key], str) and entry[key].strip() for key in ("id", "name")):
             msg = f"{path.name}: {role}'s id and name must be text"
             raise RecordingError(msg)
-        found[role] = Model(entry["id"], entry["name"])
+        found[role] = Model(entry["id"], entry["name"], _price(path, role, entry.get("price")))
     return found
+
+
+def load_cost_label(path: Path = MODELS_JSON) -> str | None:
+    """How an estimated cost is labelled (``cost_label`` in ``models.json``), or None."""
+    label = json.loads(path.read_text(encoding="utf-8")).get(COST_LABEL)
+    return label.strip() if isinstance(label, str) and label.strip() else None
+
+
+def _price(path: Path, role: str, value: object) -> Price | None:
+    if value is None:
+        return None
+    where = f"{path.name}: {role}'s price"
+    if not isinstance(value, dict) or set(value) != PRICE_KEYS:
+        msg = f"{where} must have exactly {', '.join(sorted(PRICE_KEYS))}"
+        raise RecordingError(msg)
+    amounts = []
+    for key in ("in_per_mtok", "out_per_mtok"):
+        try:
+            amount = Decimal(value[key]) if isinstance(value[key], str) else None
+        except InvalidOperation:
+            amount = None
+        if amount is None or not amount.is_finite() or amount < 0:
+            msg = f"{where}: {key} must be a decimal text, not negative"
+            raise RecordingError(msg)
+        amounts.append(amount)
+    if not isinstance(value["source"], str) or not value["source"].strip():
+        msg = f"{where} needs its source"
+        raise RecordingError(msg)
+    if not _is_date(value["read_on"]):
+        msg = f"{where} needs the date it was read (YYYY-MM-DD)"
+        raise RecordingError(msg)
+    return Price(amounts[0], amounts[1], value["source"], value["read_on"])
+
+
+# --- which cost is shown -------------------------------------------------------------------
+
+REPORTED = "reported"  # every call has a provider-reported cost above 0
+ESTIMATED = "estimated"  # from each call's tokens at the model's published price
+NOT_REPORTED = "not_reported"  # neither: no number is shown
+
+
+@dataclass(frozen=True, slots=True)
+class CallCost:
+    """What a call's cost is known from: the provider's report and its token counts."""
+
+    reported: Decimal | None
+    input_tokens: int | None
+    output_tokens: int | None
+
+
+def cost_of(calls: Sequence[CallCost], price: Price | None) -> tuple[str, Decimal | None]:
+    """The cost of ``calls`` and how it is known: ``REPORTED`` when every call reported a cost
+    above 0; otherwise ``ESTIMATED`` from every call's tokens at ``price``; otherwise
+    ``NOT_REPORTED`` and no number.
+
+    A reported 0 is never shown as a cost: on an account that routes calls to the user's own
+    vendor key (BYOK) the provider reports 0 and the charge is billed elsewhere.
+    """
+    if calls and all(c.reported is not None and c.reported > 0 for c in calls):
+        return REPORTED, sum((cast(Decimal, c.reported) for c in calls), Decimal(0))
+    if price is not None:
+        return ESTIMATED, sum(
+            (price.of(c.input_tokens, c.output_tokens) for c in calls), Decimal(0)
+        )
+    return NOT_REPORTED, None
 
 
 # --- what a role covers --------------------------------------------------------------------
