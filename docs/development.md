@@ -101,8 +101,9 @@ make verify
 
 **Never make a port public.** The server trusts every local connection and its user is a
 superuser, so its port, 5432, is never forwarded, and nor is any port started in the
-Codespace. Only port 8765, for the dashboard, is forwarded, and it stays private to the
-Codespace's owner. There are no Codespaces prebuilds, so a new Codespace takes a few
+Codespace. Only port 8765, for the dashboard, is forwarded, once the dashboard listens on
+it, and it stays private to the Codespace's owner. It is not in `forwardPorts`: a port
+forwarded there at creation, before anything listens, answers 502 in this setup. There are no Codespaces prebuilds, so a new Codespace takes a few
 minutes to build.
 
 ## Migrations

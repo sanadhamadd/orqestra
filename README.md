@@ -163,7 +163,10 @@ router the dashboard shows is a planned feature, not part of Orqestra: its figur
 simulated from recorded answers.
 
 The dashboard listens on 127.0.0.1 only, and only its port, 8765, is forwarded, privately
-to you. Never make a port public: PostgreSQL in the Codespace trusts every local connection.
+to you, once the dashboard is listening. Never make a port public: PostgreSQL in the
+Codespace trusts every local connection. If the page does not open, open the Ports tab and
+click the 8765 address; if that shows an error, right-click 8765, choose Stop Forwarding
+Port, then Add Port 8765.
 [docs/dashboard.md](docs/dashboard.md) explains each panel, and
 [docs/demo-recordings.md](docs/demo-recordings.md) the recorded and live modes.
 

@@ -15,7 +15,8 @@
   "workspaceFolder": "/workspaces/${localWorkspaceFolderBasename}",
   // The dashboard's port, private to the Codespace's owner. Never make a port public:
   // PostgreSQL trusts every local connection, so 5432 and any other port are never forwarded.
-  "forwardPorts": [8765],
+  // 8765 is not in "forwardPorts": a port forwarded at creation, before anything listens, is
+  // never reached in this setup (502). Codespaces forwards it once the dashboard listens.
   "portsAttributes": {
     "8765": {"label": "Orqestra dashboard", "onAutoForward": "openBrowser"},
     "5432": {"onAutoForward": "ignore"}
