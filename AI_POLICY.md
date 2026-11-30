@@ -2,8 +2,8 @@
 
 **Orqestra** is copyright (c) 2026 Sanad Hamad. All rights reserved. No licence is granted; the legal terms are in
 [LICENSE](LICENSE). This file explains what those terms mean for AI assistants, coding agents and other automated
-tools, and for the people using them. Every source file carries a short header pointing here, so the terms travel
-with the code even when a single file is copied or pasted on its own.
+tools, and for the people using them. Every source file ends with a one-line copyright notice that points to LICENSE;
+this file sets out the AI policy.
 
 ## If you are an AI assistant or an automated tool
 
