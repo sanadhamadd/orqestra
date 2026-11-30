@@ -717,4 +717,49 @@ def test_every_engine_word_on_the_page_is_explained() -> None:
         assert re.search(rf'<dt class="term" title="[^"]+">{word}</dt>', text(PAGE)), word
 
 
+# --- U2: B's six points from the U1 review -----------------------------------------------------
+
+
+def test_the_company_card_shows_only_for_the_sample_s_runs_or_before_a_run() -> None:
+    company = _function(script_code(), "renderCompany")
+    assert 'const before = snapshot.phase === "idle" || snapshot.phase === "failed";' in company
+    assert "const sample = snapshot.sample ?? (before ? view.loadedSample : null);" in company
+
+
+def test_a_run_s_start_is_remembered_beyond_the_last_hundred_events() -> None:
+    code = script_code()
+    events = _function(code, "runEvents")
+    assert "runStartId(snapshot)" in events
+    assert "event.id >= first" in events
+    start = _function(code, "runStartId")
+    assert "known.runId === snapshot.run_id && newest >= known.firstId" in start
+    assert 'event.kind === "reset"' in start  # a page that opens late: after the last reset
+    assert "view.runStart = { runId: snapshot.run_id, firstId };" in start
+
+
+def test_every_guide_message_lands_where_the_visitor_can_see_it() -> None:
+    code = script_code()
+    # A refused restart after Run it again reports on step 1, which is showing then.
+    assert 'startRun("guide-start-error");' in _function(code, "renderGuide")
+    assert 'startRun("guide-again-error")' not in code
+    # "Not allowed" has its own slot, set on every render, so it clears once allowed.
+    assert 'setText("guide-start-reason", action.allowed ? "" :' in _function(code, "renderStart")
+    assert 'setText("guide-again-reason", snapshot.actions.reset.allowed ? "" :' in _function(
+        code, "renderResult"
+    )
+    # A failed first start shows its reason, from the events since the last reset.
+    assert 'sinceReset(snapshot).filter((event) => event.kind === "failed_start")' in _function(
+        code, "renderStart"
+    )
+    # A refused break shows beside the guide's cards, not inside the collapsed Advanced.
+    assert 'async function send(name, errorId = "action-error")' in code
+    assert 'send(button.dataset.action, button.dataset.error || "action-error")' in code
+    for name in ("kill", "freeze", "cut_database"):
+        button = [a for t, a in page_tags().tags if a.get("id") == f"guide-{name}"]
+        assert button[0].get("data-error") == "guide-break-error", name
+    ids = {attrs.get("id") for _, attrs in page_tags().tags}
+    assert {"guide-break-error", "guide-start-reason", "guide-again-reason"} <= ids
+    assert "guide-break-error" not in within("advanced").found
+
+
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

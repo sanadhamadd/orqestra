@@ -101,6 +101,7 @@ const view = {
   loadedSample: null, // the sample from Load sample data, shown while a snapshot carries none
   offered: null, // the providers a run may use, from GET /api/providers
   restartPending: false, // Run it again: reset sent, start once the snapshot is idle
+  runStart: null, // { runId, firstId }: where the current run's events begin
   latest: null,
 };
 
@@ -213,10 +214,10 @@ function token() {
   return document.querySelector(`meta[name="${TOKEN_META}"]`)?.content || "";
 }
 
-async function send(name) {
-  setText("action-error", "");
+async function send(name, errorId = "action-error") {
+  setText(errorId, "");
   if (view.fixture) {
-    setText("action-error", "Fixture mode: actions are not sent.");
+    setText(errorId, "Fixture mode: actions are not sent.");
     return;
   }
   // Every action is a POST, reading the reports too: it runs three orqestra commands.
@@ -229,10 +230,10 @@ async function send(name) {
     const response = await fetch(API[name], options);
     if (!response.ok) {
       const body = await response.json().catch(() => ({}));
-      setText("action-error", body.reason || `Refused (${response.status}).`);
+      setText(errorId, body.reason || `Refused (${response.status}).`);
     }
   } catch {
-    setText("action-error", "The dashboard server did not answer.");
+    setText(errorId, "The dashboard server did not answer.");
   }
 }
 
@@ -924,11 +925,35 @@ function stepOf(snapshot) {
 }
 
 // This run's events: from its submission on (the log keeps earlier runs' events too).
+// This run's events: from its submission on. The snapshot keeps only the last MAX_EVENTS, so a
+// long run (many documents, many breaks) can push its `submitted` event out: the first id seen
+// for a run_id is remembered, and a page that opens late falls back to the events after the
+// last reset.
 function runEvents(snapshot) {
+  if (!snapshot.run_id) return [];
+  const first = runStartId(snapshot);
+  return snapshot.events.filter((event) => event.id >= first);
+}
+
+function runStartId(snapshot) {
   const events = snapshot.events;
-  let first = -1;
-  for (let i = 0; i < events.length; i += 1) if (events[i].kind === "submitted") first = i;
-  return first < 0 ? [] : events.slice(first);
+  const newest = events.reduce((high, event) => Math.max(high, event.id), 0);
+  const known = view.runStart;
+  // The same run, and the server has not restarted its numbering: keep what was seen first.
+  if (known && known.runId === snapshot.run_id && newest >= known.firstId) return known.firstId;
+  const submitted = events.filter((event) => event.kind === "submitted").at(-1);
+  const reset = events.filter((event) => event.kind === "reset").at(-1);
+  let firstId = 0;
+  if (submitted) firstId = submitted.id;
+  else if (reset) firstId = reset.id + 1;
+  view.runStart = { runId: snapshot.run_id, firstId };
+  return firstId;
+}
+
+// The events since the last reset (all of them, before the first one).
+function sinceReset(snapshot) {
+  const reset = snapshot.events.filter((event) => event.kind === "reset").at(-1);
+  return reset ? snapshot.events.filter((event) => event.id > reset.id) : snapshot.events;
 }
 
 function cardsIn(snapshot, state) {
@@ -1023,13 +1048,13 @@ function renderStart(snapshot) {
   const action = snapshot.actions.start;
   const button = byId("guide-start-button");
   const failed = snapshot.phase === "failed";
-  const failure = failed ? runEvents(snapshot).filter((event) => event.kind === "failed_start").at(-1) : null;
+  const failure = failed ? sinceReset(snapshot).filter((event) => event.kind === "failed_start").at(-1) : null;
   const warning = byId("guide-start-failed");
   warning.hidden = !failed;
   warning.textContent = failed ? `The last start failed: ${failure ? failure.text : "see the event log under Advanced"}.` : "";
   button.textContent = failed ? "Try again" : "Start the demo";
   button.disabled = !action.allowed;
-  if (!action.allowed) setText("guide-start-error", action.reason || "");
+  setText("guide-start-reason", action.allowed ? "" : action.reason || "");
   const offered = view.offered;
   let promise = "";
   if (offered && offered.default === "double") {
@@ -1143,11 +1168,14 @@ function renderResult(snapshot) {
   const again = byId("guide-again");
   again.textContent = broke || snapshot.phase !== "finished" ? "Run it again" : "Run it again and break something";
   again.disabled = !snapshot.actions.reset.allowed;
-  if (!snapshot.actions.reset.allowed) setText("guide-again-error", snapshot.actions.reset.reason || "");
+  setText("guide-again-reason", snapshot.actions.reset.allowed ? "" : snapshot.actions.reset.reason || "");
 }
 
 function renderCompany(snapshot) {
-  const sample = snapshot.sample ?? view.loadedSample;
+  // A double run reads made-up invoices: the company card belongs to the sample's runs only,
+  // and to the page before a run, when the visitor is choosing.
+  const before = snapshot.phase === "idle" || snapshot.phase === "failed";
+  const sample = snapshot.sample ?? (before ? view.loadedSample : null);
   byId("guide-company").hidden = !sample;
   if (!sample) return;
   setText("guide-company-notice", sample.notice);
@@ -1176,7 +1204,7 @@ function renderGuide(snapshot) {
   renderCompany(snapshot);
   if (view.restartPending && snapshot.phase === "idle") {
     view.restartPending = false;
-    startRun("guide-again-error");
+    startRun("guide-start-error");
   }
 }
 
@@ -1296,7 +1324,8 @@ async function loadFixture() {
 
 function start() {
   for (const button of document.querySelectorAll("[data-action]")) {
-    button.addEventListener("click", () => send(button.dataset.action));
+    // A guide card's button says where its refusal goes (data-error); the others use #action-error.
+    button.addEventListener("click", () => send(button.dataset.action, button.dataset.error || "action-error"));
   }
   byId("document-close").addEventListener("click", closeDocument);
   byId("load-sample").addEventListener("click", () => loadSample());
