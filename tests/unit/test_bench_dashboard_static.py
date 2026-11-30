@@ -527,3 +527,21 @@ def test_every_cost_the_page_prints_says_how_it_is_known() -> None:
     for name in ("cost_basis", "cost_note"):
         assert f"results.{name}" in code
     assert "cost not reported" in _function(code, "costPhrase")
+
+
+def test_calls_are_shown_against_caps_only_on_a_live_run() -> None:
+    code = _function(script_code(), "callsText")
+    live, rest = code.split('if (provider === "live") {', 1)[1].split("const answers", 1)
+    assert "cap ${caps.calls_run_max}" in live
+    assert "cap ${caps.calls_session_max}" in live
+    assert "cap" not in rest.replace("caps", "")  # a replay's counts carry no cap
+    assert "no billed calls" in rest
+    assert "callsText(snapshot.provider, results, snapshot.caps)" in script_code()
+
+
+def test_a_refused_report_shows_the_cli_s_words_and_labels_the_dashboard_s_reading() -> None:
+    code = _function(script_code(), "reportBlocks")
+    assert "reports.refused[name]" in code
+    assert '"the CLI says"' in code
+    assert "the dashboard's reading of this extraction job, not the CLI's" in code
+    assert "reports.dashboard_reading.includes(name)" in code

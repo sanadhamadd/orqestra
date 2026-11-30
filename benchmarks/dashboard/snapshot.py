@@ -204,6 +204,11 @@ class Reports(TypedDict):
     usage: dict[str, Any] | None
     checks: list[OracleCheck]
     refreshed_at: str
+    # Each command the CLI refused (status, summary, usage) and its own message. A refused
+    # document is None, unless it is in dashboard_reading: then it holds the same figures read
+    # by the dashboard from the run's rows, labelled as the dashboard's reading, not the CLI's.
+    refused: dict[str, str]
+    dashboard_reading: list[str]
 
 
 class Action(TypedDict):
@@ -379,6 +384,7 @@ def validate_snapshot(snapshot: object) -> None:
         _fail("snapshot.caps", "must be the dashboard's CAPS")
     _check_provider(snapshot)
     _check_sample(snapshot)
+    _check_reports(snapshot["reports"])
 
 
 def _check_provider(snapshot: Mapping[str, Any]) -> None:
@@ -436,6 +442,27 @@ def _check_sample(snapshot: Mapping[str, Any]) -> None:
 # A cost string that reads as nothing: "0", "0.00", "0.0000". A provider's 0 (as under BYOK)
 # is not a price, and an estimate of 0 is no cost to show; counts and tokens may be 0.
 ZERO_COST = re.compile(r"\$?0(?:\.0+)?")
+
+
+REPORT_DOCUMENTS = ("status", "summary", "usage")
+
+
+def _check_reports(reports: Mapping[str, Any] | None) -> None:
+    """A report is the CLI's document, or the CLI's refusal with no document, or the
+    refusal and the dashboard's own reading of the rows. No figure is ever shown as null."""
+    if reports is None:
+        return
+    refused, reading = reports["refused"], reports["dashboard_reading"]
+    if not set(refused) <= set(REPORT_DOCUMENTS):
+        _fail("snapshot.reports.refused", f"names only {', '.join(REPORT_DOCUMENTS)}")
+    if not set(reading) <= set(refused):
+        _fail("snapshot.reports.dashboard_reading", "only a refused document is read instead")
+    for name in REPORT_DOCUMENTS:
+        document = reports[name]
+        if name in refused and name not in reading and document is not None:
+            _fail(f"snapshot.reports.{name}", "a refused document has no figures of its own")
+        if document is not None and any(value is None for value in document.values()):
+            _fail(f"snapshot.reports.{name}", "a figure is never shown as null")
 
 
 def _check_costs(results: Mapping[str, Any]) -> None:

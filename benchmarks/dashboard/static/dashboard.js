@@ -379,19 +379,34 @@ function entriesOf(object) {
   ]);
 }
 
+// A report as the CLI gave it; or, when the CLI refused (it reads invoice verification jobs
+// only), its own message, then the same figures read by the dashboard from the run's rows,
+// labelled as the dashboard's reading. A figure is never shown as null.
+function reportBlocks(reports, name, title, entries) {
+  const reason = reports.refused[name];
+  if (!reason) return [block(title, entries)];
+  const blocks = [block(title, [["the CLI says", reason]])];
+  if (reports.dashboard_reading.includes(name)) {
+    blocks.push(block(`${title}: the dashboard's reading of this extraction job, not the CLI's`, entries));
+  }
+  return blocks;
+}
+
 function renderReports(snapshot) {
   const reports = snapshot.reports;
   byId("reports").hidden = reports === null;
   if (reports === null) return;
-  const status = reports.status || {};
-  const statusEntries = [["job status", String(status.job_status ?? "—")]];
-  for (const [state, count] of Object.entries(status.task_counts || {})) {
-    statusEntries.push([state, number(count)]);
+  const statusEntries = [];
+  if (reports.status) {
+    statusEntries.push(["job status", String(reports.status.job_status)]);
+    for (const [state, count] of Object.entries(reports.status.task_counts || {})) {
+      statusEntries.push([state, number(count)]);
+    }
   }
   byId("report-blocks").replaceChildren(
-    block("orqestra job status", statusEntries),
-    block("orqestra job summary", entriesOf(reports.summary)),
-    block("orqestra job usage", entriesOf(reports.usage)),
+    ...reportBlocks(reports, "status", "orqestra job status", statusEntries),
+    ...reportBlocks(reports, "summary", "orqestra job summary", entriesOf(reports.summary)),
+    ...reportBlocks(reports, "usage", "orqestra job usage", entriesOf(reports.usage)),
   );
   const checks = byId("checks");
   checks.replaceChildren();
@@ -435,9 +450,8 @@ function renderSample(snapshot) {
     const cost = costPhrase(results.cost_run, results.cost_basis, results.cost_note);
     line.textContent =
       `${number(results.processed)} of ${number(sample.documents.length)} processed, ` +
-      `${number(results.exact)} exactly right · ${number(results.calls_run)} calls this run ` +
-      `(cap ${snapshot.caps.calls_run_max}), ${number(results.calls_session)} this session ` +
-      `(cap ${snapshot.caps.calls_session_max}) · ${cost}`;
+      `${number(results.exact)} exactly right · ${callsText(snapshot.provider, results, snapshot.caps)} · ` +
+      `${cost}`;
   }
 
   const gallery = byId("gallery");
@@ -639,6 +653,21 @@ function factsBox(title, entries) {
   for (const [name, value] of entries) facts.append(el("dt", null, name), el("dd", null, value));
   panel.append(facts);
   return panel;
+}
+
+// --- calls: capped only where they are billed -------------------------------------------------
+
+// A live run's calls are billed and capped, so they are shown against their caps. A replay's
+// are answered from the recording: none is billed and no cap applies, so none is shown.
+function callsText(provider, results, caps) {
+  if (provider === "live") {
+    return (
+      `${number(results.calls_run)} calls this run (cap ${caps.calls_run_max}), ` +
+      `${number(results.calls_session)} this session (cap ${caps.calls_session_max})`
+    );
+  }
+  const answers = results.calls_run === 1 ? "replayed answer" : "replayed answers";
+  return `${number(results.calls_run)} ${answers} this run, no billed calls`;
 }
 
 // --- costs: shown with how they are known ----------------------------------------------------

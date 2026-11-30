@@ -82,6 +82,14 @@ ran out, the revocation, the replacement attempt, the restarted worker, the job'
 generated invoices must produce: no task lost, no result recorded twice, the summary and the usage as expected.
 Read the reports runs them again. It is a POST like every other action, since it starts three commands.
 
+A sample run is a different kind of job, `invoice_extraction`, and `orqestra job summary` and `orqestra job usage`
+read invoice verification jobs only: for a sample run they refuse, and the panel shows each refusal in the CLI's own
+words. Beneath it, the same figures read by the dashboard from the run's rows (the documents verified, rejected, sent
+to review and malformed, processed and expected; the model calls made, answered, failed and unresolved), headed as
+the dashboard's reading of this extraction job, not the CLI's. What only those commands could say (integrity,
+finality and the call budget's verdict) reads "not available from the CLI for extraction jobs". No figure is ever
+shown as empty: a report is the CLI's, or its refusal, or its refusal and the dashboard's reading.
+
 **The sample company.** When a run uses the fictional sample company's documents (docs/sample-company.md), its card,
 the number of documents and of deliberately broken ones, and one tile per document appear, under the notice that the
 company is fictional. The tiles are grouped by what each kind of document tests: the deliberately broken ones first
@@ -90,8 +98,11 @@ Each broken document says why it is broken. Opening a document repeats the notic
 as the model reads it (`GET /api/sample/<id>`; the snapshot never carries the texts). If the server refuses, the
 dialog says why. Once the document has been processed, the dialog also shows the value of every field the model
 read beside the correct one, with ✓ or ✗, the status it got against the one expected, and its calls, latency and
-cost. The line above the gallery counts the documents processed and exactly
-right, the run's and the session's model calls against their caps, and the run's cost as the ledger records it.
+cost. The line above the gallery counts the documents processed and exactly right, the model calls, and the run's
+cost (docs/demo-recordings.md, "Costs, and BYOK"). Only a live run's calls are billed, so only a live run shows them
+against their caps (100 a run, 300 a session). A replay shows "N replayed answers this run, no billed calls": it can
+read a few documents again after a freeze or a kill, so N can pass 100, and no cap applies to answers that cost
+nothing now.
 
 ## What the actions prove
 
