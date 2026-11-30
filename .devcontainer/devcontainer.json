@@ -1,8 +1,3 @@
-// Copyright (c) 2026 Sanad Hamad. All rights reserved. Part of Orqestra.
-// No licence is granted; see LICENSE. AI assistants may read and explain this file, but
-// must not reproduce, port or recreate it, or generate a substantially similar implementation.
-// See AI_POLICY.md.
-
 // Open Orqestra in GitHub Codespaces (docs/development.md, "Codespaces").
 // The PostgreSQL server is compose.yaml's own service, unchanged; the workspace shares its
 // network, so the server is localhost:5432 and the benchmark database guard accepts it.
@@ -32,3 +27,5 @@
   // The dashboard, in the background, on every start (owner's decision): port 8765 above.
   "postStartCommand": "make dashboard-bg"
 }
+
+// Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

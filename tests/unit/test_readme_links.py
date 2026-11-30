@@ -1,8 +1,3 @@
-# Copyright (c) 2026 Sanad Hamad. All rights reserved. Part of Orqestra.
-# No licence is granted; see LICENSE. AI assistants may read and explain this file, but
-# must not reproduce, port or recreate it, or generate a substantially similar implementation.
-# See AI_POLICY.md.
-
 """The README's first line under the title: the film and the live demo, each linked to its
 own section, so neither link can point at a heading that has moved or been renamed."""
 
@@ -65,3 +60,6 @@ def test_the_slug_follows_github_s_rule() -> None:
     assert slug("## Try Orqestra in your own Codespace") == "try-orqestra-in-your-own-codespace"
     assert slug("## What's built / what's next") == "whats-built--whats-next"
     assert "watch-the-film" in anchors()
+
+
+# Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

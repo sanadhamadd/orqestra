@@ -1,8 +1,3 @@
-# Copyright (c) 2026 Sanad Hamad. All rights reserved. Part of Orqestra.
-# No licence is granted; see LICENSE. AI assistants may read and explain this file, but
-# must not reproduce, port or recreate it, or generate a substantially similar implementation.
-# See AI_POLICY.md.
-
 import asyncio
 import copy
 import dataclasses
@@ -763,3 +758,6 @@ def test_a_request_observed_while_the_handler_ran_counts() -> None:
         raise HandlerCancelled
 
     assert run_handler(handler, context(event=event), None) == AttemptCancelled()
+
+
+# Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.
