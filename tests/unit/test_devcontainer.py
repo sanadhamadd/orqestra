@@ -70,9 +70,11 @@ def test_the_workspace_joins_the_root_compose_file_and_its_postgres() -> None:
 
 def test_only_the_dashboard_port_is_forwarded_and_postgres_never_is() -> None:
     conf = config()
-    assert conf["forwardPorts"] == [8765]
+    # No static forward: one made at creation, before the dashboard listens, answers 502 in a
+    # Codespace. The dashboard's port is forwarded when it starts listening.
+    assert "forwardPorts" not in conf
     ports = conf["portsAttributes"]
-    assert ports["8765"]["onAutoForward"] == "openBrowser"
+    assert ports["8765"] == {"label": "Orqestra dashboard", "onAutoForward": "openBrowser"}
     assert ports["5432"] == {"onAutoForward": "ignore"}  # trust auth: never offered
     assert conf["otherPortsAttributes"] == {"onAutoForward": "ignore"}
     text = (DEVCONTAINER / "devcontainer.json").read_text(encoding="utf-8")
