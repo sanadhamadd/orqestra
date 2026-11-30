@@ -73,13 +73,16 @@ command substitution never displays it, and the shell history keeps the command,
 **Its caps:**
 - **Calls:** at most 130 in all, the 118 documents plus room to retry a throttled call. Each call is reserved before it
   is sent.
-- **Cost:** before each call, the cost reported so far plus a reserve for that call must stay within $1.00. The reserve
-  is three times the dearest call of that model so far, or $0.10 before its first. A reply that reports no cost stops
-  the run.
-- **This is a strong cap, not an absolute one.** One call can still cost more than its reserve, by at most its own
-  price above it. Output is bounded at 2,048 tokens a call, so the excess is small.
-- **The absolute bound is a spend limit on the key itself,** set at OpenRouter, for example $2, as the benchmark
-  campaign's key had. Set it before recording.
+- **Cost:** before each call, the cost so far plus a reserve for that call must stay within $1.00. With a published
+  price, the reserve is the call's worst case (every byte of the request a token, and the longest reply allowed), so
+  the cap holds by construction; without one, three times the dearest call of that model so far, or $0.10 before its
+  first. A call counts at the cost OpenRouter reports
+  for it; when it reports 0 or nothing, as on a BYOK account (below), at its tokens times the model's published price in
+  `models.json`. A reply with neither stops the run.
+- **Without a price it is a strong cap, not an absolute one.** One call can still cost more than its reserve, by at
+  most its own price above it. Output is bounded at 2,048 tokens a call, so the excess is small.
+- **The absolute bound is a spend limit where the calls are billed,** set before recording: on the OpenRouter key,
+  for example $2, as the benchmark campaign's key had, or, on a BYOK account, at the model vendor (below).
 
 **Throttling:** a throttled or unavailable call is tried again, at most three times a document, each try counted. Any
 other error stops the run at once.
@@ -87,13 +90,42 @@ other error stops the run at once.
 **Files:** a model's file is written whole, only once all its documents are answered. A run that stops writes nothing
 for the model it stopped in.
 
-**The expected cost:** about $0.03 for the 100 Claude Haiku 5.5 calls. That is measured: the benchmark's 76,001 calls
-on this model cost $23.75, about $0.0003 a call. The 18 Claude Sonnet 5.5 calls cost a few cents, within the cap.
+**What the owner's recording cost:** the 118 calls of 29 Nov 2026 came back from OpenRouter at $0.00 each, because
+his account routes them to his own model-vendor key (BYOK). Estimated from their tokens at Anthropic's published prices,
+read on 30 Nov 2026 (`models.json`): about $0.033 for the 100 Claude Haiku 5.5 calls (65,649 tokens in, 53,346 out, at
+$0.10 and $0.50 per million) and about $0.106 for the 18 Claude Sonnet 5.5 calls (11,810 in, 8,234 out, at $2 and $10
+per million): about $0.14 in all, well under the $1.00 the run was meant to hold. The recorder of that day counted
+reported costs only, so it saw $0 throughout and only its 130-call cap was real; it now counts each call at its tokens
+and the published price when OpenRouter reports 0.
 
 **Then:** run `.venv/bin/python -m benchmarks.dashboard.router_preview --write`, and commit
 `benchmarks/dashboard/static/router_preview.json` together with `reader.json` and `hard_reader.json`. The recordings
 hold no key, and the loader refuses any file that looks like it does. The router preview (docs/dashboard.md) is
 worked out from them, and a test fails until it has been regenerated.
+
+## Costs, and BYOK
+
+**Where a cost comes from.** The dashboard shows a cost in one of three ways, and always says which
+(`benchmarks.dashboard.replay.cost_of`):
+- **reported:** OpenRouter reported a cost above 0 for every call, and that is what is shown;
+- **estimated:** otherwise, each call's input and output tokens times the model's published price per million tokens
+  (`recordings/models.json`, with the page it was read from and the date). It is labelled "estimated from tokens at
+  Anthropic's published prices": in the results line, the document dialog, the replay's line at the top of the page and
+  the router preview;
+- **cost not reported:** a model without a published price shows no number at all.
+
+A reported 0 is never shown as "$0.00". The recordings and the usage ledger keep the provider's cost exactly as
+reported; only what is shown is estimated.
+
+**BYOK ("bring your own key").** An OpenRouter account can route calls to your own key at the model vendor. Then:
+- OpenRouter reports $0.00 for every call: its logs show usage type BYOK, and the real charge is on your vendor account;
+- a spend limit on the OpenRouter key does not cap that spend. The limit belongs on the model vendor's console;
+- the recorder's $1.00 check still holds: it counts each call at its tokens and the published price when OpenRouter
+  reports 0. The 130-call cap holds either way.
+
+**The prices.** `models.json` holds each model's price per million input and output tokens, the page it was read from
+and the date it was read. To update a price, change it there and run `router_preview --write`; nothing in the code
+names a price.
 
 ## Live mode: your own key, in your own Codespace
 

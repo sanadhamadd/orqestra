@@ -1,0 +1,918 @@
+{
+ "complete": true,
+ "format": 1,
+ "model": "anthropic/claude-haiku-5.5",
+ "prompt_version": "extract-invoice.v2",
+ "recorded_on": "2026-11-29",
+ "replies": {
+  "sample-001": {
+   "completion_tokens": 137,
+   "content": "{\"vendor_name\":\"Quarnava Hardware Inc.\",\"invoice_number\":\"BL-2026-000000\",\"issue_date\":\"2026-07-22\",\"due_date\":\"2026-09-05\",\"currency\":\"USD\",\"line_items\":[{\"description\":\"Compact LED panels\",\"quantity\":19,\"unit_price\":\"7.40\"}],\"subtotal\":\"140.60\",\"tax\":\"0.00\",\"total\":\"140.60\"}",
+   "cost": "0",
+   "document_sha256": "9f2f877a891a8ed97e80eb0aff5e4f63057f8d66b51df18cd2f6510d86f43cd1",
+   "latency_ms": 1183,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 525
+  },
+  "sample-002": {
+   "completion_tokens": 420,
+   "content": "{\"vendor_name\":\"FROSSITH SOFTWARE OY\",\"invoice_number\":\"INV-2026-000001\",\"issue_date\":\"2026-08-31\",\"due_date\":\"2026-10-30\",\"currency\":\"SEK\",\"line_items\":[{\"description\":\"Heavy-duty packing crates\",\"quantity\":38,\"unit_price\":\"3.33\"}],\"subtotal\":\"126.54\",\"tax\":\"9.49\",\"total\":\"136.03\"}",
+   "cost": "0",
+   "document_sha256": "1496e3b2029b935e6869c6f85d15c025c64e7c2f8c293f2fe6e3efed6aac7caa",
+   "latency_ms": 1889,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 543
+  },
+  "sample-003": {
+   "completion_tokens": 652,
+   "content": "{\"vendor_name\":\"Wexlava Catering Ltd\",\"invoice_number\":\"INV-2026-000002\",\"issue_date\":\"2026-09-14\",\"due_date\":\"2026-10-29\",\"currency\":\"AUD\",\"line_items\":[{\"description\":\"Standard office chairs\",\"quantity\":14,\"unit_price\":\"61.98\"},{\"description\":\"Standard site survey\",\"quantity\":43,\"unit_price\":\"5.84\"},{\"description\":\"Custom label rolls\",\"quantity\":17,\"unit_price\":\"10.50\"},{\"description\":\"Annual printer toner\",\"quantity\":23,\"unit_price\":\"2144.66\"},{\"description\":\"Standard server rack rental\",\"quantity\":41,\"unit_price\":\"13.19\"},{\"description\":\"Annual label rolls\",\"quantity\":30,\"unit_price\":\"22.62\"},{\"description\":\"Custom safety gloves\",\"quantity\":39,\"unit_price\":\"24.73\"},{\"description\":\"Premium support hours\",\"quantity\":24,\"unit_price\":\"72.26\"}],\"subtotal\":\"54542.62\",\"tax\":\"5454.26\",\"total\":\"59996.88\"}",
+   "cost": "0",
+   "document_sha256": "c3a590f7111a7c559fa65ebaa6535b42c8c3b8787c845fcd8c9dfc1915bbbd31",
+   "latency_ms": 2493,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 720
+  },
+  "sample-004": {
+   "completion_tokens": 678,
+   "content": "{\"vendor_name\":\"FROSSITH SOFTWARE OY\",\"invoice_number\":\"IN-2026-000003\",\"issue_date\":\"2026-03-07\",\"due_date\":null,\"currency\":\"SEK\",\"line_items\":[{\"description\":\"Recycled safety gloves\",\"quantity\":18,\"unit_price\":\"55.16\"},{\"description\":\"Heavy-duty cable assemblies\",\"quantity\":42,\"unit_price\":\"48.03\"},{\"description\":\"Heavy-duty printer toner\",\"quantity\":2,\"unit_price\":\"3.33\"},{\"description\":\"Custom printer toner\",\"quantity\":9,\"unit_price\":\"58.28\"},{\"description\":\"Compact printer toner\",\"quantity\":18,\"unit_price\":\"1012.42\"}],\"subtotal\":\"21764.88\",\"tax\":\"2176.49\",\"total\":\"23941.37\"}",
+   "cost": "0",
+   "document_sha256": "610038e11b3ac667c9814c2a91fcebf39d958f09d1776ce454db3560380f67b5",
+   "latency_ms": 2992,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 639
+  },
+  "sample-005": {
+   "completion_tokens": 401,
+   "content": "{\"vendor_name\":\"Corvilo Supply Co.\",\"invoice_number\":\"IN-2026-000004\",\"issue_date\":\"2026-03-14\",\"due_date\":\"2026-04-13\",\"currency\":\"CAD\",\"line_items\":[{\"description\":\"Premium packing crates\",\"quantity\":14,\"unit_price\":\"94.58\"},{\"description\":\"Annual packing crates\",\"quantity\":35,\"unit_price\":\"35.38\"}],\"subtotal\":\"2562.42\",\"tax\":\"256.24\",\"total\":\"2818.66\"}",
+   "cost": "0",
+   "document_sha256": "ed00afbb05e39c3dd12b53515345f165c2216c16d6e29e5e501deb63bef1f522",
+   "latency_ms": 2191,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 558
+  },
+  "sample-006": {
+   "completion_tokens": 319,
+   "content": "{\"vendor_name\":\"Veltora Logistics GmbH\",\"invoice_number\":\"IN-2026-000005\",\"issue_date\":\"2026-11-01\",\"due_date\":\"2026-12-31\",\"currency\":\"EUR\",\"line_items\":[{\"description\":\"Annual server rack rental\",\"quantity\":32,\"unit_price\":\"45.39\"}],\"subtotal\":\"1452.48\",\"tax\":\"108.94\",\"total\":\"1561.42\"}",
+   "cost": "0",
+   "document_sha256": "e28116a90eb8b81a421ce2cc3f0f6b8ab4e44017b854a127ae85051e37747022",
+   "latency_ms": 1455,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 532
+  },
+  "sample-007": {
+   "completion_tokens": 589,
+   "content": "{\"vendor_name\":\"Veltora Logistics GmbH\",\"invoice_number\":\"BL-2026-000006\",\"issue_date\":\"2026-12-19\",\"due_date\":\"2027-01-02\",\"currency\":\"EUR\",\"line_items\":[{\"description\":\"Custom steel brackets\",\"quantity\":40,\"unit_price\":\"151.43\"},{\"description\":\"Standard office chairs\",\"quantity\":18,\"unit_price\":\"52.47\"},{\"description\":\"Standard server rack rental\",\"quantity\":45,\"unit_price\":\"438.87\"},{\"description\":\"Recycled pallet wrap\",\"quantity\":2,\"unit_price\":\"229.33\"},{\"description\":\"Standard support hours\",\"quantity\":6,\"unit_price\":\"660.16\"},{\"description\":\"Premium printer toner\",\"quantity\":20,\"unit_price\":\"10.29\"},{\"description\":\"Heavy-duty pallet wrap\",\"quantity\":40,\"unit_price\":\"32.33\"},{\"description\":\"Premium site survey\",\"quantity\":35,\"unit_price\":\"863.48\"}],\"subtotal\":\"62891.23\",\"tax\":\"12578.25\",\"total\":\"75469.48\"}",
+   "cost": "0",
+   "document_sha256": "0b7ad37647c7f853f2a85e766b652583fe065c425fd306596d80dc04935b2782",
+   "latency_ms": 2388,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 730
+  },
+  "sample-008": {
+   "completion_tokens": 463,
+   "content": "{\"vendor_name\":\"Wexlava Catering Ltd\",\"invoice_number\":\"BL-2026-000007\",\"issue_date\":\"2026-11-20\",\"due_date\":\"2026-12-20\",\"currency\":\"AUD\",\"line_items\":[{\"description\":\"Standard cable assemblies\",\"quantity\":33,\"unit_price\":\"22.97\"},{\"description\":\"Recycled printer toner\",\"quantity\":9,\"unit_price\":\"1001.51\"},{\"description\":\"Recycled site survey\",\"quantity\":32,\"unit_price\":\"492.89\"}],\"subtotal\":\"25544.08\",\"tax\":\"1915.81\",\"total\":\"27459.89\"}",
+   "cost": "0",
+   "document_sha256": "d4241da6480b14a151a2f73e0a103598b745dd8cb5859fc176f2eda1212e81e2",
+   "latency_ms": 2093,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 650
+  },
+  "sample-009": {
+   "completion_tokens": 418,
+   "content": "{\"vendor_name\":\"Quarnava Hardware Inc.\",\"invoice_number\":\"BL-2026-000008\",\"issue_date\":\"2026-01-21\",\"due_date\":\"2026-03-22\",\"currency\":\"USD\",\"line_items\":[{\"description\":\"Annual office chairs\",\"quantity\":40,\"unit_price\":\"1206.83\"},{\"description\":\"Premium safety gloves\",\"quantity\":23,\"unit_price\":\"176.48\"},{\"description\":\"Standard pallet wrap\",\"quantity\":31,\"unit_price\":\"18.34\"},{\"description\":\"Standard site survey\",\"quantity\":34,\"unit_price\":\"12.02\"},{\"description\":\"Custom training session\",\"quantity\":26,\"unit_price\":\"8.17\"}],\"subtotal\":\"53521.88\",\"tax\":\"0.00\",\"total\":\"53521.88\"}",
+   "cost": "0",
+   "document_sha256": "c64bb0b6041adbe74006e7361718bf4f0009a9a03a431feb7182318a41ada92d",
+   "latency_ms": 1724,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 710
+  },
+  "sample-010": {
+   "completion_tokens": 728,
+   "content": "{\"vendor_name\":\"Corvilo Supply Co.\",\"invoice_number\":\"INV-2026-000009\",\"issue_date\":\"2026-08-10\",\"due_date\":\"2026-10-09\",\"currency\":\"CAD\",\"line_items\":[{\"description\":\"Standard pallet wrap\",\"quantity\":7,\"unit_price\":\"1331.26\"},{\"description\":\"Premium LED panels\",\"quantity\":45,\"unit_price\":\"2349.90\"},{\"description\":\"Premium printer toner\",\"quantity\":37,\"unit_price\":\"244.04\"},{\"description\":\"Standard printer toner\",\"quantity\":36,\"unit_price\":\"520.17\"},{\"description\":\"Compact safety gloves\",\"quantity\":36,\"unit_price\":\"24.31\"},{\"description\":\"Custom training session\",\"quantity\":41,\"unit_price\":\"3.79\"},{\"description\":\"Premium packing crates\",\"quantity\":43,\"unit_price\":\"146.52\"},{\"description\":\"Heavy-duty label rolls\",\"quantity\":46,\"unit_price\":\"38.34\"}],\"subtotal\":\"151914.47\",\"tax\":\"7595.72\",\"total\":\"159510.19\"}",
+   "cost": "0",
+   "document_sha256": "a07d36be8b84438e952d8f65f6301adf05f192380c6846475f00d53b6634030a",
+   "latency_ms": 2830,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 768
+  },
+  "sample-011": {
+   "completion_tokens": 576,
+   "content": "{\"vendor_name\":\"VELTORA LOGISTICS GMBH\",\"invoice_number\":\"INV-2026-000010\",\"issue_date\":\"2026-09-30\",\"due_date\":\"2026-11-14\",\"currency\":\"EUR\",\"line_items\":[{\"description\":\"Custom support hours\",\"quantity\":43,\"unit_price\":\"2.70\"},{\"description\":\"Annual steel brackets\",\"quantity\":2,\"unit_price\":\"888.56\"},{\"description\":\"Premium safety gloves\",\"quantity\":20,\"unit_price\":\"727.43\"},{\"description\":\"Premium steel brackets\",\"quantity\":29,\"unit_price\":\"951.95\"},{\"description\":\"Recycled label rolls\",\"quantity\":21,\"unit_price\":\"803.41\"},{\"description\":\"Heavy-duty packing crates\",\"quantity\":11,\"unit_price\":\"50.22\"},{\"description\":\"Custom pallet wrap\",\"quantity\":12,\"unit_price\":\"162.03\"}],\"subtotal\":\"63416.76\",\"tax\":\"12683.35\",\"total\":\"76100.11\"}",
+   "cost": "0",
+   "document_sha256": "84b5b2d06b5d189dfa2b88cb8bf5e30966b97b2772e5bc61cacd4a9b27e4a5bf",
+   "latency_ms": 2394,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 716
+  },
+  "sample-012": {
+   "completion_tokens": 417,
+   "content": "{\"vendor_name\":\"Thalent Instruments AG\",\"invoice_number\":\"INV-2026-000011\",\"issue_date\":\"2026-12-22\",\"due_date\":\"2027-02-05\",\"currency\":\"CHF\",\"line_items\":[{\"description\":\"Premium safety gloves\",\"quantity\":36,\"unit_price\":\"55.67\"},{\"description\":\"Premium office chairs\",\"quantity\":30,\"unit_price\":\"4.32\"},{\"description\":\"Standard site survey\",\"quantity\":49,\"unit_price\":\"5.88\"}],\"subtotal\":\"2421.84\",\"tax\":\"0.00\",\"total\":\"2421.84\"}",
+   "cost": "0",
+   "document_sha256": "493db61b92019f578c0a2a1ba070069b27ce70b14bfc5bbc7fc28dab4b1ef7e4",
+   "latency_ms": 1915,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 580
+  },
+  "sample-013": {
+   "completion_tokens": 354,
+   "content": "{\"vendor_name\":\"Corvilo Supply Co.\",\"invoice_number\":\"BL-2026-000012\",\"issue_date\":\"2026-05-18\",\"due_date\":\"2026-06-01\",\"currency\":\"CAD\",\"line_items\":[{\"description\":\"Recycled calibration service\",\"quantity\":12,\"unit_price\":\"17.14\"},{\"description\":\"Premium LED panels\",\"quantity\":10,\"unit_price\":\"1898.53\"}],\"subtotal\":\"19190.98\",\"tax\":\"959.55\",\"total\":\"20150.53\"}",
+   "cost": "0",
+   "document_sha256": "a3edd5aa92bd17a0c9547bf2f3e97bc7cb8258a8416ce22079a157a4f78a581a",
+   "latency_ms": 1696,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 624
+  },
+  "sample-014": {
+   "completion_tokens": 854,
+   "content": "{\"vendor_name\":\"THALENT INSTRUMENTS AG\",\"invoice_number\":\"IN-2026-000013\",\"issue_date\":\"2026-04-05\",\"due_date\":\"2026-05-20\",\"currency\":\"CHF\",\"line_items\":[{\"description\":\"Premium printer toner\",\"quantity\":26,\"unit_price\":\"77.78\"},{\"description\":\"Standard training session\",\"quantity\":24,\"unit_price\":\"1709.48\"},{\"description\":\"Premium calibration service\",\"quantity\":8,\"unit_price\":\"1761.20\"},{\"description\":\"Premium calibration service\",\"quantity\":31,\"unit_price\":\"40.55\"},{\"description\":\"Heavy-duty steel brackets\",\"quantity\":24,\"unit_price\":\"303.63\"},{\"description\":\"Heavy-duty site survey\",\"quantity\":35,\"unit_price\":\"7.84\"}],\"subtotal\":\"65957.97\",\"tax\":\"3297.90\",\"total\":\"69255.87\"}",
+   "cost": "0",
+   "document_sha256": "e687b3112be336c0d0c9a91c71d46080e361b104d6eb194b97dfdef3e41134e9",
+   "latency_ms": 3332,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 683
+  },
+  "sample-015": {
+   "completion_tokens": 657,
+   "content": "{\"vendor_name\":\"Corvilo Supply Co.\",\"invoice_number\":\"IN-2026-000014\",\"issue_date\":\"2026-07-17\",\"due_date\":\"2026-09-15\",\"currency\":\"CAD\",\"line_items\":[{\"description\":\"Standard LED panels\",\"quantity\":11,\"unit_price\":\"36.55\"},{\"description\":\"Heavy-duty site survey\",\"quantity\":34,\"unit_price\":\"1568.32\"},{\"description\":\"Recycled site survey\",\"quantity\":9,\"unit_price\":\"3.56\"},{\"description\":\"Standard server rack rental\",\"quantity\":17,\"unit_price\":\"7.54\"},{\"description\":\"Annual server rack rental\",\"quantity\":23,\"unit_price\":\"1553.93\"},{\"description\":\"Standard packing crates\",\"quantity\":3,\"unit_price\":\"5.84\"},{\"description\":\"Annual office chairs\",\"quantity\":29,\"unit_price\":\"381.78\"}],\"subtotal\":\"100714.68\",\"tax\":\"20142.94\",\"total\":\"120857.62\"}",
+   "cost": "0",
+   "document_sha256": "24b22c2bfda1748c40893ea5a4a229495994bd1ca2e7214d37542623eeb427cb",
+   "latency_ms": 3007,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 733
+  },
+  "sample-016": {
+   "completion_tokens": 410,
+   "content": "{\"vendor_name\":\"Wexlava Catering Ltd\",\"invoice_number\":\"IN-2026-000015\",\"issue_date\":\"2026-03-03\",\"due_date\":\"2026-04-17\",\"currency\":\"AUD\",\"line_items\":[{\"description\":\"Recycled server rack rental\",\"quantity\":27,\"unit_price\":\"3.29\"},{\"description\":\"Standard safety gloves\",\"quantity\":36,\"unit_price\":\"237.61\"},{\"description\":\"Standard support hours\",\"quantity\":23,\"unit_price\":\"665.08\"}],\"subtotal\":\"23939.63\",\"tax\":\"1196.98\",\"total\":\"25136.61\"}",
+   "cost": "0",
+   "document_sha256": "056e10a8ecb7f2b70a757dfae5cde684737cd96ba2aa844398eb3840d5b7397f",
+   "latency_ms": 1800,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 645
+  },
+  "sample-017": {
+   "completion_tokens": 429,
+   "content": "{\"vendor_name\":\"Corvilo Supply Co.\",\"invoice_number\":\"BL-2026-000016\",\"issue_date\":\"2026-07-19\",\"due_date\":\"2026-08-18\",\"currency\":\"CAD\",\"line_items\":[{\"description\":\"Heavy-duty site survey\",\"quantity\":49,\"unit_price\":\"30.27\"},{\"description\":\"Heavy-duty printer toner\",\"quantity\":40,\"unit_price\":\"3.33\"},{\"description\":\"Standard support hours\",\"quantity\":13,\"unit_price\":\"8.26\"}],\"subtotal\":\"1723.81\",\"tax\":\"129.29\",\"total\":\"1853.10\"}",
+   "cost": "0",
+   "document_sha256": "73992b35385e4a8ad83635c10cf8d37a3f2f82e86a28a1935170b309d9b3a7f3",
+   "latency_ms": 2099,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 645
+  },
+  "sample-018": {
+   "completion_tokens": 418,
+   "content": "{\"vendor_name\":\"Quarnava Hardware Inc.\",\"invoice_number\":\"BL-2026-000017\",\"issue_date\":\"2026-08-14\",\"due_date\":\"2026-09-28\",\"currency\":\"USD\",\"line_items\":[{\"description\":\"Heavy-duty pallet wrap\",\"quantity\":46,\"unit_price\":\"5.44\"},{\"description\":\"Compact office chairs\",\"quantity\":19,\"unit_price\":\"24.90\"},{\"description\":\"Compact pallet wrap\",\"quantity\":5,\"unit_price\":\"277.77\"}],\"subtotal\":\"2112.19\",\"tax\":\"158.41\",\"total\":\"2280.06\"}",
+   "cost": "0",
+   "document_sha256": "b5b596405418820e05f47522ea6b0cd8cf4cf160579f0d91bab91873a408102f",
+   "latency_ms": 1904,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 625
+  },
+  "sample-019": {
+   "completion_tokens": 534,
+   "content": "{\"vendor_name\":\"THALENT INSTRUMENTS AG\",\"invoice_number\":\"IN-2026-000018\",\"issue_date\":\"2026-07-14\",\"due_date\":\"2026-07-28\",\"currency\":\"CHF\",\"line_items\":[{\"description\":\"Premium steel brackets\",\"quantity\":5,\"unit_price\":\"113.98\"},{\"description\":\"Premium label rolls\",\"quantity\":22,\"unit_price\":\"43.14\"},{\"description\":\"Custom pallet wrap\",\"quantity\":27,\"unit_price\":\"195.72\"},{\"description\":\"Compact LED panels\",\"quantity\":1,\"unit_price\":\"1189.62\"},{\"description\":\"Standard server rack rental\",\"quantity\":19,\"unit_price\":\"128.35\"}],\"subtotal\":\"10431.69\",\"tax\":\"0.00\",\"total\":\"10431.69\"}",
+   "cost": "0",
+   "document_sha256": "95bff8d5fb3462b72f104fe8c4eefe1e06a5781a7dd3d7ed15f0a94ee6c0fcf5",
+   "latency_ms": 2196,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 643
+  },
+  "sample-020": {
+   "completion_tokens": 645,
+   "content": "{\"vendor_name\":\"Wexlava Catering Ltd\",\"invoice_number\":\"BL-2026-000019\",\"issue_date\":\"2026-03-31\",\"due_date\":\"2026-04-30\",\"currency\":\"AUD\",\"line_items\":[{\"description\":\"Compact training session\",\"quantity\":25,\"unit_price\":\"5.38\"},{\"description\":\"Annual pallet wrap\",\"quantity\":43,\"unit_price\":\"43.68\"},{\"description\":\"Custom LED panels\",\"quantity\":25,\"unit_price\":\"23.59\"},{\"description\":\"Compact calibration service\",\"quantity\":47,\"unit_price\":\"281.64\"},{\"description\":\"Custom pallet wrap\",\"quantity\":41,\"unit_price\":\"82.18\"},{\"description\":\"Custom training session\",\"quantity\":33,\"unit_price\":\"5.18\"},{\"description\":\"Premium packing crates\",\"quantity\":31,\"unit_price\":\"1507.73\"},{\"description\":\"Heavy-duty training session\",\"quantity\":7,\"unit_price\":\"119.97\"}],\"subtotal\":\"66959.31\",\"tax\":\"6695.93\",\"total\":\"73655.24\"}",
+   "cost": "0",
+   "document_sha256": "532ad37929e0bc3f2c2e4c5944eba987c8dfde7f2f7cad13d3eb1e5f0efdc40f",
+   "latency_ms": 2822,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 750
+  },
+  "sample-021": {
+   "completion_tokens": 443,
+   "content": "{\"vendor_name\":\"Veltora Logistics GmbH\",\"invoice_number\":\"BL-2026-000020\",\"issue_date\":\"2026-12-03\",\"due_date\":\"2026-12-17\",\"currency\":\"EUR\",\"line_items\":[{\"description\":\"Premium LED panels\",\"quantity\":6,\"unit_price\":\"5.98\"},{\"description\":\"Heavy-duty training session\",\"quantity\":40,\"unit_price\":\"70.21\"}],\"subtotal\":\"2844.28\",\"tax\":\"142.21\",\"total\":\"2986.49\"}",
+   "cost": "0",
+   "document_sha256": "e7185715d2808bd886265127b40ad1304f35f13a8ea1f969da70d387fb3a2695",
+   "latency_ms": 1983,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 601
+  },
+  "sample-022": {
+   "completion_tokens": 637,
+   "content": "{\"vendor_name\":\"Veltora Logistics GmbH\",\"invoice_number\":\"BL-2026-000021\",\"issue_date\":\"2026-12-26\",\"due_date\":\"2027-01-09\",\"currency\":\"EUR\",\"line_items\":[{\"description\":\"Heavy-duty safety gloves\",\"quantity\":27,\"unit_price\":\"335.88\"},{\"description\":\"Recycled packing crates\",\"quantity\":21,\"unit_price\":\"7.80\"},{\"description\":\"Recycled calibration service\",\"quantity\":17,\"unit_price\":\"46.73\"},{\"description\":\"Recycled LED panels\",\"quantity\":50,\"unit_price\":\"301.75\"},{\"description\":\"Premium office chairs\",\"quantity\":10,\"unit_price\":\"936.29\"}],\"subtotal\":\"34477.37\",\"tax\":\"3447.74\",\"total\":\"37925.11\"}",
+   "cost": "0",
+   "document_sha256": "e230747269072ef07a79dcf994f585d2db363865bc521681650b741f47554ae7",
+   "latency_ms": 2636,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 683
+  },
+  "sample-023": {
+   "completion_tokens": 412,
+   "content": "{\"vendor_name\":\"Pellusk Print Works\",\"invoice_number\":\"BL-2026-000022\",\"issue_date\":\"2026-12-17\",\"due_date\":\"2026-12-31\",\"currency\":\"GBP\",\"line_items\":[{\"description\":\"Compact pallet wrap\",\"quantity\":27,\"unit_price\":\"8.42\"},{\"description\":\"Recycled site survey\",\"quantity\":41,\"unit_price\":\"1577.75\"},{\"description\":\"Custom training session\",\"quantity\":42,\"unit_price\":\"15.66\"}],\"subtotal\":\"65572.81\",\"tax\":\"13114.56\",\"total\":\"78687.37\"}",
+   "cost": "0",
+   "document_sha256": "3edd859b77b3410748721c499a1594daa3790f2d503f62d18ce709ac97b488f6",
+   "latency_ms": 2105,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 582
+  },
+  "sample-024": {
+   "completion_tokens": 553,
+   "content": "{\"vendor_name\":\"Thalent Instruments AG\",\"invoice_number\":\"IN-2026-000023\",\"issue_date\":\"2026-12-23\",\"due_date\":\"2027-02-21\",\"currency\":\"CHF\",\"line_items\":[{\"description\":\"Standard LED panels\",\"quantity\":49,\"unit_price\":\"119.01\"},{\"description\":\"Premium training session\",\"quantity\":24,\"unit_price\":\"2061.88\"},{\"description\":\"Custom LED panels\",\"quantity\":23,\"unit_price\":\"571.30\"},{\"description\":\"Custom packing crates\",\"quantity\":43,\"unit_price\":\"150.25\"},{\"description\":\"Custom pallet wrap\",\"quantity\":18,\"unit_price\":\"131.39\"},{\"description\":\"Premium packing crates\",\"quantity\":18,\"unit_price\":\"4.78\"}],\"subtotal\":\"77368.32\",\"tax\":\"5802.62\",\"total\":\"83170.94\"}",
+   "cost": "0",
+   "document_sha256": "53d745dbb11afd407ece7432276a9014d098aca5d07ea708fd5b6a6e07e0d42e",
+   "latency_ms": 3220,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 709
+  },
+  "sample-025": {
+   "completion_tokens": 565,
+   "content": "{\"vendor_name\":\"Veltora Logistics GmbH\",\"invoice_number\":\"BL-2026-000024\",\"issue_date\":\"2026-12-16\",\"due_date\":\"2027-01-15\",\"currency\":\"EUR\",\"line_items\":[{\"description\":\"Compact calibration service\",\"quantity\":45,\"unit_price\":\"6.51\"},{\"description\":\"Heavy-duty LED panels\",\"quantity\":45,\"unit_price\":\"211.30\"},{\"description\":\"Recycled label rolls\",\"quantity\":39,\"unit_price\":\"17.84\"}],\"subtotal\":\"10497.21\",\"tax\":\"787.29\",\"total\":\"11284.50\"}",
+   "cost": "0",
+   "document_sha256": "86de8db10a336b0d74ad46002e12b84c98b5f44361d6d03b3df14429e4a62c01",
+   "latency_ms": 2585,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 636
+  },
+  "sample-026": {
+   "completion_tokens": 413,
+   "content": "{\"vendor_name\":\"Frossith Software Oy\",\"invoice_number\":\"BL-2026-000025\",\"issue_date\":\"2026-06-01\",\"due_date\":\"2026-07-01\",\"currency\":\"SEK\",\"line_items\":[{\"description\":\"Compact pallet wrap\",\"quantity\":46,\"unit_price\":\"98.98\"},{\"description\":\"Compact server rack rental\",\"quantity\":40,\"unit_price\":\"47.67\"},{\"description\":\"Heavy-duty office chairs\",\"quantity\":40,\"unit_price\":\"432.66\"},{\"description\":\"Premium cable assemblies\",\"quantity\":44,\"unit_price\":\"261.47\"}],\"subtotal\":\"35270.96\",\"tax\":\"0.00\",\"total\":\"35270.96\"}",
+   "cost": "0",
+   "document_sha256": "f4e9e31dcf99236177938890325d7ff66bf16102313e83856f8ed993348cde57",
+   "latency_ms": 1700,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 683
+  },
+  "sample-027": {
+   "completion_tokens": 137,
+   "content": "{\"vendor_name\":\"Thalent Instruments AG\",\"invoice_number\":\"INV-2026-000026\",\"issue_date\":\"2026-10-09\",\"due_date\":\"2026-10-23\",\"currency\":\"CHF\",\"line_items\":[{\"description\":\"Premium calibration service\",\"quantity\":13,\"unit_price\":\"173.04\"}],\"subtotal\":\"2249.52\",\"tax\":\"0.00\",\"total\":\"2249.52\"}",
+   "cost": "0",
+   "document_sha256": "5b723821066e8e2de3c31d5960b6d74bf65da0fcb656213ad08e8d150ba53cc2",
+   "latency_ms": 910,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 528
+  },
+  "sample-028": {
+   "completion_tokens": 690,
+   "content": "{\"vendor_name\":\"Frossith Software Oy\",\"invoice_number\":\"BL-2026-000027\",\"issue_date\":\"2026-12-12\",\"due_date\":\"2027-01-11\",\"currency\":\"SEK\",\"line_items\":[{\"description\":\"Heavy-duty training session\",\"quantity\":20,\"unit_price\":\"5.59\"},{\"description\":\"Standard calibration service\",\"quantity\":28,\"unit_price\":\"19.83\"},{\"description\":\"Standard label rolls\",\"quantity\":23,\"unit_price\":\"1688.11\"},{\"description\":\"Custom printer toner\",\"quantity\":8,\"unit_price\":\"82.30\"},{\"description\":\"Heavy-duty office chairs\",\"quantity\":24,\"unit_price\":\"56.10\"},{\"description\":\"Standard office chairs\",\"quantity\":34,\"unit_price\":\"5.11\"},{\"description\":\"Recycled cable assemblies\",\"quantity\":41,\"unit_price\":\"322.67\"}],\"subtotal\":\"54901.58\",\"tax\":\"2745.08\",\"total\":\"57646.66\"}",
+   "cost": "0",
+   "document_sha256": "a9c028b162ba64cfba4ad8731a9e1cc7e79268a80b9c040c0a1fcc9c151383c1",
+   "latency_ms": 3600,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 733
+  },
+  "sample-029": {
+   "completion_tokens": 486,
+   "content": "{\"vendor_name\":\"Corvilo Supply Co.\",\"invoice_number\":\"IN-2026-000028\",\"issue_date\":\"2026-05-22\",\"due_date\":\"2026-06-21\",\"currency\":\"CAD\",\"line_items\":[{\"description\":\"Premium label rolls\",\"quantity\":3,\"unit_price\":\"1809.74\"},{\"description\":\"Compact printer toner\",\"quantity\":31,\"unit_price\":\"741.16\"},{\"description\":\"Annual steel brackets\",\"quantity\":21,\"unit_price\":\"940.42\"},{\"description\":\"Custom office chairs\",\"quantity\":36,\"unit_price\":\"38.05\"}],\"subtotal\":\"49523.80\",\"tax\":\"4952.38\",\"total\":\"54476.18\"}",
+   "cost": "0",
+   "document_sha256": "787d0fe80bccce995b2697da5954f23d9408ae2c936df413cb22932e9269143b",
+   "latency_ms": 2105,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 670
+  },
+  "sample-030": {
+   "completion_tokens": 598,
+   "content": "{\"vendor_name\":\"Wexlava Catering Ltd\",\"invoice_number\":\"IN-2026-000029\",\"issue_date\":\"2026-08-20\",\"due_date\":\"2026-10-19\",\"currency\":\"AUD\",\"line_items\":[{\"description\":\"Compact LED panels\",\"quantity\":10,\"unit_price\":\"79.86\"},{\"description\":\"Standard LED panels\",\"quantity\":31,\"unit_price\":\"917.41\"},{\"description\":\"Annual cable assemblies\",\"quantity\":3,\"unit_price\":\"706.36\"},{\"description\":\"Custom support hours\",\"quantity\":14,\"unit_price\":\"11.68\"}],\"subtotal\":\"31520.91\",\"tax\":\"3152.09\",\"total\":\"34673.00\"}",
+   "cost": "0",
+   "document_sha256": "d09a68a60efcb4bfff7bea653d2e663606b6b2ea501f8865a53c09519b0be990",
+   "latency_ms": 2492,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 646
+  },
+  "sample-031": {
+   "completion_tokens": 428,
+   "content": "{\"vendor_name\":\"Pellusk Print Works\",\"invoice_number\":\"BL-2026-000030\",\"issue_date\":\"2026-02-25\",\"due_date\":\"2026-04-26\",\"currency\":\"GBP\",\"line_items\":[{\"description\":\"Compact calibration service\",\"quantity\":29,\"unit_price\":\"103.35\"},{\"description\":\"Recycled pallet wrap\",\"quantity\":27,\"unit_price\":\"758.32\"}],\"subtotal\":\"23471.79\",\"tax\":\"1173.59\",\"total\":\"24645.38\"}",
+   "cost": "0",
+   "document_sha256": "906c532f856e579ce07d89fdfa6637f198fed0275abfead59ab960381dbb30a3",
+   "latency_ms": 1961,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 559
+  },
+  "sample-032": {
+   "completion_tokens": 689,
+   "content": "{\"vendor_name\":\"THALENT INSTRUMENTS AG\",\"invoice_number\":\"BL-2026-000031\",\"issue_date\":\"2026-07-29\",\"due_date\":\"2026-08-12\",\"currency\":\"CHF\",\"line_items\":[{\"description\":\"Recycled safety gloves\",\"quantity\":14,\"unit_price\":\"46.25\"},{\"description\":\"Recycled label rolls\",\"quantity\":32,\"unit_price\":\"165.37\"},{\"description\":\"Custom support hours\",\"quantity\":42,\"unit_price\":\"108.94\"},{\"description\":\"Custom label rolls\",\"quantity\":14,\"unit_price\":\"4.61\"},{\"description\":\"Standard office chairs\",\"quantity\":28,\"unit_price\":\"1044.36\"},{\"description\":\"Premium packing crates\",\"quantity\":6,\"unit_price\":\"393.01\"},{\"description\":\"Heavy-duty packing crates\",\"quantity\":41,\"unit_price\":\"25.02\"}],\"subtotal\":\"43205.32\",\"tax\":\"3240.40\",\"total\":\"46445.72\"}",
+   "cost": "0",
+   "document_sha256": "37a536149334304ba9bd0b458aa3d5d981478787b64b527cb510106605e8d30f",
+   "latency_ms": 3031,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 709
+  },
+  "sample-033": {
+   "completion_tokens": 571,
+   "content": "{\"vendor_name\":\"THALENT INSTRUMENTS AG\",\"invoice_number\":\"IN-2026-000032\",\"issue_date\":\"2026-11-28\",\"due_date\":\"2027-01-27\",\"currency\":\"CHF\",\"line_items\":[{\"description\":\"Annual label rolls\",\"quantity\":29,\"unit_price\":\"693.56\"},{\"description\":\"Heavy-duty office chairs\",\"quantity\":29,\"unit_price\":\"55.01\"},{\"description\":\"Recycled cable assemblies\",\"quantity\":19,\"unit_price\":\"92.40\"},{\"description\":\"Premium printer toner\",\"quantity\":25,\"unit_price\":\"12.97\"},{\"description\":\"Standard cable assemblies\",\"quantity\":32,\"unit_price\":\"59.82\"},{\"description\":\"Compact steel brackets\",\"quantity\":10,\"unit_price\":\"1028.70\"}],\"subtotal\":\"35989.62\",\"tax\":\"2699.22\",\"total\":\"38688.84\"}",
+   "cost": "0",
+   "document_sha256": "11b93cff47ae5b7963f650c7b416592a1cc998ae92219090c757ed9b2f211abc",
+   "latency_ms": 2454,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 686
+  },
+  "sample-034": {
+   "completion_tokens": 557,
+   "content": "{\"vendor_name\":\"VELTORA LOGISTICS GMBH\",\"invoice_number\":\"BL-2026-000033\",\"issue_date\":\"2026-07-15\",\"due_date\":\"2026-09-13\",\"currency\":\"EUR\",\"line_items\":[{\"description\":\"Standard steel brackets\",\"quantity\":39,\"unit_price\":\"39.50\"},{\"description\":\"Annual server rack rental\",\"quantity\":40,\"unit_price\":\"387.97\"},{\"description\":\"Compact printer toner\",\"quantity\":42,\"unit_price\":\"7.49\"},{\"description\":\"Premium server rack rental\",\"quantity\":45,\"unit_price\":\"33.82\"},{\"description\":\"Compact printer toner\",\"quantity\":20,\"unit_price\":\"416.39\"}],\"subtotal\":\"27223.58\",\"tax\":\"1361.18\",\"total\":\"28584.76\"}",
+   "cost": "0",
+   "document_sha256": "0368d994b9a6aa648f58ad10b7a57d5e350534a1f009503620fda20c47b504ee",
+   "latency_ms": 2410,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 654
+  },
+  "sample-035": {
+   "completion_tokens": 588,
+   "content": "{\"vendor_name\":\"Thalent Instruments AG\",\"invoice_number\":\"INV-2026-000034\",\"issue_date\":\"2026-10-30\",\"due_date\":\"2026-12-29\",\"currency\":\"CHF\",\"line_items\":[{\"description\":\"Heavy-duty site survey\",\"quantity\":4,\"unit_price\":\"825.99\"},{\"description\":\"Compact pallet wrap\",\"quantity\":30,\"unit_price\":\"1813.07\"},{\"description\":\"Standard steel brackets\",\"quantity\":29,\"unit_price\":\"282.67\"}],\"subtotal\":\"65893.49\",\"tax\":\"0.00\",\"total\":\"65893.49\"}",
+   "cost": "0",
+   "document_sha256": "7d146ab08126250974bc1cb3084665ff2b14c1d50f375a52fd822e77681ecf80",
+   "latency_ms": 2378,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 645
+  },
+  "sample-036": {
+   "completion_tokens": 397,
+   "content": "{\"vendor_name\":\"WEXLAVA CATERING LTD\",\"invoice_number\":\"IN-2026-000035\",\"issue_date\":\"2026-05-30\",\"due_date\":\"2026-06-13\",\"currency\":\"AUD\",\"line_items\":[{\"description\":\"Compact training session\",\"quantity\":25,\"unit_price\":\"56.88\"},{\"description\":\"Compact steel brackets\",\"quantity\":38,\"unit_price\":\"855.02\"}],\"subtotal\":\"33912.76\",\"tax\":\"3391.28\",\"total\":\"37304.04\"}",
+   "cost": "0",
+   "document_sha256": "11b77a1bf6d3d4c0855da176d3a857b16c8935ace783f7fe80f733e18b766187",
+   "latency_ms": 1812,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 565
+  },
+  "sample-037": {
+   "completion_tokens": 691,
+   "content": "{\"vendor_name\":\"PELLUSK PRINT WORKS\",\"invoice_number\":\"IN-2026-000036\",\"issue_date\":\"2026-02-05\",\"due_date\":\"2026-03-22\",\"currency\":\"GBP\",\"line_items\":[{\"description\":\"Premium support hours\",\"quantity\":1,\"unit_price\":\"1707.43\"},{\"description\":\"Custom safety gloves\",\"quantity\":46,\"unit_price\":\"35.39\"},{\"description\":\"Heavy-duty calibration service\",\"quantity\":46,\"unit_price\":\"317.10\"},{\"description\":\"Compact LED panels\",\"quantity\":31,\"unit_price\":\"46.24\"},{\"description\":\"Recycled office chairs\",\"quantity\":1,\"unit_price\":\"444.95\"},{\"description\":\"Compact printer toner\",\"quantity\":39,\"unit_price\":\"27.88\"},{\"description\":\"Standard LED panels\",\"quantity\":5,\"unit_price\":\"1368.78\"}],\"subtotal\":\"27731.58\",\"tax\":\"2773.16\",\"total\":\"30504.74\"}",
+   "cost": "0",
+   "document_sha256": "53f32e0caad1f79ab0c4e466687c67d6cb9117447a1e2b3b3c1707371f9b4490",
+   "latency_ms": 2834,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 712
+  },
+  "sample-038": {
+   "completion_tokens": 583,
+   "content": "{\"vendor_name\":\"QUARNAVA HARDWARE INC.\",\"invoice_number\":\"INV-2026-000037\",\"issue_date\":\"2026-09-25\",\"due_date\":\"2026-11-24\",\"currency\":\"USD\",\"line_items\":[{\"description\":\"Premium pallet wrap\",\"quantity\":26,\"unit_price\":\"7.39\"},{\"description\":\"Custom LED panels\",\"quantity\":14,\"unit_price\":\"3.33\"},{\"description\":\"Recycled support hours\",\"quantity\":35,\"unit_price\":\"859.60\"}],\"subtotal\":\"30324.76\",\"tax\":\"1516.24\",\"total\":\"31841.00\"}",
+   "cost": "0",
+   "document_sha256": "a667d4988d7eb169b2991811dc4beb74d8e79a12069b58798446a03c14f4d510",
+   "latency_ms": 2509,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 599
+  },
+  "sample-039": {
+   "completion_tokens": 576,
+   "content": "{\"vendor_name\":\"Veltora Logistics GmbH\",\"invoice_number\":\"BL-2026-000038\",\"issue_date\":\"2026-07-04\",\"due_date\":\"2026-08-18\",\"currency\":\"EUR\",\"line_items\":[{\"description\":\"Heavy-duty calibration service\",\"quantity\":39,\"unit_price\":\"439.27\"},{\"description\":\"Heavy-duty calibration service\",\"quantity\":26,\"unit_price\":\"14.96\"}],\"subtotal\":\"17520.49\",\"tax\":\"3504.10\",\"total\":\"21024.59\"}",
+   "cost": "0",
+   "document_sha256": "f6e7c89d93533c75cf75a0b7e0a60cd892cfb91cc3afa5e92c21bb0cbe53ca65",
+   "latency_ms": 2618,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 620
+  },
+  "sample-040": {
+   "completion_tokens": 822,
+   "content": "{\"vendor_name\":\"Veltora Logistics GmbH\",\"invoice_number\":\"IN-2026-000039\",\"issue_date\":\"2026-07-13\",\"due_date\":\"2026-09-11\",\"currency\":\"EUR\",\"line_items\":[{\"description\":\"Custom cable assemblies\",\"quantity\":11,\"unit_price\":\"22.04\"},{\"description\":\"Compact steel brackets\",\"quantity\":45,\"unit_price\":\"748.26\"},{\"description\":\"Premium cable assemblies\",\"quantity\":30,\"unit_price\":\"1474.64\"},{\"description\":\"Recycled cable assemblies\",\"quantity\":34,\"unit_price\":\"299.89\"},{\"description\":\"Premium steel brackets\",\"quantity\":25,\"unit_price\":\"15.61\"},{\"description\":\"Heavy-duty server rack rental\",\"quantity\":23,\"unit_price\":\"131.89\"},{\"description\":\"Premium LED panels\",\"quantity\":49,\"unit_price\":\"7.16\"},{\"description\":\"Annual cable assemblies\",\"quantity\":13,\"unit_price\":\"214.06\"}],\"subtotal\":\"94906.94\",\"tax\":\"0.00\",\"total\":\"94906.94\"}",
+   "cost": "0",
+   "document_sha256": "cf11303dba7772cfc5d4f6b5a69cfd680c85010ce9e5c238802b9f63c17b3835",
+   "latency_ms": 4831,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 772
+  },
+  "sample-041": {
+   "completion_tokens": 537,
+   "content": "{\"vendor_name\":\"Veltora Logistics GmbH\",\"invoice_number\":\"BL-2026-000040\",\"issue_date\":\"2026-08-09\",\"due_date\":\"2026-10-08\",\"currency\":\"EUR\",\"line_items\":[{\"description\":\"Annual training session\",\"quantity\":6,\"unit_price\":\"218.25\"},{\"description\":\"Compact calibration service\",\"quantity\":21,\"unit_price\":\"914.54\"},{\"description\":\"Annual cable assemblies\",\"quantity\":4,\"unit_price\":\"192.52\"}],\"subtotal\":\"21284.92\",\"tax\":\"1064.25\",\"total\":\"22349.17\"}",
+   "cost": "0",
+   "document_sha256": "1f5f62edb29fbfb4bd80b248604420c435de280df9f62a36f80079d96a4bdab2",
+   "latency_ms": 2440,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 636
+  },
+  "sample-042": {
+   "completion_tokens": 781,
+   "content": "{\"vendor_name\":\"Pellusk Print Works\",\"invoice_number\":\"IN-2026-000041\",\"issue_date\":\"2026-07-10\",\"due_date\":\"2026-07-24\",\"currency\":\"GBP\",\"line_items\":[{\"description\":\"Compact server rack rental\",\"quantity\":26,\"unit_price\":\"211.60\"},{\"description\":\"Heavy-duty support hours\",\"quantity\":43,\"unit_price\":\"17.04\"},{\"description\":\"Heavy-duty support hours\",\"quantity\":20,\"unit_price\":\"77.88\"},{\"description\":\"Premium calibration service\",\"quantity\":24,\"unit_price\":\"18.72\"},{\"description\":\"Compact training session\",\"quantity\":41,\"unit_price\":\"17.79\"},{\"description\":\"Custom pallet wrap\",\"quantity\":36,\"unit_price\":\"19.39\"},{\"description\":\"Heavy-duty calibration service\",\"quantity\":41,\"unit_price\":\"8.78\"}],\"subtotal\":\"10028.61\",\"tax\":\"501.43\",\"total\":\"10530.04\"}",
+   "cost": "0",
+   "document_sha256": "d375c0dc2e80c6be17e02548fddf2a6b963eba30503838a3df8ca97cc9f700c5",
+   "latency_ms": 2991,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 727
+  },
+  "sample-043": {
+   "completion_tokens": 706,
+   "content": "{\"vendor_name\":\"Wexlava Catering Ltd\",\"invoice_number\":\"IN-2026-000042\",\"issue_date\":\"2026-11-26\",\"due_date\":\"2026-12-26\",\"currency\":\"AUD\",\"line_items\":[{\"description\":\"Recycled site survey\",\"quantity\":38,\"unit_price\":\"7.89\"},{\"description\":\"Premium cable assemblies\",\"quantity\":49,\"unit_price\":\"7.33\"},{\"description\":\"Heavy-duty calibration service\",\"quantity\":8,\"unit_price\":\"157.74\"},{\"description\":\"Compact LED panels\",\"quantity\":36,\"unit_price\":\"980.20\"},{\"description\":\"Custom LED panels\",\"quantity\":12,\"unit_price\":\"10.70\"},{\"description\":\"Standard label rolls\",\"quantity\":25,\"unit_price\":\"1566.66\"}],\"subtotal\":\"76503.01\",\"tax\":\"7650.30\",\"total\":\"84153.31\"}",
+   "cost": "0",
+   "document_sha256": "e204c70c6d5e611d4587d99ad299e78be876dd6c8d8c867f1912a3aa334a4e0a",
+   "latency_ms": 3474,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 718
+  },
+  "sample-044": {
+   "completion_tokens": 422,
+   "content": "{\"vendor_name\":\"VELTORA LOGISTICS GMBH\",\"invoice_number\":\"INV-2026-000043\",\"issue_date\":\"2026-06-03\",\"due_date\":\"2026-08-02\",\"currency\":\"EUR\",\"line_items\":[{\"description\":\"Recycled cable assemblies\",\"quantity\":40,\"unit_price\":\"1171.90\"},{\"description\":\"Standard steel brackets\",\"quantity\":28,\"unit_price\":\"1680.60\"}],\"subtotal\":\"93932.80\",\"tax\":\"0.00\",\"total\":\"93932.80\"}",
+   "cost": "0",
+   "document_sha256": "28de1a6620d2efcd0006c19d2df94034d4fa6d1454978964b44a6c4f8e679d11",
+   "latency_ms": 1862,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 576
+  },
+  "sample-045": {
+   "completion_tokens": 600,
+   "content": "{\"vendor_name\":\"Thalent Instruments AG\",\"invoice_number\":\"BL-2026-000044\",\"issue_date\":\"2026-11-19\",\"due_date\":\"2027-01-03\",\"currency\":\"CHF\",\"line_items\":[{\"description\":\"Premium steel brackets\",\"quantity\":45,\"unit_price\":\"6.42\"},{\"description\":\"Premium steel brackets\",\"quantity\":13,\"unit_price\":\"97.28\"},{\"description\":\"Compact pallet wrap\",\"quantity\":32,\"unit_price\":\"19.18\"},{\"description\":\"Standard printer toner\",\"quantity\":12,\"unit_price\":\"334.27\"},{\"description\":\"Premium steel brackets\",\"quantity\":16,\"unit_price\":\"1200.47\"},{\"description\":\"Premium cable assemblies\",\"quantity\":38,\"unit_price\":\"85.32\"}],\"subtotal\":\"28628.22\",\"tax\":\"5725.64\",\"total\":\"34353.86\"}",
+   "cost": "0",
+   "document_sha256": "b7cbe6e91227754b8dcec151b2f77f384d01dfca39a4f0e7020bb472d2100029",
+   "latency_ms": 3023,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 679
+  },
+  "sample-046": {
+   "completion_tokens": 302,
+   "content": "{\"vendor_name\":\"Pellusk Print Works\",\"invoice_number\":\"IN-2026-000045\",\"issue_date\":\"2026-03-11\",\"due_date\":\"2026-05-10\",\"currency\":\"GBP\",\"line_items\":[{\"description\":\"Custom packing crates\",\"quantity\":19,\"unit_price\":\"1905.69\"},{\"description\":\"Heavy-duty printer toner\",\"quantity\":2,\"unit_price\":\"663.83\"}],\"subtotal\":\"37535.77\",\"tax\":\"2815.18\",\"total\":\"40350.95\"}",
+   "cost": "0",
+   "document_sha256": "eaddcc05f91c8b16c0983c9452d8d0e52dc72dc5f6bec7c32f9e9c420ec393ae",
+   "latency_ms": 1562,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 608
+  },
+  "sample-047": {
+   "completion_tokens": 675,
+   "content": "{\"vendor_name\":\"Quarnava Hardware Inc.\",\"invoice_number\":\"IN-2026-000046\",\"issue_date\":\"2026-06-29\",\"due_date\":\"2026-07-29\",\"currency\":\"USD\",\"line_items\":[{\"description\":\"Annual printer toner\",\"quantity\":27,\"unit_price\":\"8.90\"},{\"description\":\"Custom server rack rental\",\"quantity\":32,\"unit_price\":\"44.34\"},{\"description\":\"Standard safety gloves\",\"quantity\":29,\"unit_price\":\"226.96\"},{\"description\":\"Heavy-duty steel brackets\",\"quantity\":27,\"unit_price\":\"40.20\"},{\"description\":\"Compact calibration service\",\"quantity\":49,\"unit_price\":\"6.33\"},{\"description\":\"Custom training session\",\"quantity\":14,\"unit_price\":\"24.66\"},{\"description\":\"Custom steel brackets\",\"quantity\":21,\"unit_price\":\"26.43\"}],\"subtotal\":\"10536.86\",\"tax\":\"0.00\",\"total\":\"10536.86\"}",
+   "cost": "0",
+   "document_sha256": "ae411d2983b7ce0261761d6294e93610e746a9163085c7313b3e6ddbf84a0e8c",
+   "latency_ms": 3138,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 730
+  },
+  "sample-048": {
+   "completion_tokens": 534,
+   "content": "{\"vendor_name\":\"Thalent Instruments AG\",\"invoice_number\":\"BL-2026-000047\",\"issue_date\":\"2026-02-04\",\"due_date\":\"2026-04-05\",\"currency\":\"CHF\",\"line_items\":[{\"description\":\"Custom calibration service\",\"quantity\":37,\"unit_price\":\"14.99\"},{\"description\":\"Custom packing crates\",\"quantity\":38,\"unit_price\":\"28.76\"},{\"description\":\"Annual safety gloves\",\"quantity\":27,\"unit_price\":\"1465.12\"},{\"description\":\"Annual training session\",\"quantity\":24,\"unit_price\":\"5.46\"}],\"subtotal\":\"41336.79\",\"tax\":\"0.00\",\"total\":\"41336.79\"}",
+   "cost": "0",
+   "document_sha256": "5ae23cf7cb9455d0fcf9b8c30f46ac77468619783ca52be7865817ea5628c1bc",
+   "latency_ms": 2504,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 660
+  },
+  "sample-049": {
+   "completion_tokens": 488,
+   "content": "{\"vendor_name\":\"Veltora Logistics GmbH\",\"invoice_number\":\"INV-2026-000048\",\"issue_date\":\"2026-03-11\",\"due_date\":\"2026-04-10\",\"currency\":\"EUR\",\"line_items\":[{\"description\":\"Premium server rack rental\",\"quantity\":35,\"unit_price\":\"230.47\"},{\"description\":\"Compact safety gloves\",\"quantity\":49,\"unit_price\":\"1897.27\"},{\"description\":\"Custom site survey\",\"quantity\":35,\"unit_price\":\"2140.52\"},{\"description\":\"Compact label rolls\",\"quantity\":48,\"unit_price\":\"12.28\"},{\"description\":\"Premium packing crates\",\"quantity\":11,\"unit_price\":\"4.58\"}],\"subtotal\":\"176590.70\",\"tax\":\"8829.54\",\"total\":\"185420.24\"}",
+   "cost": "0",
+   "document_sha256": "6265cefba8d3ea55bf578e3ff49186796440be0b38bd3748cb0215f963cdfaee",
+   "latency_ms": 2184,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 680
+  },
+  "sample-050": {
+   "completion_tokens": 452,
+   "content": "{\"vendor_name\":\"Frossith Software Oy\",\"invoice_number\":\"IN-2026-000049\",\"issue_date\":\"2026-09-07\",\"due_date\":\"2026-11-06\",\"currency\":\"SEK\",\"line_items\":[{\"description\":\"Standard label rolls\",\"quantity\":8,\"unit_price\":\"10.48\"},{\"description\":\"Compact office chairs\",\"quantity\":27,\"unit_price\":\"276.12\"},{\"description\":\"Custom site survey\",\"quantity\":27,\"unit_price\":\"631.98\"},{\"description\":\"Heavy-duty office chairs\",\"quantity\":49,\"unit_price\":\"7.44\"}],\"subtotal\":\"24967.10\",\"tax\":\"1248.36\",\"total\":\"26215.46\"}",
+   "cost": "0",
+   "document_sha256": "7ea6b25c0f788ce8f1ac70a5b9fbc2829c0a43d055f1e6e28d30b5587a9f2f34",
+   "latency_ms": 1968,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 663
+  },
+  "sample-051": {
+   "completion_tokens": 332,
+   "content": "{\"vendor_name\":\"Frossith Software Oy\",\"invoice_number\":\"IN-2026-000050\",\"issue_date\":\"2026-09-27\",\"due_date\":\"2026-11-11\",\"currency\":\"SEK\",\"line_items\":[{\"description\":\"Heavy-duty pallet wrap\",\"quantity\":3,\"unit_price\":\"2051.06\"}],\"subtotal\":\"6153.18\",\"tax\":\"615.32\",\"total\":\"6768.50\"}",
+   "cost": "0",
+   "document_sha256": "01209d678453f0fc12b3a8abb0bbdaaed70518a2912cac98e56e476ff6fda086",
+   "latency_ms": 1655,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 571
+  },
+  "sample-052": {
+   "completion_tokens": 641,
+   "content": "{\"vendor_name\":\"Quarnava Hardware Inc.\",\"invoice_number\":\"BL-2026-000051\",\"issue_date\":\"2026-06-12\",\"due_date\":\"2026-07-27\",\"currency\":\"USD\",\"line_items\":[{\"description\":\"Annual printer toner\",\"quantity\":14,\"unit_price\":\"35.89\"},{\"description\":\"Heavy-duty server rack rental\",\"quantity\":14,\"unit_price\":\"127.14\"},{\"description\":\"Standard safety gloves\",\"quantity\":15,\"unit_price\":\"10.24\"},{\"description\":\"Standard cable assemblies\",\"quantity\":8,\"unit_price\":\"134.92\"},{\"description\":\"Custom calibration service\",\"quantity\":46,\"unit_price\":\"306.76\"},{\"description\":\"Premium pallet wrap\",\"quantity\":1,\"unit_price\":\"613.03\"},{\"description\":\"Premium LED panels\",\"quantity\":4,\"unit_price\":\"324.23\"}],\"subtotal\":\"19536.29\",\"tax\":\"1953.63\",\"total\":\"21489.92\"}",
+   "cost": "0",
+   "document_sha256": "373e4062dc8af2757777f2babccd677167b175cdfc17435d9fc96d75a0da5fba",
+   "latency_ms": 2329,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 736
+  },
+  "sample-053": {
+   "completion_tokens": 714,
+   "content": "{\"vendor_name\":\"Frossith Software Oy\",\"invoice_number\":\"IN-2026-000052\",\"issue_date\":\"2026-01-08\",\"due_date\":\"2026-02-22\",\"currency\":\"SEK\",\"line_items\":[{\"description\":\"Heavy-duty office chairs\",\"quantity\":18,\"unit_price\":\"31.82\"},{\"description\":\"Recycled training session\",\"quantity\":32,\"unit_price\":\"22.01\"},{\"description\":\"Premium cable assemblies\",\"quantity\":30,\"unit_price\":\"5.02\"},{\"description\":\"Custom safety gloves\",\"quantity\":22,\"unit_price\":\"247.22\"},{\"description\":\"Heavy-duty support hours\",\"quantity\":39,\"unit_price\":\"360.76\"},{\"description\":\"Annual support hours\",\"quantity\":24,\"unit_price\":\"7.40\"},{\"description\":\"Annual training session\",\"quantity\":9,\"unit_price\":\"629.07\"},{\"description\":\"Annual packing crates\",\"quantity\":3,\"unit_price\":\"245.98\"}],\"subtotal\":\"27513.33\",\"tax\":\"5502.67\",\"total\":\"33016.00\"}",
+   "cost": "0",
+   "document_sha256": "95e31e03b3860cde31e3f34d448b53de7a7ea745c209e0cd32de17531a2300f2",
+   "latency_ms": 2696,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 722
+  },
+  "sample-054": {
+   "completion_tokens": 599,
+   "content": "{\"vendor_name\":\"Veltora Logistics GmbH\",\"invoice_number\":null,\"issue_date\":\"2026-07-30\",\"due_date\":\"2026-09-28\",\"currency\":\"EUR\",\"line_items\":[{\"description\":\"Premium cable assemblies\",\"quantity\":35,\"unit_price\":\"132.03\"},{\"description\":\"Recycled training session\",\"quantity\":23,\"unit_price\":\"57.49\"},{\"description\":\"Recycled safety gloves\",\"quantity\":30,\"unit_price\":\"5.04\"},{\"description\":\"Custom LED panels\",\"quantity\":9,\"unit_price\":\"172.89\"},{\"description\":\"Heavy-duty label rolls\",\"quantity\":44,\"unit_price\":\"49.07\"},{\"description\":\"Compact LED panels\",\"quantity\":15,\"unit_price\":\"27.33\"},{\"description\":\"Heavy-duty calibration service\",\"quantity\":15,\"unit_price\":\"287.11\"}],\"subtotal\":\"14526.21\",\"tax\":\"1452.62\",\"total\":\"15978.83\"}",
+   "cost": "0",
+   "document_sha256": "b5a95e8147dfc0cb42bd2ab6db91e6eaa61cf31c0fb71fe5e6edcab0b2a9df0f",
+   "latency_ms": 2589,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 723
+  },
+  "sample-055": {
+   "completion_tokens": 639,
+   "content": "{\"vendor_name\":\"Frossith Software Oy\",\"invoice_number\":\"BL-2026-000054\",\"issue_date\":\"2026-11-02\",\"due_date\":\"2026-11-16\",\"currency\":\"SEK\",\"line_items\":[{\"description\":\"Annual steel brackets\",\"quantity\":42,\"unit_price\":\"573.68\"},{\"description\":\"Recycled calibration service\",\"quantity\":5,\"unit_price\":\"1224.39\"},{\"description\":\"Premium packing crates\",\"quantity\":17,\"unit_price\":\"56.38\"},{\"description\":\"Compact office chairs\",\"quantity\":37,\"unit_price\":\"183.80\"},{\"description\":\"Heavy-duty calibration service\",\"quantity\":32,\"unit_price\":\"4.70\"},{\"description\":\"Annual packing crates\",\"quantity\":8,\"unit_price\":\"6.88\"},{\"description\":\"Annual pallet wrap\",\"quantity\":2,\"unit_price\":\"315.77\"}],\"subtotal\":\"38812.55\",\"tax\":\"1940.63\",\"total\":\"40753.18\"}",
+   "cost": "0",
+   "document_sha256": "d52edf458268ed851c9cef3a6b6f44c146f6ad2bed6e46013d1de70a90981a74",
+   "latency_ms": 2499,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 732
+  },
+  "sample-056": {
+   "completion_tokens": 468,
+   "content": "{\"vendor_name\":\"Pellusk Print Works\",\"invoice_number\":\"BL-2026-000055\",\"issue_date\":\"2026-11-22\",\"due_date\":\"2027-01-06\",\"currency\":\"GBP\",\"line_items\":[{\"description\":\"Compact steel brackets\",\"quantity\":42,\"unit_price\":\"13.35\"},{\"description\":\"Standard training session\",\"quantity\":35,\"unit_price\":\"846.56\"},{\"description\":\"Compact calibration service\",\"quantity\":24,\"unit_price\":\"147.22\"}],\"subtotal\":\"33723.58\",\"tax\":\"2529.27\",\"total\":\"36252.85\"}",
+   "cost": "0",
+   "document_sha256": "1a74b4eda84f95828c347b751538bdcfe3c8670dd0b461a2e70560b4524b5dac",
+   "latency_ms": 2086,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 637
+  },
+  "sample-057": {
+   "completion_tokens": 698,
+   "content": "{\"vendor_name\":\"Veltora Logistics GmbH\",\"invoice_number\":\"IN-2026-000056\",\"issue_date\":\"2026-06-24\",\"due_date\":\"2026-07-08\",\"currency\":\"EUR\",\"line_items\":[{\"description\":\"Compact packing crates\",\"quantity\":16,\"unit_price\":\"82.16\"},{\"description\":\"Annual printer toner\",\"quantity\":22,\"unit_price\":\"12.45\"},{\"description\":\"Compact cable assemblies\",\"quantity\":1,\"unit_price\":\"30.52\"},{\"description\":\"Premium server rack rental\",\"quantity\":37,\"unit_price\":\"108.75\"},{\"description\":\"Annual steel brackets\",\"quantity\":27,\"unit_price\":\"168.54\"},{\"description\":\"Annual packing crates\",\"quantity\":3,\"unit_price\":\"3.27\"},{\"description\":\"Annual steel brackets\",\"quantity\":37,\"unit_price\":\"190.87\"},{\"description\":\"Premium cable assemblies\",\"quantity\":41,\"unit_price\":\"7.07\"}],\"subtotal\":\"17555.18\",\"tax\":\"1316.64\",\"total\":\"18871.82\"}",
+   "cost": "0",
+   "document_sha256": "2b5d5a888049ad504b03a986fe023e77d231cf64b6cabfcea09d72f311b03a0e",
+   "latency_ms": 2612,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 728
+  },
+  "sample-058": {
+   "completion_tokens": 523,
+   "content": "{\"vendor_name\":\"Corvilo Supply Co.\",\"invoice_number\":\"IN-2026-000057\",\"issue_date\":\"2026-09-08\",\"due_date\":\"2026-11-07\",\"currency\":\"CAD\",\"line_items\":[{\"description\":\"Compact steel brackets\",\"quantity\":45,\"unit_price\":\"186.96\"},{\"description\":\"Custom printer toner\",\"quantity\":12,\"unit_price\":\"532.21\"},{\"description\":\"Standard safety gloves\",\"quantity\":8,\"unit_price\":\"13.41\"},{\"description\":\"Heavy-duty packing crates\",\"quantity\":17,\"unit_price\":\"19.95\"},{\"description\":\"Premium cable assemblies\",\"quantity\":4,\"unit_price\":\"77.74\"}],\"subtotal\":\"15557.11\",\"tax\":\"1555.71\",\"total\":\"17112.82\"}",
+   "cost": "0",
+   "document_sha256": "a9171a304ac3cb00c8a69774074f52d8c1d3f5dd8811d1b56f19cd883f2b0e99",
+   "latency_ms": 2664,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 646
+  },
+  "sample-059": {
+   "completion_tokens": 768,
+   "content": "{\"vendor_name\":\"WEXLAVA CATERING LTD\",\"invoice_number\":\"IN-2026-000058\",\"issue_date\":\"2026-09-15\",\"due_date\":\"2026-09-29\",\"currency\":\"AUD\",\"line_items\":[{\"description\":\"Custom safety gloves\",\"quantity\":17,\"unit_price\":\"1966.92\"},{\"description\":\"Compact office chairs\",\"quantity\":36,\"unit_price\":\"6.08\"},{\"description\":\"Recycled LED panels\",\"quantity\":4,\"unit_price\":\"269.19\"},{\"description\":\"Custom support hours\",\"quantity\":19,\"unit_price\":\"1255.16\"},{\"description\":\"Custom support hours\",\"quantity\":27,\"unit_price\":\"76.03\"},{\"description\":\"Annual printer toner\",\"quantity\":48,\"unit_price\":\"742.43\"},{\"description\":\"Custom calibration service\",\"quantity\":6,\"unit_price\":\"10.03\"}],\"subtotal\":\"96330.95\",\"tax\":\"4816.55\",\"total\":\"101147.50\"}",
+   "cost": "0",
+   "document_sha256": "a518308b5ed898e746fba14efd37bbffbba057219830f1f88370464d2530a70e",
+   "latency_ms": 2969,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 711
+  },
+  "sample-060": {
+   "completion_tokens": 572,
+   "content": "{\"vendor_name\":\"Frossith Software Oy\",\"invoice_number\":\"INV-2026-000059\",\"issue_date\":\"2026-03-21\",\"due_date\":\"2026-04-04\",\"currency\":\"SEK\",\"line_items\":[{\"description\":\"Compact packing crates\",\"quantity\":28,\"unit_price\":\"25.51\"},{\"description\":\"Recycled packing crates\",\"quantity\":5,\"unit_price\":\"7.17\"},{\"description\":\"Standard calibration service\",\"quantity\":7,\"unit_price\":\"4.69\"},{\"description\":\"Standard cable assemblies\",\"quantity\":12,\"unit_price\":\"37.99\"},{\"description\":\"Standard label rolls\",\"quantity\":46,\"unit_price\":\"48.57\"},{\"description\":\"Compact packing crates\",\"quantity\":21,\"unit_price\":\"1927.95\"}],\"subtotal\":\"43960.01\",\"tax\":\"4396.00\",\"total\":\"48356.01\"}",
+   "cost": "0",
+   "document_sha256": "b6c7b7513c43992e487472aef3687808ee60ab483798f886883e0046b04d5d27",
+   "latency_ms": 2224,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 703
+  },
+  "sample-061": {
+   "completion_tokens": 698,
+   "content": "{\"vendor_name\":\"Frossith Software Oy\",\"invoice_number\":\"BL-2026-000060\",\"issue_date\":\"2026-07-15\",\"due_date\":\"2026-08-29\",\"currency\":\"SEK\",\"line_items\":[{\"description\":\"Annual support hours\",\"quantity\":14,\"unit_price\":\"2204.87\"},{\"description\":\"Custom printer toner\",\"quantity\":38,\"unit_price\":\"105.35\"},{\"description\":\"Recycled office chairs\",\"quantity\":49,\"unit_price\":\"379.57\"},{\"description\":\"Recycled steel brackets\",\"quantity\":14,\"unit_price\":\"1385.67\"},{\"description\":\"Heavy-duty LED panels\",\"quantity\":46,\"unit_price\":\"607.72\"},{\"description\":\"Compact packing crates\",\"quantity\":6,\"unit_price\":\"538.19\"},{\"description\":\"Premium server rack rental\",\"quantity\":11,\"unit_price\":\"1038.20\"},{\"description\":\"Compact packing crates\",\"quantity\":20,\"unit_price\":\"2249.33\"}],\"subtotal\":\"160460.85\",\"tax\":\"8023.04\",\"total\":\"168483.89\"}",
+   "cost": "0",
+   "document_sha256": "18ac2021b204c332979da6b5d65e8387ffbc06229ca6a8ac3c696a9ac5469bd7",
+   "latency_ms": 2541,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 745
+  },
+  "sample-062": {
+   "completion_tokens": 413,
+   "content": "{\"vendor_name\":\"Frossith Software Oy\",\"invoice_number\":\"INV-2026-000061\",\"issue_date\":\"2026-04-19\",\"due_date\":\"2026-05-19\",\"currency\":\"SEK\",\"line_items\":[{\"description\":\"Heavy-duty safety gloves\",\"quantity\":18,\"unit_price\":\"283.01\"},{\"description\":\"Annual training session\",\"quantity\":22,\"unit_price\":\"1895.96\"}],\"subtotal\":\"46805.30\",\"tax\":\"3510.40\",\"total\":\"50315.70\"}",
+   "cost": "0",
+   "document_sha256": "a4badc2855975a42cf45a9b18501d26248c7899a0545e82bdfaf6bf5de3076dc",
+   "latency_ms": 1935,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 627
+  },
+  "sample-063": {
+   "completion_tokens": 696,
+   "content": "{\"vendor_name\":\"Pellusk Print Works\",\"invoice_number\":\"IN-2026-000062\",\"issue_date\":\"2026-04-15\",\"due_date\":\"2026-06-14\",\"currency\":\"GBP\",\"line_items\":[{\"description\":\"Heavy-duty safety gloves\",\"quantity\":20,\"unit_price\":\"1135.29\"},{\"description\":\"Heavy-duty cable assemblies\",\"quantity\":6,\"unit_price\":\"3.24\"},{\"description\":\"Premium printer toner\",\"quantity\":17,\"unit_price\":\"252.06\"},{\"description\":\"Recycled calibration service\",\"quantity\":16,\"unit_price\":\"55.08\"},{\"description\":\"Standard office chairs\",\"quantity\":34,\"unit_price\":\"1561.66\"},{\"description\":\"Annual calibration service\",\"quantity\":20,\"unit_price\":\"343.53\"},{\"description\":\"Heavy-duty steel brackets\",\"quantity\":30,\"unit_price\":\"40.20\"},{\"description\":\"Recycled LED panels\",\"quantity\":20,\"unit_price\":\"23.81\"}],\"subtotal\":\"89540.78\",\"tax\":\"8954.08\",\"total\":\"98494.86\"}",
+   "cost": "0",
+   "document_sha256": "56de6a017b870404dddd4e5124fed79409e391dbcb36171382c0857b409d75b2",
+   "latency_ms": 2741,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 740
+  },
+  "sample-064": {
+   "completion_tokens": 268,
+   "content": "{\"vendor_name\":\"Corvilo Supply Co.\",\"invoice_number\":\"INV-2026-000063\",\"issue_date\":\"2026-02-12\",\"due_date\":\"2026-03-14\",\"currency\":\"CAD\",\"line_items\":[{\"description\":\"Annual printer toner\",\"quantity\":25,\"unit_price\":\"40.93\"}],\"subtotal\":\"1023.25\",\"tax\":\"0.00\",\"total\":\"1023.25\"}",
+   "cost": "0",
+   "document_sha256": "c4cb095231efd90d0b09e64148ed0e3309d94af04317fa7567c787c2127ec182",
+   "latency_ms": 1306,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 565
+  },
+  "sample-065": {
+   "completion_tokens": 720,
+   "content": "{\"vendor_name\":\"Veltora Logistics GmbH\",\"invoice_number\":\"INV-2026-000064\",\"issue_date\":\"2026-10-12\",\"due_date\":\"2026-11-26\",\"currency\":\"EUR\",\"line_items\":[{\"description\":\"Annual cable assemblies\",\"quantity\":27,\"unit_price\":\"329.25\"},{\"description\":\"Premium cable assemblies\",\"quantity\":13,\"unit_price\":\"570.41\"},{\"description\":\"Heavy-duty steel brackets\",\"quantity\":26,\"unit_price\":\"32.13\"},{\"description\":\"Custom packing crates\",\"quantity\":8,\"unit_price\":\"76.50\"},{\"description\":\"Heavy-duty office chairs\",\"quantity\":31,\"unit_price\":\"3.60\"},{\"description\":\"Compact pallet wrap\",\"quantity\":20,\"unit_price\":\"3.15\"},{\"description\":\"Premium packing crates\",\"quantity\":42,\"unit_price\":\"270.96\"}],\"subtotal\":\"29307.38\",\"tax\":\"1465.37\",\"total\":\"30772.75\"}",
+   "cost": "0",
+   "document_sha256": "3224abbcbbe87f01408b2263730ab47ee6f1b5bba58bcec87752f65657c04aeb",
+   "latency_ms": 2836,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 738
+  },
+  "sample-066": {
+   "completion_tokens": 746,
+   "content": "{\"vendor_name\":\"VELTORA LOGISTICS GMBH\",\"invoice_number\":\"BL-2026-000065\",\"issue_date\":\"2026-05-04\",\"due_date\":\"2026-06-18\",\"currency\":\"EUR\",\"line_items\":[{\"description\":\"Custom server rack rental\",\"quantity\":36,\"unit_price\":\"57.92\"},{\"description\":\"Compact server rack rental\",\"quantity\":36,\"unit_price\":\"5.09\"},{\"description\":\"Compact label rolls\",\"quantity\":20,\"unit_price\":\"344.20\"},{\"description\":\"Standard cable assemblies\",\"quantity\":25,\"unit_price\":\"17.45\"},{\"description\":\"Standard steel brackets\",\"quantity\":45,\"unit_price\":\"13.76\"},{\"description\":\"Heavy-duty site survey\",\"quantity\":23,\"unit_price\":\"1630.80\"},{\"description\":\"Compact pallet wrap\",\"quantity\":23,\"unit_price\":\"5.87\"},{\"description\":\"Heavy-duty LED panels\",\"quantity\":19,\"unit_price\":\"23.31\"}],\"subtotal\":\"48294.11\",\"tax\":\"4829.41\",\"total\":\"53123.52\"}",
+   "cost": "0",
+   "document_sha256": "a1c179bb0b0c436e32ed49b2021725a1547380bf2b0ad154f4c9089de6ed004d",
+   "latency_ms": 2871,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 736
+  },
+  "sample-067": {
+   "completion_tokens": 386,
+   "content": "{\"vendor_name\":\"Pellusk Print Works\",\"invoice_number\":\"BL-2026-000066\",\"issue_date\":\"2026-02-05\",\"due_date\":\"2026-03-07\",\"currency\":\"GBP\",\"line_items\":[{\"description\":\"Premium support hours\",\"quantity\":19,\"unit_price\":\"63.24\"},{\"description\":\"Premium LED panels\",\"quantity\":4,\"unit_price\":\"16.76\"},{\"description\":\"Standard LED panels\",\"quantity\":16,\"unit_price\":\"283.00\"}],\"subtotal\":\"5796.60\",\"tax\":\"0.00\",\"total\":\"5796.60\"}",
+   "cost": "0",
+   "document_sha256": "05bbd0d9e5484106bbaa979dac0de72f40c1fff9313545ed8f17453e7b56396d",
+   "latency_ms": 1661,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 579
+  },
+  "sample-068": {
+   "completion_tokens": 789,
+   "content": "{\"vendor_name\":\"Corvilo Supply Co.\",\"invoice_number\":\"BL-2026-000067\",\"issue_date\":\"2026-04-03\",\"due_date\":\"2026-05-03\",\"currency\":\"CAD\",\"line_items\":[{\"description\":\"Recycled pallet wrap\",\"quantity\":15,\"unit_price\":\"1302.63\"},{\"description\":\"Premium printer toner\",\"quantity\":20,\"unit_price\":\"712.59\"},{\"description\":\"Recycled printer toner\",\"quantity\":36,\"unit_price\":\"65.92\"},{\"description\":\"Annual safety gloves\",\"quantity\":49,\"unit_price\":\"245.09\"},{\"description\":\"Heavy-duty calibration service\",\"quantity\":37,\"unit_price\":\"421.70\"},{\"description\":\"Compact training session\",\"quantity\":49,\"unit_price\":\"180.01\"}],\"subtotal\":\"72597.17\",\"tax\":\"0.00\",\"total\":\"72622.94\"}",
+   "cost": "0",
+   "document_sha256": "da4545c13073e8208ce695d9eb40746a71a2f2aaad9a8eec081156de41ec8618",
+   "latency_ms": 3064,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 761
+  },
+  "sample-069": {
+   "completion_tokens": 566,
+   "content": "{\"vendor_name\":\"Pellusk Print Works\",\"invoice_number\":\"BL-2026-000068\",\"issue_date\":\"2026-01-20\",\"due_date\":\"2026-03-21\",\"currency\":\"GBP\",\"line_items\":[{\"description\":\"Standard site survey\",\"quantity\":5,\"unit_price\":\"1643.31\"},{\"description\":\"Custom cable assemblies\",\"quantity\":27,\"unit_price\":\"3.02\"},{\"description\":\"Custom calibration service\",\"quantity\":25,\"unit_price\":\"19.11\"},{\"description\":\"Compact calibration service\",\"quantity\":25,\"unit_price\":\"95.14\"}],\"subtotal\":\"11154.34\",\"tax\":\"836.58\",\"total\":\"11990.92\"}",
+   "cost": "0",
+   "document_sha256": "9bf01091c5fa032fe8506b02751c9c4dfb1e1776bc03f7d45c890a7070855bf3",
+   "latency_ms": 2285,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 673
+  },
+  "sample-070": {
+   "completion_tokens": 691,
+   "content": "{\"vendor_name\":\"Pellusk Print Works\",\"invoice_number\":\"BL-2026-000069\",\"issue_date\":\"2026-05-14\",\"due_date\":\"2026-06-28\",\"currency\":\"GBP\",\"line_items\":[{\"description\":\"Custom calibration service\",\"quantity\":21,\"unit_price\":\"629.03\"},{\"description\":\"Heavy-duty calibration service\",\"quantity\":17,\"unit_price\":\"16.68\"},{\"description\":\"Heavy-duty server rack rental\",\"quantity\":38,\"unit_price\":\"60.69\"},{\"description\":\"Annual server rack rental\",\"quantity\":38,\"unit_price\":\"14.94\"},{\"description\":\"Annual support hours\",\"quantity\":5,\"unit_price\":\"6.60\"},{\"description\":\"Heavy-duty support hours\",\"quantity\":31,\"unit_price\":\"151.28\"},{\"description\":\"Standard calibration service\",\"quantity\":29,\"unit_price\":\"4.95\"}],\"subtotal\":\"21233.36\",\"tax\":\"4246.67\",\"total\":\"25480.03\"}",
+   "cost": "0",
+   "document_sha256": "278cdcff25acd6148fb820163b413bcbf7dd89ddecd8d1efd1eac3eb3f7fd37e",
+   "latency_ms": 2672,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 732
+  },
+  "sample-071": {
+   "completion_tokens": 622,
+   "content": "{\"vendor_name\":\"Veltora Logistics GmbH\",\"invoice_number\":\"BL-2026-000070\",\"issue_date\":\"2026-09-29\",\"due_date\":\"2026-10-13\",\"currency\":\"EUR\",\"line_items\":[{\"description\":\"Custom label rolls\",\"quantity\":9,\"unit_price\":\"508.68\"},{\"description\":\"Custom label rolls\",\"quantity\":23,\"unit_price\":\"336.88\"},{\"description\":\"Heavy-duty safety gloves\",\"quantity\":39,\"unit_price\":\"11.27\"},{\"description\":\"Heavy-duty safety gloves\",\"quantity\":28,\"unit_price\":\"9.24\"},{\"description\":\"Compact pallet wrap\",\"quantity\":3,\"unit_price\":\"13.42\"},{\"description\":\"Compact training session\",\"quantity\":25,\"unit_price\":\"474.09\"}],\"subtotal\":\"24917.12\",\"tax\":\"2491.71\",\"total\":\"27408.83\"}",
+   "cost": "0",
+   "document_sha256": "ea9e8a788a3fec4c3028ac6bf37bde0885d0d257a1a99df99c33d401d15731bd",
+   "latency_ms": 4500,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 675
+  },
+  "sample-072": {
+   "completion_tokens": 558,
+   "content": "{\"vendor_name\":\"Thalent Instruments AG\",\"invoice_number\":\"INV-2026-000071\",\"issue_date\":\"2026-02-19\",\"due_date\":\"2026-03-05\",\"currency\":\"CHF\",\"line_items\":[{\"description\":\"Annual server rack rental\",\"quantity\":7,\"unit_price\":\"1617.94\"},{\"description\":\"Standard safety gloves\",\"quantity\":38,\"unit_price\":\"355.82\"},{\"description\":\"Compact safety gloves\",\"quantity\":36,\"unit_price\":\"19.24\"},{\"description\":\"Custom server rack rental\",\"quantity\":43,\"unit_price\":\"128.47\"},{\"description\":\"Compact printer toner\",\"quantity\":36,\"unit_price\":\"1150.32\"},{\"description\":\"Annual training session\",\"quantity\":41,\"unit_price\":\"544.99\"}],\"subtotal\":\"94819.70\",\"tax\":\"7111.48\",\"total\":\"101931.18\"}",
+   "cost": "0",
+   "document_sha256": "03d76f5921ed636d7531c3f66e85e4cf26ddff37dae277b70e950c7c8f53cbe0",
+   "latency_ms": 2366,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 707
+  },
+  "sample-073": {
+   "completion_tokens": 288,
+   "content": "{\"vendor_name\":\"Wexlava Catering Ltd\",\"invoice_number\":\"IN-2026-000072\",\"issue_date\":\"2026-06-19\",\"due_date\":\"2026-07-19\",\"currency\":\"AUD\",\"line_items\":[{\"description\":\"Compact cable assemblies\",\"quantity\":13,\"unit_price\":\"11.45\"}],\"subtotal\":\"148.85\",\"tax\":\"14.89\",\"total\":\"163.74\"}",
+   "cost": "0",
+   "document_sha256": "8d3dac06de3e0ecd588b876daccba8bcf62181a11784a0049e8310b895334088",
+   "latency_ms": 1464,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 559
+  },
+  "sample-074": {
+   "completion_tokens": 463,
+   "content": "{\"vendor_name\":\"Veltora Logistics GmbH\",\"invoice_number\":\"INV-2026-000073\",\"issue_date\":\"2026-01-31\",\"due_date\":\"2026-04-01\",\"currency\":\"EUR\",\"line_items\":[{\"description\":\"Recycled office chairs\",\"quantity\":21,\"unit_price\":\"82.93\"},{\"description\":\"Recycled support hours\",\"quantity\":29,\"unit_price\":\"82.97\"},{\"description\":\"Recycled support hours\",\"quantity\":7,\"unit_price\":\"1387.69\"},{\"description\":\"Recycled safety gloves\",\"quantity\":2,\"unit_price\":\"1224.69\"}],\"subtotal\":\"16310.87\",\"tax\":\"3262.17\",\"total\":\"19573.04\"}",
+   "cost": "0",
+   "document_sha256": "5bc07211801f98b06719142034fe813aeaef18a0ac2b3f7911cf848ca9676bab",
+   "latency_ms": 2090,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 654
+  },
+  "sample-075": {
+   "completion_tokens": 691,
+   "content": "{\"vendor_name\":\"Veltora Logistics GmbH\",\"invoice_number\":\"IN-2026-000074\",\"issue_date\":\"2026-08-04\",\"due_date\":\"2026-10-03\",\"currency\":\"EUR\",\"line_items\":[{\"description\":\"Annual packing crates\",\"quantity\":1,\"unit_price\":\"28.48\"},{\"description\":\"Compact printer toner\",\"quantity\":50,\"unit_price\":\"42.40\"},{\"description\":\"Compact server rack rental\",\"quantity\":32,\"unit_price\":\"7.79\"},{\"description\":\"Premium cable assemblies\",\"quantity\":38,\"unit_price\":\"397.52\"},{\"description\":\"Standard printer toner\",\"quantity\":15,\"unit_price\":\"33.23\"},{\"description\":\"Premium site survey\",\"quantity\":6,\"unit_price\":\"702.63\"},{\"description\":\"Annual printer toner\",\"quantity\":8,\"unit_price\":\"3.00\"},{\"description\":\"Annual printer toner\",\"quantity\":48,\"unit_price\":\"1083.12\"}],\"subtotal\":\"74231.51\",\"tax\":\"5567.36\",\"total\":\"79798.87\"}",
+   "cost": "0",
+   "document_sha256": "40714c4193f2f10601e935d7b6897d545556dc24e84d19b970ef48c8c2d3f04e",
+   "latency_ms": 2684,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 751
+  },
+  "sample-076": {
+   "completion_tokens": 423,
+   "content": "{\"vendor_name\":\"Quarnava Hardware Inc.\",\"invoice_number\":\"BL-2026-000075\",\"issue_date\":\"2026-03-31\",\"due_date\":\"2026-05-15\",\"currency\":\"USD\",\"line_items\":[{\"description\":\"Recycled printer toner\",\"quantity\":17,\"unit_price\":\"135.72\"},{\"description\":\"Compact LED panels\",\"quantity\":32,\"unit_price\":\"754.33\"},{\"description\":\"Annual support hours\",\"quantity\":12,\"unit_price\":\"187.11\"}],\"subtotal\":\"28691.12\",\"tax\":\"0.00\",\"total\":\"28691.12\"}",
+   "cost": "0",
+   "document_sha256": "ba24760f2f444805d7b77d1b3391e4c8679b0bd13528d33cb23c3c1939b7863d",
+   "latency_ms": 1861,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 645
+  },
+  "sample-077": {
+   "completion_tokens": 173,
+   "content": "{\"vendor_name\":\"Quarnava Hardware Inc.\",\"invoice_number\":\"INV-2026-000076\",\"issue_date\":\"2026-02-25\",\"due_date\":\"2026-03-27\",\"currency\":\"USD\",\"line_items\":[{\"description\":\"Compact server rack rental\",\"quantity\":9,\"unit_price\":\"804.65\"},{\"description\":\"Premium pallet wrap\",\"quantity\":16,\"unit_price\":\"46.59\"}],\"subtotal\":\"7987.29\",\"tax\":\"0.00\",\"total\":\"7987.29\"}",
+   "cost": "0",
+   "document_sha256": "0a99ea0b9e9c1b601909ca728837426a9a9557102fd1da688196adf1536543f8",
+   "latency_ms": 936,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 592
+  },
+  "sample-078": {
+   "completion_tokens": 262,
+   "content": "{\"vendor_name\":\"Corvilo Supply Co.\",\"invoice_number\":\"IN-2026-000077\",\"issue_date\":\"2026-12-26\",\"due_date\":\"2027-01-25\",\"currency\":\"CAD\",\"line_items\":[{\"description\":\"Standard pallet wrap\",\"quantity\":4,\"unit_price\":\"813.14\"}],\"subtotal\":\"3252.56\",\"tax\":\"0.00\",\"total\":\"3252.56\"}",
+   "cost": "0",
+   "document_sha256": "8d17a084e8cf6dddc8175f9d505c9828016d0c834d7d2d295e96d7373c26650b",
+   "latency_ms": 1465,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 564
+  },
+  "sample-079": {
+   "completion_tokens": 656,
+   "content": "{\"vendor_name\":\"PELLUSK PRINT WORKS\",\"invoice_number\":\"INV-2026-000078\",\"issue_date\":\"2026-07-13\",\"due_date\":\"2026-09-11\",\"currency\":\"GBP\",\"line_items\":[{\"description\":\"Premium packing crates\",\"quantity\":43,\"unit_price\":\"26.85\"},{\"description\":\"Heavy-duty packing crates\",\"quantity\":48,\"unit_price\":\"190.99\"},{\"description\":\"Custom support hours\",\"quantity\":9,\"unit_price\":\"1568.08\"},{\"description\":\"Annual printer toner\",\"quantity\":43,\"unit_price\":\"896.51\"},{\"description\":\"Compact cable assemblies\",\"quantity\":17,\"unit_price\":\"595.48\"}],\"subtotal\":\"73107.88\",\"tax\":\"0.00\",\"total\":\"73107.88\"}",
+   "cost": "0",
+   "document_sha256": "b55a3e3adf810bc831cc1afb1a92d8970029dc9eaf13deadd1bfb03194126b87",
+   "latency_ms": 2565,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 656
+  },
+  "sample-080": {
+   "completion_tokens": 483,
+   "content": "{\"vendor_name\":\"Frossith Software Oy\",\"invoice_number\":\"IN-2026-000079\",\"issue_date\":\"2026-12-21\",\"due_date\":\"2027-02-04\",\"currency\":\"SEK\",\"line_items\":[{\"description\":\"Heavy-duty safety gloves\",\"quantity\":36,\"unit_price\":\"24.56\"},{\"description\":\"Premium steel brackets\",\"quantity\":5,\"unit_price\":\"3.45\"},{\"description\":\"Heavy-duty label rolls\",\"quantity\":7,\"unit_price\":\"1581.59\"}],\"subtotal\":\"11972.54\",\"tax\":\"897.94\",\"total\":\"12870.48\"}",
+   "cost": "0",
+   "document_sha256": "f73c75c8b5b5ebafe03d12c581a47689b326c80980a4056b5ddb53f6f75c8e8a",
+   "latency_ms": 2153,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 598
+  },
+  "sample-081": {
+   "completion_tokens": 502,
+   "content": "{\"vendor_name\":\"Veltora Logistics GmbH\",\"invoice_number\":\"IN-2026-000080\",\"issue_date\":\"2026-05-31\",\"due_date\":\"2026-06-30\",\"currency\":\"EUR\",\"line_items\":[{\"description\":\"Standard pallet wrap\",\"quantity\":13,\"unit_price\":\"1982.41\"},{\"description\":\"Custom pallet wrap\",\"quantity\":7,\"unit_price\":\"69.14\"},{\"description\":\"Compact safety gloves\",\"quantity\":12,\"unit_price\":\"378.96\"},{\"description\":\"Premium calibration service\",\"quantity\":8,\"unit_price\":\"16.56\"}],\"subtotal\":\"30935.31\",\"tax\":\"1546.77\",\"total\":\"32482.08\"}",
+   "cost": "0",
+   "document_sha256": "0ec41a390d39343c1ca28bb3b8a62655d1dd2bf2b8266a2366f50fd1186a8ec6",
+   "latency_ms": 2177,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 668
+  },
+  "sample-082": {
+   "completion_tokens": 465,
+   "content": "{\"vendor_name\":\"Thalent Instruments AG\",\"invoice_number\":\"BL-2026-000081\",\"issue_date\":\"2026-12-27\",\"due_date\":\"2027-02-25\",\"currency\":\"CHF\",\"line_items\":[{\"description\":\"Premium printer toner\",\"quantity\":11,\"unit_price\":\"1114.15\"},{\"description\":\"Heavy-duty packing crates\",\"quantity\":28,\"unit_price\":\"2034.97\"},{\"description\":\"Custom pallet wrap\",\"quantity\":7,\"unit_price\":\"4.76\"}],\"subtotal\":\"69268.13\",\"tax\":\"6926.81\",\"total\":\"76194.94\"}",
+   "cost": "0",
+   "document_sha256": "f98e55545e2275dc21aa83063650990bba7e9479cfbe58aa080c21564f76490e",
+   "latency_ms": 2098,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 650
+  },
+  "sample-083": {
+   "completion_tokens": 304,
+   "content": "{\"vendor_name\":\"QUARNAVA HARDWARE INC.\",\"invoice_number\":\"INV-2026-000082\",\"issue_date\":\"2026-10-13\",\"due_date\":\"2026-10-27\",\"currency\":\"USD\",\"line_items\":[{\"description\":\"Annual label rolls\",\"quantity\":43,\"unit_price\":\"7.00\"}],\"subtotal\":\"301.00\",\"tax\":\"60.20\",\"total\":\"361.20\"}",
+   "cost": "0",
+   "document_sha256": "bbeeb6bda765f877848c1289a1131053398885d05c6b4c7346b00ce74c84da25",
+   "latency_ms": 1501,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 536
+  },
+  "sample-084": {
+   "completion_tokens": 426,
+   "content": "{\"vendor_name\":\"Corvilo Supply Co.\",\"invoice_number\":\"BL-2026-000083\",\"issue_date\":\"2026-11-27\",\"due_date\":\"2027-01-26\",\"currency\":\"CAD\",\"line_items\":[{\"description\":\"Compact training session\",\"quantity\":6,\"unit_price\":\"462.46\"},{\"description\":\"Standard printer toner\",\"quantity\":31,\"unit_price\":\"24.73\"},{\"description\":\"Standard office chairs\",\"quantity\":38,\"unit_price\":\"576.29\"},{\"description\":\"Custom cable assemblies\",\"quantity\":49,\"unit_price\":\"1474.53\"}],\"subtotal\":\"97692.38\",\"tax\":\"7326.93\",\"total\":\"105019.31\"}",
+   "cost": "0",
+   "document_sha256": "b3ae7d1c183efa3faa9d8b0a6f32ab7f120a1d6f82544a753b608fce46b05b15",
+   "latency_ms": 1961,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 654
+  },
+  "sample-085": {
+   "completion_tokens": 802,
+   "content": "{\"vendor_name\":\"CORVILO SUPPLY CO.\",\"invoice_number\":\"INV-2026-000084\",\"issue_date\":\"2026-08-18\",\"due_date\":\"2026-09-17\",\"currency\":\"CAD\",\"line_items\":[{\"description\":\"Custom packing crates\",\"quantity\":41,\"unit_price\":\"37.96\"},{\"description\":\"Custom printer toner\",\"quantity\":40,\"unit_price\":\"16.74\"},{\"description\":\"Standard safety gloves\",\"quantity\":2,\"unit_price\":\"2235.34\"},{\"description\":\"Premium LED panels\",\"quantity\":26,\"unit_price\":\"89.35\"},{\"description\":\"Annual LED panels\",\"quantity\":13,\"unit_price\":\"17.45\"},{\"description\":\"Compact LED panels\",\"quantity\":34,\"unit_price\":\"3.78\"},{\"description\":\"Premium server rack rental\",\"quantity\":18,\"unit_price\":\"170.91\"}],\"subtotal\":\"12451.49\",\"tax\":\"0.00\",\"total\":\"12451.49\"}",
+   "cost": "0",
+   "document_sha256": "0aa941e78d63db4c9c59b768037d8a292b1612e7f9fcb3660ffb7b07bb813989",
+   "latency_ms": 3045,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 703
+  },
+  "sample-086": {
+   "completion_tokens": 603,
+   "content": "{\"vendor_name\":\"Wexlava Catering Ltd\",\"invoice_number\":\"INV-2026-000085\",\"issue_date\":\"2026-09-10\",\"due_date\":\"2026-11-09\",\"currency\":\"AUD\",\"line_items\":[{\"description\":\"Standard office chairs\",\"quantity\":50,\"unit_price\":\"1233.53\"},{\"description\":\"Standard safety gloves\",\"quantity\":9,\"unit_price\":\"642.22\"},{\"description\":\"Compact pallet wrap\",\"quantity\":27,\"unit_price\":\"32.07\"},{\"description\":\"Annual training session\",\"quantity\":9,\"unit_price\":\"44.57\"}],\"subtotal\":\"68723.50\",\"tax\":\"3436.18\",\"total\":\"72159.68\"}",
+   "cost": "0",
+   "document_sha256": "23b1cf009546bdf3abb54a4cc467e37aae8034a97882f9783d8faf3723dbcae2",
+   "latency_ms": 2618,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 621
+  },
+  "sample-087": {
+   "completion_tokens": 313,
+   "content": "{\"vendor_name\":\"Thalent Instruments AG\",\"invoice_number\":\"INV-2026-000086\",\"issue_date\":\"2026-08-04\",\"due_date\":\"2026-09-03\",\"currency\":\"CHF\",\"line_items\":[{\"description\":\"Standard steel brackets\",\"quantity\":41,\"unit_price\":\"2238.17\"}],\"subtotal\":\"91764.97\",\"tax\":\"18352.99\",\"total\":\"110117.96\"}",
+   "cost": "0",
+   "document_sha256": "1c5a0c566cc12f2374bf4319b6903d302aeac194191def82a50355f7b30f4a41",
+   "latency_ms": 1543,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 572
+  },
+  "sample-088": {
+   "completion_tokens": 677,
+   "content": "{\"vendor_name\":\"Quarnava Hardware Inc.\",\"invoice_number\":\"IN-2026-000087\",\"issue_date\":\"2026-02-10\",\"due_date\":\"2026-02-24\",\"currency\":\"USD\",\"line_items\":[{\"description\":\"Recycled office chairs\",\"quantity\":17,\"unit_price\":\"3.77\"},{\"description\":\"Custom support hours\",\"quantity\":6,\"unit_price\":\"7.70\"},{\"description\":\"Heavy-duty server rack rental\",\"quantity\":9,\"unit_price\":\"398.05\"},{\"description\":\"Premium packing crates\",\"quantity\":10,\"unit_price\":\"4.45\"},{\"description\":\"Premium printer toner\",\"quantity\":16,\"unit_price\":\"142.50\"}],\"subtotal\":\"6017.24\",\"tax\":\"601.72\",\"total\":\"6618.96\"}",
+   "cost": "0",
+   "document_sha256": "573066b0d6b8ffd47ace9bb56f7110800170a98662016612cf71c4d01aa9ac2a",
+   "latency_ms": 2743,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 688
+  },
+  "sample-089": {
+   "completion_tokens": 575,
+   "content": "{\"vendor_name\":\"Corvilo Supply Co.\",\"invoice_number\":\"BL-2026-000088\",\"issue_date\":\"2026-02-05\",\"due_date\":\"2026-04-06\",\"currency\":\"CAD\",\"line_items\":[{\"description\":\"Recycled office chairs\",\"quantity\":28,\"unit_price\":\"69.34\"},{\"description\":\"Compact support hours\",\"quantity\":26,\"unit_price\":\"577.53\"},{\"description\":\"Compact steel brackets\",\"quantity\":40,\"unit_price\":\"460.97\"},{\"description\":\"Recycled packing crates\",\"quantity\":7,\"unit_price\":\"8.76\"}],\"subtotal\":\"35457.42\",\"tax\":\"0.00\",\"total\":\"35457.42\"}",
+   "cost": "0",
+   "document_sha256": "63c41b5fdf001a574fc1c017cb260be2423e8c2e75c41d698b09875e074af385",
+   "latency_ms": 2411,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 646
+  },
+  "sample-090": {
+   "completion_tokens": 368,
+   "content": "{\"vendor_name\":\"Veltora Logistics GmbH\",\"invoice_number\":\"BL-2026-000089\",\"issue_date\":\"2026-11-30\",\"due_date\":\"2026-12-30\",\"currency\":\"EUR\",\"line_items\":[{\"description\":\"Compact site survey\",\"quantity\":35,\"unit_price\":\"139.06\"},{\"description\":\"Premium office chairs\",\"quantity\":1,\"unit_price\":\"4.84\"}],\"subtotal\":\"4871.94\",\"tax\":\"974.39\",\"total\":\"5846.33\"}",
+   "cost": "0",
+   "document_sha256": "c643e1fd39d8e37fd16ab19e8b1c51779847f80e36ffc04ba186fab763f42c87",
+   "latency_ms": 1779,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 586
+  },
+  "sample-091": {
+   "completion_tokens": 688,
+   "content": "{\"vendor_name\":\"Frossith Software Oy\",\"invoice_number\":\"IN-2026-000091\",\"issue_date\":\"2026-11-08\",\"due_date\":\"2027-01-07\",\"currency\":\"SEK\",\"line_items\":[{\"description\":\"Compact printer toner\",\"quantity\":24,\"unit_price\":\"20.86\"},{\"description\":\"Heavy-duty label rolls\",\"quantity\":29,\"unit_price\":\"1269.62\"},{\"description\":\"Annual steel brackets\",\"quantity\":13,\"unit_price\":\"645.57\"},{\"description\":\"Standard calibration service\",\"quantity\":47,\"unit_price\":\"9.72\"},{\"description\":\"Heavy-duty server rack rental\",\"quantity\":5,\"unit_price\":\"6.69\"},{\"description\":\"Standard server rack rental\",\"quantity\":26,\"unit_price\":\"445.51\"},{\"description\":\"Recycled support hours\",\"quantity\":40,\"unit_price\":\"2.97\"}],\"subtotal\":\"57904.38\",\"tax\":\"2895.22\",\"total\":\"60799.60\"}",
+   "cost": "0",
+   "document_sha256": "82264eb891782db31148f5796f9841a1da702c3bf3b866e49059fdce612b25d0",
+   "latency_ms": 2787,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 738
+  },
+  "sample-092": {
+   "completion_tokens": 537,
+   "content": "{\"vendor_name\":\"Frossith Software Oy\",\"invoice_number\":\"IN-2026-000097\",\"issue_date\":\"2026-02-16\",\"due_date\":\"2026-04-02\",\"currency\":\"SEK\",\"line_items\":[{\"description\":\"Heavy-duty training session\",\"quantity\":24,\"unit_price\":\"2.95\"},{\"description\":\"Custom server rack rental\",\"quantity\":38,\"unit_price\":\"3.01\"}],\"subtotal\":\"185.18\",\"tax\":\"9.26\",\"total\":\"194.44\"}",
+   "cost": "0",
+   "document_sha256": "0e0900f8ebc3b7d6d44804f9127c08dae5c8c766cd7d9e32be8b82cda1ffaa42",
+   "latency_ms": 2453,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 636
+  },
+  "sample-093": {
+   "completion_tokens": 407,
+   "content": "{\"vendor_name\":\"Wexlava Catering Ltd\",\"invoice_number\":null,\"issue_date\":\"2026-08-28\",\"due_date\":\"2026-10-12\",\"currency\":\"AUD\",\"line_items\":[{\"description\":\"Heavy-duty site survey\",\"quantity\":44,\"unit_price\":\"378.54\"},{\"description\":\"Custom training session\",\"quantity\":29,\"unit_price\":\"1721.35\"},{\"description\":\"Annual office chairs\",\"quantity\":18,\"unit_price\":\"177.59\"}],\"subtotal\":\"69771.53\",\"tax\":\"3488.58\",\"total\":\"73260.11\"}",
+   "cost": "0",
+   "document_sha256": "ae946686eed9d5eed08b74013a1d3845498fa5dd7d0f88021e16465a8320ddc2",
+   "latency_ms": 1782,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 576
+  },
+  "sample-094": {
+   "completion_tokens": 664,
+   "content": "{\"vendor_name\":\"Thalent Instruments AG\",\"invoice_number\":\"INV-2026-000117\",\"issue_date\":\"2026-02-25\",\"due_date\":\"2026-03-27\",\"currency\":\"CHF\",\"line_items\":[{\"description\":\"Custom steel brackets\",\"quantity\":48,\"unit_price\":\"9.71\"},{\"description\":\"Heavy-duty LED panels\",\"quantity\":39,\"unit_price\":\"367.51\"},{\"description\":\"Custom support hours\",\"quantity\":44,\"unit_price\":\"4.66\"},{\"description\":\"Standard server rack rental\",\"quantity\":43,\"unit_price\":\"62.76\"},{\"description\":\"Custom pallet wrap\",\"quantity\":28,\"unit_price\":\"104.16\"},{\"description\":\"Heavy-duty office chairs\",\"quantity\":23,\"unit_price\":\"6.44\"},{\"description\":\"Heavy-duty printer toner\",\"quantity\":43,\"unit_price\":\"71.96\"},{\"description\":\"Custom packing crates\",\"quantity\":11,\"unit_price\":\"536.11\"}],\"subtotal\":\"29758.78\",\"tax\":\"2231.91\",\"total\":\"32003.60\"}",
+   "cost": "0",
+   "document_sha256": "d28f3ad44391c220cccb821a1dee875e28b40bee69bee9a69887f1a47d6a8f61",
+   "latency_ms": 2431,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 758
+  },
+  "sample-095": {
+   "completion_tokens": 664,
+   "content": "{\"vendor_name\":\"CORVILO SUPPLY CO.\",\"invoice_number\":\"IN-2026-000129\",\"issue_date\":\"2026-05-15\",\"due_date\":\"2026-06-29\",\"currency\":\"CAD\",\"line_items\":[{\"description\":\"Compact safety gloves\",\"quantity\":48,\"unit_price\":\"30.38\"},{\"description\":\"Recycled packing crates\",\"quantity\":15,\"unit_price\":\"1529.16\"},{\"description\":\"Recycled printer toner\",\"quantity\":47,\"unit_price\":\"50.99\"},{\"description\":\"Heavy-duty packing crates\",\"quantity\":43,\"unit_price\":\"522.93\"},{\"description\":\"Custom server rack rental\",\"quantity\":19,\"unit_price\":\"26.39\"},{\"description\":\"Custom cable assemblies\",\"quantity\":7,\"unit_price\":\"21.35\"},{\"description\":\"Annual safety gloves\",\"quantity\":12,\"unit_price\":\"1074.17\"}],\"subtotal\":\"62819.06\",\"tax\":\"0.00\",\"total\":\"62819.06\"}",
+   "cost": "0",
+   "document_sha256": "4699aa5ebaa54928320a9f2df8f77a4c74ad13179759fd7a7b43b266ca412e01",
+   "latency_ms": 2712,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 710
+  },
+  "sample-096": {
+   "completion_tokens": 310,
+   "content": "{\"vendor_name\":\"Corvilo Supply Co.\",\"invoice_number\":\"IN-2026-000141\",\"issue_date\":\"2026-08-06\",\"due_date\":\"2026-09-05\",\"currency\":\"CAD\",\"line_items\":[{\"description\":\"Heavy-duty pallet wrap\",\"quantity\":4,\"unit_price\":\"10.76\"}],\"subtotal\":\"43.04\",\"tax\":\"3.23\",\"total\":\"46.27\"}",
+   "cost": "0",
+   "document_sha256": "6c11063f5feda298f76b53799055c66c4cec180375dcdfa084a24cb2ff17a47f",
+   "latency_ms": 1561,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 567
+  },
+  "sample-097": {
+   "completion_tokens": 676,
+   "content": "{\"vendor_name\":\"Wexlava Catering Ltd\",\"invoice_number\":\"INV-2026-000147\",\"issue_date\":\"2026-03-13\",\"due_date\":\"2026-05-12\",\"currency\":\"AUD\",\"line_items\":[{\"description\":\"Custom support hours\",\"quantity\":33,\"unit_price\":\"1123.99\"},{\"description\":\"Custom packing crates\",\"quantity\":12,\"unit_price\":\"68.92\"},{\"description\":\"Standard cable assemblies\",\"quantity\":23,\"unit_price\":\"8.11\"}],\"subtotal\":\"38105.24\",\"tax\":\"3810.52\",\"total\":\"41915.76\"}",
+   "cost": "0",
+   "document_sha256": "13724d6e08748c77a96146ae766635d43e69235a0205a5d2f110cd034b902e82",
+   "latency_ms": 4953,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 687
+  },
+  "sample-098": {
+   "completion_tokens": 625,
+   "content": "{\"vendor_name\":\"WEXLAVA CATERING LTD\",\"invoice_number\":\"INV-2026-000153\",\"issue_date\":\"2026-04-07\",\"due_date\":null,\"currency\":\"AUD\",\"line_items\":[{\"description\":\"Heavy-duty support hours\",\"quantity\":23,\"unit_price\":\"121.44\"},{\"description\":\"Heavy-duty support hours\",\"quantity\":46,\"unit_price\":\"99.98\"},{\"description\":\"Premium steel brackets\",\"quantity\":28,\"unit_price\":\"1001.18\"},{\"description\":\"Premium cable assemblies\",\"quantity\":47,\"unit_price\":\"7.06\"},{\"description\":\"Heavy-duty pallet wrap\",\"quantity\":39,\"unit_price\":\"5.14\"},{\"description\":\"Heavy-duty calibration service\",\"quantity\":27,\"unit_price\":\"945.84\"}],\"subtotal\":\"61495.20\",\"tax\":\"6149.52\",\"total\":\"67644.72\"}",
+   "cost": "0",
+   "document_sha256": "a88bc50b9a04b61eb19cadfdea5b85e2cf60379da930c883d3b545ab5ccd1756",
+   "latency_ms": 2513,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 675
+  },
+  "sample-099": {
+   "completion_tokens": 448,
+   "content": "{\"vendor_name\":\"Frossith Software Oy\",\"invoice_number\":\"IN-2026-000167\",\"issue_date\":\"2026-01-13\",\"due_date\":\"2026-01-27\",\"currency\":\"SEK\",\"line_items\":[{\"description\":\"Heavy-duty office chairs\",\"quantity\":17,\"unit_price\":\"14.44\"},{\"description\":\"Premium safety gloves\",\"quantity\":3,\"unit_price\":\"169.00\"}],\"subtotal\":\"752.48\",\"tax\":\"37.62\",\"total\":\"792.22\"}",
+   "cost": "0",
+   "document_sha256": "34d820f3df735912c73463a404e964836c385977dd2a63fbb58d1706ffc969d5",
+   "latency_ms": 2128,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 553
+  },
+  "sample-100": {
+   "completion_tokens": 314,
+   "content": "{\"vendor_name\":\"Veltora Logistics GmbH\",\"invoice_number\":\"INV-2026-000179\",\"issue_date\":\"2026-10-10\",\"due_date\":\"2026-10-24\",\"currency\":\"EUR\",\"line_items\":[{\"description\":\"Heavy-duty support hours\",\"quantity\":37,\"unit_price\":\"1251.10\"}],\"subtotal\":\"46290.70\",\"tax\":\"4629.07\",\"total\":\"50919.77\"}",
+   "cost": "0",
+   "document_sha256": "cac2d2a4de4267b7d69387446790f653742a19e12ea0ba6fe2d7ff92d29d5d32",
+   "latency_ms": 1532,
+   "model_served": "anthropic/claude-haiku-5.5",
+   "prompt_tokens": 531
+  }
+ },
+ "role": "reader",
+ "sample_sha256": "7f9404af3b49601f26461ca5e93ad53ea14e5348611acba4aec73740a37f24bc",
+ "totals": {
+  "calls": 100,
+  "completion_tokens": 53346,
+  "cost": "0",
+  "prompt_tokens": 65649
+ },
+ "usage_unit": "openrouter_credits"
+}

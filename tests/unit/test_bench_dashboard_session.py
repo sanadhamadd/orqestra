@@ -964,3 +964,22 @@ def test_a_reset_keeps_the_pid_file_of_workers_that_were_not_reaped(tmp_path: Pa
     session.tick()
     assert (run_dir / "pids").exists()
     assert "PID file is kept" in session.snapshot()["events"][-1]["text"]
+
+
+def test_close_waits_for_a_reports_run_before_it_returns(tmp_path: Path) -> None:
+    gate = threading.Event()
+    world = World(reports_gate=gate)
+    session = _session(tmp_path, world)
+    session.open()
+    assert session.request(Start(invoices=100, batch=25, workers=2)) is None
+    _wait(lambda: session.snapshot()["phase"] == Phase.RUNNING)
+    assert session.request(RefreshReports()) is None
+    _wait(lambda: "reports.begin" in world.log)
+    closing = threading.Thread(target=session.close)
+    closing.start()
+    time.sleep(0.3)
+    assert closing.is_alive()  # a reports CLI still reads the schema: close() waits
+    gate.set()
+    closing.join(10.0)
+    assert not closing.is_alive()
+    assert world.log.index("reports.end") < len(world.log)

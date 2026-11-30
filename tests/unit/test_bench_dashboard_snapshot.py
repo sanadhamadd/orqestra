@@ -314,3 +314,48 @@ def test_a_replay_line_that_names_no_model_or_date_is_refused() -> None:
     snapshot.update(honesty=snapshot["honesty"].replace("2026-11-30", "recently"))
     with pytest.raises(ValueError, match=r"snapshot\.honesty"):
         validate_snapshot(snapshot)
+
+
+@pytest.mark.parametrize(
+    ("change", "problem"),
+    [
+        (lambda r: r.update(cost_basis="not_reported"), "have no number"),
+        (lambda r: r.update(cost_basis="estimated", cost_note=None), "how it was estimated"),
+        (lambda r: r.update(cost_note="estimated somehow"), "only an estimate"),
+        (lambda r: r.update(cost_basis="free"), "cost_basis"),
+        (lambda r: r.update(cost_run="0.0000"), "never shown as zero"),
+        (lambda r: r["documents"][0].update(cost="0"), "never shown as zero"),
+    ],
+)
+def test_a_cost_is_always_shown_with_how_it_is_known(change: Any, problem: str) -> None:
+    snapshot = copy.deepcopy(fixture(LIVE_FIXTURE))
+    change(snapshot["results"])
+    with pytest.raises(ValueError, match=problem):
+        validate_snapshot(snapshot)
+
+
+def test_an_estimate_with_its_note_and_no_cost_when_not_reported_are_valid() -> None:
+    snapshot = copy.deepcopy(fixture(LIVE_FIXTURE))
+    snapshot["results"].update(cost_basis="estimated", cost_note="estimated from tokens")
+    validate_snapshot(snapshot)
+    snapshot["results"].update(cost_basis="not_reported", cost_note=None, cost_run=None)
+    for document in snapshot["results"]["documents"]:
+        document["cost"] = None
+    validate_snapshot(snapshot)
+
+
+def test_a_replay_line_may_say_how_its_costs_are_shown() -> None:
+    snapshot = _replayed()
+    snapshot.update(
+        honesty=honesty_line(
+            Provider.REPLAY,
+            MODEL,
+            name="Model A",
+            recorded_on="2026-11-30",
+            costs="estimated from tokens at a vendor's published prices",
+        )
+    )
+    assert snapshot["honesty"].endswith(
+        "no live calls are made; costs are estimated from tokens at a vendor's published prices."
+    )
+    validate_snapshot(snapshot)

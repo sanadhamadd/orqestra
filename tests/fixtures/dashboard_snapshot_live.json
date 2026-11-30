@@ -229,6 +229,8 @@
   "results": {
     "calls_run": 4,
     "calls_session": 4,
+    "cost_basis": "reported",
+    "cost_note": null,
     "cost_run": "0.0012",
     "exact": 3,
     "processed": 4,

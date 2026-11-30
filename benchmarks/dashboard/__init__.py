@@ -94,11 +94,14 @@ def honesty_line(
     *,
     name: str | None = None,
     recorded_on: str | None = None,
+    costs: str | None = None,
 ) -> str:
     """The line the page always shows for a run with ``provider`` (and its ``model``).
 
     A replay names what it replays: the model's display ``name`` and the date its answers
-    were ``recorded_on`` (YYYY-MM-DD), both from the recording, never from code.
+    were ``recorded_on`` (YYYY-MM-DD), both from the recording, never from code. When the
+    recorded costs are not the provider's own (``costs``: how they are shown instead, for
+    example estimated from tokens), the line says so.
     """
     if provider is Provider.DOUBLE:
         return (
@@ -117,7 +120,10 @@ def honesty_line(
     if not name or not recorded_on or REPLAY_DATE.fullmatch(recorded_on) is None:
         msg = "a replay names the recorded model and the date it was recorded (YYYY-MM-DD)"
         raise ValueError(msg)
-    return f"{_ENGINE} Replaying real {name} answers recorded on {recorded_on} · {NO_CALLS}."
+    clause = "" if costs is None else f"; costs are {costs}"
+    return (
+        f"{_ENGINE} Replaying real {name} answers recorded on {recorded_on} · {NO_CALLS}{clause}."
+    )
 
 
 REPLAY_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
@@ -125,7 +131,7 @@ NO_CALLS = "no live calls are made"
 # Any replay's line, whatever it names: what ``validate_snapshot`` accepts for a replay.
 REPLAY_LINE = re.compile(
     re.escape(_ENGINE) + r" Replaying real (\S.*?) answers recorded on ([0-9]{4}-[0-9]{2}-[0-9]{2})"
-    r" · " + re.escape(NO_CALLS) + r"\."
+    r" · " + re.escape(NO_CALLS) + r"(?:; costs are \S[^.]*)?\."
 )
 
 

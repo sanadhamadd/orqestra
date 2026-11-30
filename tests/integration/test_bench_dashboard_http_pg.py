@@ -132,7 +132,8 @@ def web(database_url: str, schema_prefix: str, tmp_path: Path) -> Iterator[Http]
 
 def test_a_run_through_http_starts_is_killed_and_stops_with_nothing_left(web: Http) -> None:
     token = web.token()
-    run = {"invoices": 200, "batch": 10, "workers": 3}
+    # The offline double, named: with the owner's recordings committed, the default is replay.
+    run = {"invoices": 200, "batch": 10, "workers": 3, "provider": "double"}
     assert web.call("POST", "/api/run", run)[0] == 403  # no token: nothing starts
     assert web.state()["phase"] == Phase.IDLE.value
 
