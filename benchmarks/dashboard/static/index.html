@@ -45,6 +45,7 @@
           <p id="guide-start-failed" class="guide__warning" hidden></p>
           <button type="button" id="guide-start-button" class="primary">Start the demo</button>
           <p id="guide-start-promise" class="guide__under"></p>
+          <p id="guide-start-reason" class="guide__under"></p>
           <p id="guide-start-error" class="guide__under guide__error" role="alert"></p>
         </section>
 
@@ -64,24 +65,25 @@
                 <span class="break__done" id="break-kill-done" hidden>done</span>
                 <h4>Kill a worker</h4>
                 <p>Like pulling the plug. Its unfinished work is taken over by another worker.</p>
-                <button type="button" id="guide-kill" class="secondary" data-action="kill">Kill a worker</button>
+                <button type="button" id="guide-kill" class="secondary" data-action="kill" data-error="guide-break-error">Kill a worker</button>
                 <span class="action__reason" id="guide-reason-kill"></span>
               </div>
               <div class="break" id="break-freeze">
                 <span class="break__done" id="break-freeze-done" hidden>done</span>
                 <h4>Freeze a worker</h4>
                 <p>Like a laptop that hangs. When it wakes up, its stale result is refused.</p>
-                <button type="button" id="guide-freeze" class="secondary" data-action="freeze">Freeze a worker</button>
+                <button type="button" id="guide-freeze" class="secondary" data-action="freeze" data-error="guide-break-error">Freeze a worker</button>
                 <span class="action__reason" id="guide-reason-freeze"></span>
               </div>
               <div class="break" id="break-cut_database">
                 <span class="break__done" id="break-cut_database-done" hidden>done</span>
                 <h4>Cut the database</h4>
                 <p>Like losing Wi-Fi for 5 s. Everyone waits, then carries on.</p>
-                <button type="button" id="guide-cut_database" class="secondary" data-action="cut_database">Cut the database</button>
+                <button type="button" id="guide-cut_database" class="secondary" data-action="cut_database" data-error="guide-break-error">Cut the database</button>
                 <span class="action__reason" id="guide-reason-cut_database"></span>
               </div>
             </div>
+            <p id="guide-break-error" class="guide__under guide__error" role="alert"></p>
           </div>
         </section>
 
@@ -99,6 +101,7 @@
           <p id="outcome-cost" class="guide__under"></p>
           <div class="guide__actions">
             <button type="button" id="guide-again" class="primary">Run it again</button>
+            <span id="guide-again-reason" class="guide__under"></span>
             <span id="guide-again-error" class="guide__under guide__error" role="alert"></span>
           </div>
           <details id="reports-details" class="more">
