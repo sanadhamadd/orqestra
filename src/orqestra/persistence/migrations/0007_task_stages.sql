@@ -29,8 +29,10 @@
 -- Rollout: stop all application processes, apply this migration, then start only code
 -- from this slice or later. A worker that was already running is not stopped by the
 -- startup history check (DEC-051); the guard is what keeps it from finishing a staged
--- task. Like 0002 to 0004, the lock is taken before any change and with NOWAIT, so the
--- migration fails at once instead of waiting while any session uses tasks. Replacing
+-- task. Like 0002 to 0005, every lock is taken before any change and with NOWAIT, so the
+-- migration fails at once instead of waiting: ACCESS EXCLUSIVE on tasks, while any session
+-- uses it, and SHARE ROW EXCLUSIVE on jobs, which staged_jobs' foreign key needs, while
+-- any session writes jobs (it does not conflict with plain readers). Replacing
 -- tasks_state_valid and adding the checks scan tasks under that lock: the runner
 -- applies a file in one transaction, so NOT VALID followed by VALIDATE would not
 -- shorten it. Its duration on 1,000,000 tasks is recorded in DEC-078.
@@ -40,6 +42,16 @@ BEGIN
     LOCK TABLE tasks IN ACCESS EXCLUSIVE MODE NOWAIT;
 EXCEPTION WHEN lock_not_available THEN
     RAISE EXCEPTION 'migration 0007 could not lock tasks because another session is using it; '
+        'stop application processes and end open transactions, then retry'
+        USING ERRCODE = 'lock_not_available';
+END
+$$;
+
+DO $$
+BEGIN
+    LOCK TABLE jobs IN SHARE ROW EXCLUSIVE MODE NOWAIT;
+EXCEPTION WHEN lock_not_available THEN
+    RAISE EXCEPTION 'migration 0007 could not lock jobs because another session is writing it; '
         'stop application processes and end open transactions, then retry'
         USING ERRCODE = 'lock_not_available';
 END

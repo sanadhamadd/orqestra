@@ -193,6 +193,40 @@ def test_fails_at_once_while_a_session_holds_tasks_and_rolls_back(
     assert [m.label for m in migrate(schema_url)] == [STAGES.label]  # the retry
 
 
+def test_fails_at_once_while_a_session_writes_jobs_and_rolls_back(
+    schema_url: str, at_0006: Conn
+) -> None:
+    # staged_jobs' foreign key needs SHARE ROW EXCLUSIVE on jobs: an uncommitted write there
+    # (an idle session, or a submission in progress) must refuse the upgrade at once, not
+    # leave it waiting while it holds tasks.
+    plain_tasks(at_0006, 1)
+    before = snapshot(at_0006)
+    outcome: list[object] = []
+    with connect(schema_url, autocommit=False) as writer:
+        writer.execute("INSERT INTO jobs (id, kind) VALUES (%s, %s)", (uuid.uuid4(), KIND))
+
+        def run() -> None:
+            try:
+                outcome.append(migrate(schema_url))
+            except Exception as exc:  # returned to the test thread
+                outcome.append(exc)
+
+        upgrading = threading.Thread(target=run, daemon=True)
+        upgrading.start()
+        upgrading.join(timeout=10)
+        if upgrading.is_alive():
+            pytest.fail("the upgrade waited for the jobs lock instead of refusing at once")
+        (refused,) = outcome
+        assert isinstance(refused, MigrationError)
+        assert refused.sqlstate == "55P03"
+        assert "could not lock jobs" in str(refused)
+        assert versions(at_0006) == [1, 2, 3, 4, 5, 6]  # no history row
+        assert not has_stage(at_0006)  # and nothing else
+        assert snapshot(at_0006) == before
+        writer.rollback()
+    assert [m.label for m in migrate(schema_url)] == [STAGES.label]  # the retry
+
+
 # --- the guard, against the statements of code from before 0007 ---------------------
 
 

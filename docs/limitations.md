@@ -199,7 +199,8 @@
   only code that includes migration 0004, with one shared retry policy. `orqestra worker run` refuses to start
   against any other migration history, but a worker already running is not stopped, and
   direct callers of the lifecycle functions are not checked.
-- Migration 0007 (staged jobs, DEC-078) fails at once while any session uses `tasks`, and
+- Migration 0007 (staged jobs, DEC-078) fails at once while any session uses `tasks` or
+  writes `jobs`, and
   scans `tasks` under its lock (0.23 s on 1,000,000 cached tasks on one machine, DEC-078),
   which is downtime. Stop all application processes, apply 0007, then start only code that
   includes it. A worker already running is not stopped. It still runs plain jobs normally,
