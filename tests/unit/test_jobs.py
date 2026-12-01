@@ -49,6 +49,13 @@ def spec(key: str = "invoice-1") -> TaskSpec:
     return TaskSpec(task_key=key, payload={"invoice": key}, max_attempts=3)
 
 
+def test_a_task_spec_is_plain_unless_the_planner_gives_it_a_stage() -> None:
+    plain = spec("a")
+    assert plain.stage is None
+    assert plain == TaskSpec("a", {"invoice": "a"}, 3)  # the positional form is unchanged
+    assert TaskSpec("a", {"invoice": "a"}, 3, stage=0) != plain  # the stage is part of equality
+
+
 def test_submission_defaults_to_no_idempotency_key() -> None:
     submission = JobSubmission(kind="invoice_verification", tasks=(spec("a"), spec("b")))
     assert submission.idempotency_key is None
