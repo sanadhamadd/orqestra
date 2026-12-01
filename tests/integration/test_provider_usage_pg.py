@@ -22,8 +22,9 @@ from psycopg import errors, sql
 from psycopg.rows import TupleRow
 
 from orqestra.calls.provider import FieldKind
-from orqestra.domain.jobs import Attempt, Task
+from orqestra.domain.jobs import Attempt, JobSubmission, Task, TaskSpec
 from orqestra.domain.states import AttemptState
+from orqestra.persistence.jobs import submit_job
 from orqestra.persistence.lifecycle import NotFoundError, get_attempt, start_attempt
 from orqestra.persistence.migrate import (
     Migration,
@@ -50,6 +51,7 @@ from orqestra.persistence.provider_usage import (
     record_call_result,
     record_usage_closure,
 )
+from tests.integration import historical
 from tests.integration.test_attempt_lifecycle import (
     EXPIRING,
     POLICY,
@@ -85,6 +87,21 @@ def checked(db: Conn) -> Iterator[Conn]:
 def running(db: Conn) -> tuple[Task, Attempt]:
     task = new_task(db)
     return task, start_attempt(db, task.id, "w", policy=POLICY)
+
+
+# --- before 0007: today's task reads need tasks.stage, so older schemas use the historical SQL --
+
+
+def task_before_0007(conn: Conn) -> Task:
+    """A queued task submitted on a schema before 0007, read as code of that time read it."""
+    job = submit_job(conn, JobSubmission("usage-upgrade", (TaskSpec("t0", {}, 3),))).job
+    (task,) = historical.list_tasks(conn, job.id)
+    return task
+
+
+def running_before_0007(conn: Conn) -> tuple[Task, Attempt]:
+    task = task_before_0007(conn)
+    return task, historical.start(conn, task.id, "w", policy=POLICY)
 
 
 def an_intent(attempt_id: uuid.UUID, call_seq: int = 0, **changes: Any) -> CallIntent:
@@ -510,6 +527,9 @@ def test_provider_calls_is_the_only_reference_to_an_engine_table(checked: Conn) 
         ("attempts", "attempts_task_fk", "tasks"),
         ("provider_calls", "provider_calls_attempt_fk", "attempts"),
         ("provider_call_results", "provider_call_results_call_fk", "provider_calls"),
+        # The engine's own staged-job tables (0007, DEC-078), not the ledger's.
+        ("staged_jobs", "staged_jobs_job_fk", "jobs"),
+        ("job_stages", "job_stages_job_fk", "staged_jobs"),
     }
 
 
@@ -882,10 +902,10 @@ def test_upgrades_a_populated_0004_schema_keeping_every_row(
     schema_url: str, at_0004: Callable[[], Conn]
 ) -> None:
     conn = at_0004()
-    task, attempt = running(conn)
-    done_task = new_task(conn)
-    complete(conn, start_attempt(conn, done_task.id, "w", policy=POLICY), SUCCESS)
-    new_task(conn)  # queued
+    task, attempt = running_before_0007(conn)
+    done_task = task_before_0007(conn)
+    historical.succeed(conn, historical.start(conn, done_task.id, "w", policy=POLICY))
+    task_before_0007(conn)  # queued
     before = snapshot(conn)
     assert ledger_tables(conn) == set()
 
@@ -904,7 +924,7 @@ def test_fails_at_once_while_a_session_writes_attempts_and_changes_nothing(
     schema_url: str, at_0004: Callable[[], Conn]
 ) -> None:
     conn, writer = at_0004(), at_0004()
-    _, attempt = running(conn)
+    _, attempt = running_before_0007(conn)
     before = snapshot(conn)
     writer.execute("BEGIN")  # an open lifecycle write of attempts
     writer.execute("UPDATE attempts SET worker_id = worker_id WHERE id = %s", (attempt.id,))
@@ -927,7 +947,7 @@ def test_does_not_wait_for_readers_attempt_row_locks_or_task_locks(
     schema_url: str, at_0004: Callable[[], Conn]
 ) -> None:
     conn = at_0004()
-    task, attempt = running(conn)
+    task, attempt = running_before_0007(conn)
     row_lock, reader, task_lock = at_0004(), at_0004(), at_0004()
     for holder in (row_lock, reader, task_lock):
         holder.execute("BEGIN")
