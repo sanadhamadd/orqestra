@@ -88,6 +88,7 @@ per-job-kind policy (DEC-034, DEC-040, DEC-053). No inbound API or framework is 
 | [DEC-074](#dec-074--an-idle-supervisor-call-past-its-bound-is-abandoned-and-retried-a-call-made-while-a-task-is-owned-still-ends-the-process-amends-dec-045) | An idle supervisor call past its bound is abandoned and retried; a call made while a task is owned still ends the process (amends DEC-045) | Accepted, 2026-11-17 |
 | [DEC-075](#dec-075--a-renewed-lease-is-mapped-to-the-local-clock-from-its-own-renewal-not-from-the-claim-corrects-dec-045s-fencing) | A renewed lease is mapped to the local clock from its own renewal, not from the claim (corrects DEC-045's fencing) | Accepted, 2026-11-18 |
 | [DEC-076](#dec-076--the-kill-drill-never-keeps-a-worker-stopped-past-half-its-operation-bound) | The kill drill never keeps a worker stopped past half its operation bound | Accepted, 2026-11-23 |
+| [DEC-077](#dec-077--a-staged-job-is-planned-as-a-tree-of-combine-stages-over-the-parts-that-partition-makes) | A staged job is planned as a tree of combine stages over the parts that partition makes | Proposed |
 
 ## Repository foundation
 
@@ -2086,5 +2087,49 @@ recorded on PR #17.
   - `tests/unit/test_bench_drills.py`: real stopped processes and a fake database. A database never quiet ends the freeze within the window and continues everyone; a second freeze inside the rest stops no one; `ClientWrite` alone ends a freeze at once; a quiet database gives the owner and continues the others; an owner read past the window continues everyone; a chosen victim past the window is continued without a read.
   - `tests/integration/test_bench_drill_live_pg.py` (PostgreSQL): a completion sleeps 1 s in a test trigger while another worker-named connection keeps the database busy for twice the bound, and the drill freezes. On main the workers were held 7 s and the completing workers exited 4 (`[4, 4, 0, 0]`); here every worker exits 0, the freeze ends within the window, and its log shows it was not quiet, waiting on the busy statement. Its other tests now use `DRILL_SETTINGS`.
 - **Cross-references:** DEC-045, DEC-046, DEC-054, DEC-070, DEC-072, DEC-074.
+
+## Staged jobs
+
+A staged job splits its items into parts, processes the parts in parallel, and merges their results in combine
+steps, up to one answer. DEC-077 records the pure planner. Storing, releasing and running the stages are later
+entries; until then a staged plan cannot be submitted.
+
+### DEC-077 — A staged job is planned as a tree of combine stages over the parts that partition makes
+- **Status:** Proposed · implemented locally (`orqestra.domain.stages.plan_staged_job`) · builds on DEC-052
+- **WHAT:**
+  - **The function.** `plan_staged_job(items, *, batch_size, fan_in, max_attempts, params) -> tuple[TaskSpec, ...]` is pure and standard library only, and imports nothing but `orqestra.domain.jobs` and `orqestra.domain.partitioning`.
+  - **`TaskSpec.stage`.** A new last field, `int | None`, default `None`: `None` is a plain task, 0 a part and 1 or more a combine task. Every existing construction is unchanged.
+  - **Stage 0, the parts.** Exactly `partition(items, batch_size=…, max_attempts=…)`: the same keys (`batch-<index>`), offsets and items. Each payload is `partition()`'s envelope with the job's `params` added: `{"offset", "items", "params"}`.
+  - **The combine stages.** Stage k groups stage k−1's tasks in order, `fan_in` at a time. Each group is one task keyed `combine-<stage>-<index>`, with the payload `{"inputs": [the group's keys, in order], "params"}`. It stops at the first stage with one task. There is always at least one combine stage, so a one-part job gets `combine-01-0` with that one input, and a job's answer always comes from a combine step.
+  - **Keys in plan order.** The stage is zero-padded to two digits and the index to the width of its stage's last index, so code-point order (DEC-027) is plan order across every stage. Every `batch-` key sorts before every `combine-` key.
+  - **Output.** The tasks in plan order (stage, then index), with `max_attempts` passed through and `params` placed as given (not copied, DEC-026).
+  - **Bounds.** `MAX_STAGE = 15`, the highest stage number (the range the stored stage will have), and `MAX_STAGE_WIDTH = 1000` tasks in a combine stage, **provisional**: one transaction will release a whole stage, so the width bounds that transaction, and the staged-job measurements decide the value.
+  - **Refusals,** worked out from the counts before any combine task is built:
+    - `TypeError` for a `fan_in` that is not an `int` (`bool` included);
+    - `ValueError` for a `fan_in` below 2, a top stage above `MAX_STAGE` (checked first, so it can be reached), or a combine stage wider than `MAX_STAGE_WIDTH`;
+    - item and `batch_size` refusals are `partition()`'s own (DEC-052).
+  - **Not yet submittable.** `submit_job` raises `ValueError`, naming the first task key with a stage, before it sends anything, so a staged plan can never be stored as a plain job. Storing stages is a later change.
+- **WHY:**
+  - **A tree with one combine handler** covers split, process and combine; each step reads a bounded number of inputs (`fan_in`), so no step reads the whole job.
+  - **Building on `partition()`** keeps one rule for parts: their keys, offsets and items, and so their replay, are DEC-052's.
+  - **A combine stage even for one part** gives every staged job's answer the combine handler's type.
+  - **Deterministic keys and payloads** are what idempotent replay needs (DEC-025).
+- **RUNNER-UP:** a general dependency graph, with edges per task.
+- **WHY NOT:** more schema and lock paths for cases no analytics question has asked for; one counter per stage is cheaper to release than one per edge.
+- **TRADE-OFF:**
+  - A stage is released as a whole: a combine task waits for its whole stage below, not only its own inputs.
+  - `params` is copied into every payload, so a large `params` is stored once per task.
+  - At most 15 combine stages and 1,000 tasks per combine stage: at `fan_in` 2, at most 2,000 parts.
+  - The two-digit stage in keys holds only while `MAX_STAGE` is below 100.
+- **VERIFICATION:**
+  - **`tests/unit/test_stages.py`:**
+    - **exhaustively, for item counts 1 to 300, `fan_in` 2 to 9 and batch sizes 1, 7 and 25:** stage 0 equals `partition()` with `params` added; every task of a stage is an input of exactly one task of the next, in order, `fan_in` at a time; at least one combine stage and one task at the top; the widths match `stage_widths`; `params` on every task; keys unique and already sorted; equal calls give equal plans;
+    - **exact values:** a one-part plan; ten parts at `fan_in` 3; a ten-stage plan whose keys sort stage 10 after stage 9;
+    - **bounds:** exactly 1,000 tasks accepted and 1,001 refused; exactly 15 stages passes the depth check, 16 refused before the width;
+    - **refusals:** eight bad `fan_in` values; `partition()`'s refusals passed through; the inputs left unchanged; an import scan.
+  - **`tests/unit/test_jobs.py`:** `stage` defaults to `None`, and is part of equality.
+  - **`tests/integration/test_job_submission.py`** (real PostgreSQL): a planned job, and a plain job with one staged task, are refused with nothing stored and the key left free.
+  - **Mutation checks:** locally, each of these failed tests, with the file restored by hash: no stage padding; no index padding; grouping by `fan_in + 1`; the last group dropped; no forced combine stage for one part; two top tasks; no `params` on parts; the depth check removed; the width bound off by one; `fan_in` 1 accepted; the `submit_job` refusal removed.
+- **Cross-references:** DEC-025, DEC-026, DEC-027, DEC-052.
 
 <!-- Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE. -->

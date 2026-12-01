@@ -112,7 +112,18 @@ def submit_job(conn: Conn, submission: JobSubmission) -> SubmissionResult:
     different content, and ``RuntimeError`` when ``conn`` is already inside a
     transaction. Database and connection errors, including the schema's named constraint
     violations, propagate after the whole submission has been rolled back.
+
+    A staged plan (a task whose ``stage`` is not ``None``, from
+    ``orqestra.domain.stages``) cannot be stored yet: it raises ``ValueError`` before
+    anything is sent, so it is never stored as a plain job (DEC-077).
     """
+    staged = next((task.task_key for task in submission.tasks if task.stage is not None), None)
+    if staged is not None:
+        msg = (
+            f"task {staged!r} has a stage: staged jobs cannot be submitted until staged "
+            "submission is supported"
+        )
+        raise ValueError(msg)
     job_id = uuid.uuid4()
     key = submission.idempotency_key
     task_keys = [task.task_key for task in submission.tasks]

@@ -26,11 +26,16 @@ type JsonValue = bool | int | float | str | list[JsonValue] | dict[str, JsonValu
 
 @dataclass(frozen=True, slots=True)
 class TaskSpec:
-    """One task of a submission. ``task_key`` identifies it within its job."""
+    """One task of a submission. ``task_key`` identifies it within its job.
+
+    ``stage`` is ``None`` for a plain task. Only the stage planner
+    (``orqestra.domain.stages``) sets it: 0 for a part, 1 or more for a combine task.
+    """
 
     task_key: str
     payload: JsonValue
     max_attempts: int
+    stage: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
