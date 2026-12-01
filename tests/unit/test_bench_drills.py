@@ -1,10 +1,11 @@
 """The drills' D3b checks and command-line refusals, without a database or Docker."""
 
+import contextlib
 import signal
 import subprocess
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, NoReturn, cast
@@ -35,7 +36,13 @@ from benchmarks.drills import (
 )
 from benchmarks.generate import generate_invoices
 from benchmarks.live import BUDGET_FILE_NAME, DOUBLE, ProviderChoice, ProviderName
-from benchmarks.run import BENCH_WORKER_SETTINGS, Cell, Profile, bench_settings
+from benchmarks.run import (
+    BENCH_WORKER_SETTINGS,
+    LIVE_WORKER_SETTINGS,
+    Cell,
+    Profile,
+    bench_settings,
+)
 from benchmarks.worker import parse_duration
 from orqestra.domain.retry import RetryPolicy
 from orqestra.domain.states import TaskState
@@ -704,6 +711,64 @@ def test_a_live_drill_passes_the_key_only_in_the_workers_environment(
         "ORQESTRA_OPENROUTER_API_KEY"
     ]
     assert env["ORQESTRA_WORKER_EXECUTION_TIMEOUT"] == "PT578S"
+
+
+@pytest.mark.parametrize(
+    ("arguments", "operation", "lock"),
+    [
+        (["d1", "--workload", "mix"], "PT1S", "PT0.5S"),
+        (
+            [
+                "d1",
+                "--workload",
+                "extract",
+                "--provider",
+                "openrouter",
+                "--model",
+                "vendor/model-a",
+                "--max-provider-calls",
+                "500",
+                "--dry-run",
+                "--batch",
+                "25",
+            ],
+            "PT3S",
+            "PT1.5S",
+        ),
+    ],
+    ids=["double", "openrouter-dry-run"],
+)
+def test_an_openrouter_drill_runs_on_the_live_cells_database_bounds(
+    monkeypatch: pytest.MonkeyPatch, arguments: list[str], operation: str, lock: str
+) -> None:
+    # benchmarks.run runs every OpenRouter cell, dry runs included, on LIVE_WORKER_SETTINGS
+    # (a 3 s database bound): a drill must too, or a database call of a little over 1 s on
+    # a loaded machine ends a worker with exit 4 and fails the drill's worker_exits gate.
+    seen: dict[str, Any] = {}
+
+    def run_drill(*args: object, **kwargs: Any) -> NoReturn:
+        seen.update(kwargs)
+        raise _Stop
+
+    @contextlib.contextmanager
+    def connect(url: str) -> Iterator[object]:
+        yield object()
+
+    monkeypatch.setattr(benchmarks.drills, "run_drill", run_drill)
+    monkeypatch.setattr(benchmarks.drills, "connect_verified", connect)
+    monkeypatch.setattr(benchmarks.drills, "create_run_schema", lambda admin, schema: None)
+    monkeypatch.setattr(benchmarks.drills, "drop_run_schema", lambda admin, schema: None)
+    monkeypatch.setattr(benchmarks.drills, "schema_url", lambda admin, url, schema: url)
+    monkeypatch.setattr(benchmarks.drills, "migrate", lambda url: None)
+    monkeypatch.setattr(benchmarks.drills, "refuse_dirty", lambda allow: None)
+    monkeypatch.setenv(BENCH_DATABASE_URL_ENV, "postgresql://bench@localhost:5433/orqestra_bench")
+    with pytest.raises(_Stop):
+        benchmarks.drills.main(arguments)
+    settings = seen["worker_settings"]
+    assert settings["ORQESTRA_WORKER_DB_OPERATION_TIMEOUT"] == operation
+    assert settings["ORQESTRA_WORKER_LOCK_TIMEOUT"] == lock
+    expected = LIVE_WORKER_SETTINGS if seen["provider"].openrouter else BENCH_WORKER_SETTINGS
+    assert settings is expected
 
 
 def test_the_provider_is_refused_with_a_drill_other_than_d1() -> None:
