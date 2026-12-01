@@ -23,6 +23,7 @@ from psycopg.rows import TupleRow, dict_row
 
 from orqestra.domain.jobs import JobSubmission, JsonValue, TaskSpec
 from orqestra.domain.partitioning import partition
+from orqestra.domain.stages import plan_staged_job
 from orqestra.domain.states import TaskState
 from orqestra.persistence.jobs import (
     IdempotencyConflictError,
@@ -794,6 +795,19 @@ def test_a_partitioned_job_stores_its_batches_in_order(db: Conn) -> None:
     assert [offset for _, offset, _ in batches] == list(range(0, 23, 2))
     assert [x for _, _, chunk in batches for x in chunk] == items  # in order, as given
     assert {task.max_attempts for task in list_tasks(db, result.job.id)} == {3}
+
+
+def test_a_staged_plan_is_refused_before_anything_is_sent(db: Conn, unrelated: Any) -> None:
+    # Until staged submission exists, a planned job must never be stored as a plain one.
+    plan = plan_staged_job([1, 2, 3], batch_size=2, fan_in=2, max_attempts=3, params=None)
+    staged_last = (*tasks("plain-a"), plan[-1])
+    for request_ in (JobSubmission(KIND, plan), JobSubmission(KIND, staged_last, "staged-key")):
+        with pytest.raises(ValueError, match="has a stage"):
+            submit_job(db, request_)
+        assert db.info.transaction_status is TransactionStatus.IDLE
+    assert_only_added(db, unrelated, jobs=0, tasks=0)
+    # The key was never taken: a plain job can use it.
+    assert submit_job(db, submission("plain-a", key="staged-key")).created
 
 
 def test_a_partitioned_submission_replays_by_its_tasks_not_its_settings(db: Conn) -> None:
