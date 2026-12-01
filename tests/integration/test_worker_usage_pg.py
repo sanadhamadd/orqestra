@@ -14,6 +14,7 @@ process: it is asserted here, through that recording ``terminate``, and in
 """
 
 import functools
+import itertools
 import threading
 import uuid
 from collections.abc import Iterator
@@ -536,9 +537,8 @@ def test_an_unrepresentable_amount_leaves_the_call_unresolved_and_the_task_succe
 
 
 # Test values only: the suite's settings with a 1 s database bound. This test is about
-# the ownership fence keeping its cadence while records are written, not about stalls;
-# a 0.5 s bound on each usage write was exceeded once on a slow CI runner, where the
-# operation guard (not the fence) expired. 2 s >= 2 x 1 s, and 2 + 1 + 1 < 6.
+# the ownership fence keeping its cadence while records are written, not about stalls.
+# 2 s >= 2 x 1 s, and 2 + 1 + 1 < 6.
 CADENCE = WorkerSettings(
     _env_file=None,
     **{**SETTINGS.model_dump(), "db_operation_timeout": timedelta(seconds=1)},
@@ -568,7 +568,15 @@ def test_heartbeats_keep_their_cadence_while_records_are_written(
         eventually(renewals, "three renewals while calls are made")
         assert made == sorted(made)
         assert made[-1] > made[0]  # calls went on between renewals
-        assert probe.expiries == []  # no guard ever expired: the fence moved on time
+        # The fence moved on time: no ownership deadline ever passed, and no renewal came
+        # later than two heartbeats after the one before it (a crowded-out one would).
+        assert [e for e in probe.expiries if e.guard is Guard.OWNERSHIP] == []
+        gaps = [later - earlier for earlier, later in itertools.pairwise(leases)]
+        assert max(gaps) < 2 * CADENCE.heartbeat_interval
+        # An operation-guard expiry is allowed here. This watchdog only records it and the
+        # worker carries on; on a loaded machine one usage write has outlived even a 1 s
+        # bound while the fence still had seconds to spare. A slow database ending a real
+        # worker is DEC-045's fail-fast, asserted by this file's stall tests, not this one.
         assert metered.stop is not None
         metered.stop.set()
         eventually(lambda: task_states(checked, [task]) == [("succeeded", 1)], "the task")
