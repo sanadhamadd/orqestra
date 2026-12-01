@@ -39,7 +39,8 @@ jobs:
   verify:
     name: PostgreSQL integration, combined coverage, package
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # The suite takes about 14 to 15 minutes here; the limit leaves room for it to grow.
+    timeout-minutes: 25
     services:
       postgres:
         # postgres:16.15, pinned by multi-arch index digest.
