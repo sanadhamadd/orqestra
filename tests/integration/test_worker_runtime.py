@@ -35,7 +35,7 @@ from orqestra.persistence.lifecycle import (
 from orqestra.worker.fence import ExitCode, Expiry, Guard, Watchdog
 from orqestra.worker.handlers import HandlerCancelled, HandlerRegistry, TaskContext
 from orqestra.worker.runtime import Worker, connect_supervisor
-from orqestra.worker.settings import WorkerSettings
+from orqestra.worker.settings import WorkerSettings, server_milliseconds
 from tests.integration.pg_proxy import PgProxy
 from tests.integration.test_attempt_lifecycle import RETRY, assert_invariants
 
@@ -43,14 +43,21 @@ pytestmark = pytest.mark.integration
 
 Conn = psycopg.Connection[TupleRow]
 
-# Test values only (DEC-034). Generous database bounds keep a slow CI runner
-# from tripping the recording watchdog; the process tests use tighter ones.
+# Test values only (DEC-034). Generous database bounds keep a loaded machine from
+# tripping the recording watchdog; the process tests use tighter ones. Measured on this
+# file under generated load (1-minute load average 20): the slowest supervisor call that
+# returned, outside the tests that stall a call on purpose, took 0.77 s, so a 0.9 s bound
+# left too little room. A 2 s bound is 2.6 times that. The heartbeat must be longer than
+# the bound (3 s), and the lease keeps room for one missed heartbeat, as the old 5 s lease
+# did for two: a heartbeat lock-timed at 3 s, even if retried only at the next interval
+# (6 s), is confirmed by 6 + 2 = 8 s, before the fence at 10 - 1 = 9 s. WorkerSettings'
+# rules hold: 3 + 2 + 1 < 10, and 10 >= 3 x 2 + 1 since 3 s is shorter than 2 x 2 s.
 SETTINGS = WorkerSettings(
     _env_file=None,
-    lease=timedelta(seconds=5),
+    lease=timedelta(seconds=10),
     execution_timeout=timedelta(minutes=5),
-    heartbeat_interval=timedelta(seconds=1),
-    db_operation_timeout=timedelta(milliseconds=900),
+    heartbeat_interval=timedelta(seconds=3),
+    db_operation_timeout=timedelta(seconds=2),
     lock_timeout=timedelta(milliseconds=300),
     fence_margin=timedelta(seconds=1),
     poll_interval=timedelta(milliseconds=100),
@@ -963,11 +970,12 @@ def test_a_grace_that_ends_before_the_next_heartbeat_fences_without_notice(
         eventually(lambda: probe.terminations, "the worker to fence itself")
     assert probe.terminations[0] == (ExitCode.FENCED, "ownership_lost")
     assert not cooperative.observed.is_set()  # no notice: it was never guaranteed
-    assert attempt_rows(checked, task) == [(1, "running", None, None)]  # nothing recorded
-    revocation = revoke_next_expired(
-        checked, retry_policy=SETTINGS.retry_policy
-    )  # recovery then cancels it (DEC-040)
-    assert revocation is not None
+    # The worker records no outcome. Recovery then cancels the attempt (DEC-040), and it
+    # may come first: the grace has ended, so the worker's own sweep can revoke it before
+    # the fence ends the process. Either order leaves the same rows.
+    if attempt_rows(checked, task) == [(1, "running", None, None)]:
+        assert revoke_next_expired(checked, retry_policy=SETTINGS.retry_policy) is not None
+    assert attempt_rows(checked, task) == [(1, "revoked", None, "cancellation_grace_expired")]
     assert task_states(checked, [task]) == [("cancelled", 1)]
 
 
@@ -998,7 +1006,7 @@ def test_a_repeated_request_neither_extends_the_grace_nor_runs_the_handler_again
 def test_a_grace_longer_than_the_lease_lets_a_cooperative_handler_wind_down(
     schema_url: str, checked: Conn, then: str, state: str
 ) -> None:
-    """The grace (30 s) outlasts the 5 s lease: the fence moves to its end (DEC-068)."""
+    """The grace (30 s) outlasts the 10 s lease: the fence moves to its end (DEC-068)."""
     cooperative = Cooperative(then, hold=True)
     (task,) = submit(checked, "cooperative", {})
     lease = SETTINGS.lease.total_seconds()
@@ -1162,7 +1170,7 @@ def test_a_supervisor_blocked_while_draining_is_ended_by_the_drain_guard(
 ) -> None:
     gate = Gate()
     submit(checked, "gated", {})
-    # The drain ends 0.5 s after the latch; any call started after it, 0.9 s after its start.
+    # The drain ends 0.5 s after the latch; any call started after it, 2 s after its start.
     settings = SETTINGS.model_copy(update={"shutdown_timeout": timedelta(milliseconds=500)})
     with (
         PgProxy(schema_url) as proxy,
@@ -1208,7 +1216,9 @@ def test_a_cancellation_grace_shorter_than_the_drain_fences_first(
         eventually(lambda: len(gate.runs) == 1, "the handler")
         probe.worker.request_stop()
         eventually(lambda: draining(probe), "the drain")
-        request_cancellation(checked, task.id, grace=timedelta(seconds=2))
+        # Two heartbeats: one sees the request well before the grace ends, so the fence
+        # moves to the grace's end, far ahead of the 30 s drain.
+        request_cancellation(checked, task.id, grace=2 * SETTINGS.heartbeat_interval)
         eventually(lambda: probe.expiries, "the fence")
         assert probe.expiries[0].guard is Guard.OWNERSHIP  # the grace, not the drain
         revocation = eventually(
@@ -1313,10 +1323,12 @@ def test_an_abandoned_supervisor_transaction_is_ended_and_its_lock_released(
     (task,) = submit(checked, "orphaned", {})
     policy = LeasePolicy(lease=timedelta(minutes=1), execution_timeout=timedelta(minutes=5))
     attempt = start_attempt(checked, task.id, "frozen-worker", policy=policy)
-    bound = SETTINGS.db_operation_timeout.total_seconds()  # 0.9 s
+    bound = SETTINGS.db_operation_timeout.total_seconds()  # 2 s
     conn = connect_supervisor(schema_url, SETTINGS)  # exactly a worker's session options
     try:
-        assert conn.execute("SHOW idle_in_transaction_session_timeout").fetchone() == ("900ms",)
+        ms = server_milliseconds(SETTINGS.db_operation_timeout)
+        shown = f"{ms // 1000}s" if ms % 1000 == 0 else f"{ms}ms"  # how PostgreSQL prints it
+        assert conn.execute("SHOW idle_in_transaction_session_timeout").fetchone() == (shown,)
         assert conn.execute("SHOW lock_timeout").fetchone() == ("300ms",)
         pid = conn.info.backend_pid
         conn.execute("BEGIN")
