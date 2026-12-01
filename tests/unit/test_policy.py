@@ -270,6 +270,7 @@ def test_attempt_count_must_identify_a_started_attempt(
     ("current", "expected"),
     [
         (TaskState.QUEUED, TaskState.CANCELLED),
+        (TaskState.BLOCKED, TaskState.CANCELLED),  # at once, like a queued task (DEC-078)
         (TaskState.RUNNING, TaskState.RUNNING),
         (TaskState.SUCCEEDED, TaskState.SUCCEEDED),
         (TaskState.FAILED, TaskState.FAILED),

@@ -35,6 +35,7 @@ class TaskState(StrEnum):
     """States a task can be in. Values are stable identifiers for storage."""
 
     QUEUED = "queued"
+    BLOCKED = "blocked"  # a staged job's later stage, waiting for the stage below (DEC-078)
     RUNNING = "running"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
@@ -44,6 +45,8 @@ class TaskState(StrEnum):
 TASK_TRANSITIONS: MappingProxyType[TaskState, frozenset[TaskState]] = MappingProxyType(
     {
         TaskState.QUEUED: frozenset({TaskState.RUNNING, TaskState.CANCELLED}),
+        # Created blocked at submission; released to queued, or cancelled. Nothing enters it.
+        TaskState.BLOCKED: frozenset({TaskState.QUEUED, TaskState.CANCELLED}),
         TaskState.RUNNING: frozenset(
             {TaskState.SUCCEEDED, TaskState.FAILED, TaskState.QUEUED, TaskState.CANCELLED}
         ),

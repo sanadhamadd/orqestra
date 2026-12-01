@@ -199,6 +199,12 @@ def test_the_planner_imports_only_the_standard_library_and_the_domain() -> None:
     assert imported == {"collections.abc", "orqestra.domain.jobs", "orqestra.domain.partitioning"}
 
 
+@pytest.mark.parametrize("parts", [0, -1, True])
+def test_stage_widths_needs_at_least_one_part(parts: Any) -> None:
+    with pytest.raises(ValueError, match="at least one part"):
+        stage_widths(parts, 2)
+
+
 def test_the_bounds_are_the_planned_values() -> None:
     assert (MAX_STAGE, MAX_STAGE_WIDTH) == (15, 1000)
 

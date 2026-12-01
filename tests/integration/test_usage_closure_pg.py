@@ -31,12 +31,15 @@ from orqestra.domain.jobs import (
     Attempt,
     AttemptCancelled,
     AttemptOutcome,
+    JobSubmission,
     Task,
+    TaskSpec,
 )
 from orqestra.domain.leases import LeasePolicy, RevocationReason
 from orqestra.domain.retry import RetryPolicy
 from orqestra.domain.states import AttemptState, TaskState
 from orqestra.persistence import provider_usage
+from orqestra.persistence.jobs import submit_job
 from orqestra.persistence.lifecycle import (
     AttemptCompletion,
     AttemptFinishedError,
@@ -71,6 +74,7 @@ from orqestra.persistence.provider_usage import (
     record_late_usage,
     record_usage_closure,
 )
+from tests.integration import historical
 from tests.integration.test_attempt_lifecycle import (
     BRIEF_GRACE,
     DEADLINE_EXPIRING,
@@ -302,9 +306,11 @@ def test_without_the_new_arguments_nothing_is_written_to_the_ledger(checked: Con
 def test_an_attempt_from_before_the_ledger_is_not_captured(schema_url: str) -> None:
     migrate(schema_url, list(load_migrations()[:4]))
     with connect(schema_url) as conn:
-        task = new_task(conn)
-        attempt = start_attempt(conn, task.id, "w", policy=POLICY)
-        complete(conn, attempt, SUCCESS)
+        # Today's task reads need tasks.stage (0007): the code of that time's SQL instead.
+        job = submit_job(conn, JobSubmission("closure-upgrade", (TaskSpec("t0", {}, 3),))).job
+        (task,) = historical.list_tasks(conn, job.id)
+        attempt = historical.start(conn, task.id, "w", policy=POLICY)
+        historical.succeed(conn, attempt)
     migrate(schema_url)
     with connect(schema_url) as conn:
         usage = usage_of(conn, attempt.id)

@@ -330,6 +330,9 @@ def tile_state(task_state: str, latest_attempt_state: str | None) -> TileState:
     """A task's tile: its ``TaskState``, except that a task queued again after a revoked
     or failed attempt is ``requeued``, the moment a recovery becomes visible."""
     state = TaskState(task_state)
+    if state is TaskState.BLOCKED:
+        msg = "the dashboard shows plain jobs only: a blocked task belongs to a staged job"
+        raise ValueError(msg)
     if state is TaskState.QUEUED:
         if latest_attempt_state is not None and AttemptState(latest_attempt_state) in _ENDED_BADLY:
             return TileState.REQUEUED

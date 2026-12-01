@@ -117,11 +117,17 @@ def anchors(path: Path) -> set[str]:
 # --- the state diagrams and tables against domain/states.py ----------------------
 
 
-TASK = ("task states", TASK_TRANSITIONS, TaskState.QUEUED, TERMINAL_TASK_STATES)
+# A task is created queued, or blocked for a staged job's later stage (DEC-078).
+TASK = (
+    "task states",
+    TASK_TRANSITIONS,
+    frozenset({TaskState.QUEUED, TaskState.BLOCKED}),
+    TERMINAL_TASK_STATES,
+)
 ATTEMPT = (
     "attempt states",
     ATTEMPT_TRANSITIONS,
-    AttemptState.RUNNING,
+    frozenset({AttemptState.RUNNING}),
     TERMINAL_ATTEMPT_STATES,
 )
 
@@ -133,13 +139,13 @@ ATTEMPT = (
 def test_the_state_diagram_has_exactly_the_transition_table(
     marker: str,
     transitions: Mapping[StrEnum, frozenset[StrEnum]],
-    start: StrEnum,
+    start: frozenset[StrEnum],
     terminal: frozenset[StrEnum],
 ) -> None:
     edges, initial, final = diagram_edges(state_block(doc_text(), marker))
 
     assert edges == table_of(transitions)
-    assert initial == {start.value}
+    assert initial == {state.value for state in start}
     assert final == {state.value for state in terminal}
 
 

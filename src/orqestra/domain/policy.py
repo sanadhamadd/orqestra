@@ -118,11 +118,11 @@ def _retry_unless_exhausted(
 def state_after_cancel_request(current: TaskState) -> TaskState:
     """Return the task state once a cancellation request is recorded.
 
-    Queued tasks are cancelled at once; running tasks keep running until their
+    Queued and blocked tasks are cancelled at once; running tasks keep running until their
     attempt ends (see ``next_task_state``); terminal tasks are unchanged.
     """
     match current:
-        case TaskState.QUEUED:
+        case TaskState.QUEUED | TaskState.BLOCKED:
             return TaskState.CANCELLED
         case TaskState.RUNNING | TaskState.SUCCEEDED | TaskState.FAILED | TaskState.CANCELLED:
             return current

@@ -142,7 +142,7 @@ def test_submission_checks() -> None:
 
 
 def _status(**counts: int) -> dict[str, Any]:
-    base = {"queued": 0, "running": 0, "succeeded": 50, "failed": 0, "cancelled": 0}
+    base = {"queued": 0, "blocked": 0, "running": 0, "succeeded": 50, "failed": 0, "cancelled": 0}
     return {"job_status": "succeeded", "task_counts": base | counts}
 
 

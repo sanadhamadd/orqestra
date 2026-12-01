@@ -94,6 +94,7 @@ class Task:
     created_at: datetime
     updated_at: datetime
     finished_at: datetime | None
+    stage: int | None = None  # None for a plain job's task; 0 to 15 for a staged job's
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,8 +177,10 @@ class JobStatus(StrEnum):
 def derive_job_status(task_counts: Mapping[TaskState, int]) -> JobStatus:
     """Roll the number of tasks in each state up into the job's status.
 
-    - ``QUEUED``: every task is queued (including tasks requeued for a retry).
-    - ``RUNNING``: some task is queued or running, and not every task is queued.
+    - ``QUEUED``: every task is queued (including tasks requeued for a retry) or
+      blocked (a staged job's later stage, not started; DEC-078).
+    - ``RUNNING``: some task is queued, blocked or running, and not every task is
+      queued or blocked.
     - ``SUCCEEDED``: every task succeeded.
     - ``FAILED``: every task has finished and at least one failed.
     - ``CANCELLED``: every task has finished, none failed and at least one was cancelled.
@@ -192,10 +195,10 @@ def derive_job_status(task_counts: Mapping[TaskState, int]) -> JobStatus:
     if total == 0:
         msg = "a job has at least one task"
         raise ValueError(msg)
-    queued = task_counts.get(TaskState.QUEUED, 0)
-    if queued == total:
+    waiting = task_counts.get(TaskState.QUEUED, 0) + task_counts.get(TaskState.BLOCKED, 0)
+    if waiting == total:
         return JobStatus.QUEUED
-    if queued or task_counts.get(TaskState.RUNNING, 0):
+    if waiting or task_counts.get(TaskState.RUNNING, 0):
         return JobStatus.RUNNING
     if task_counts.get(TaskState.FAILED, 0):
         return JobStatus.FAILED

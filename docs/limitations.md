@@ -199,6 +199,19 @@
   only code that includes migration 0004, with one shared retry policy. `orqestra worker run` refuses to start
   against any other migration history, but a worker already running is not stopped, and
   direct callers of the lifecycle functions are not checked.
+- Migration 0007 (staged jobs, DEC-078) fails at once while any session uses `tasks` or
+  writes `jobs`, and
+  scans `tasks` under its lock (0.23 s on 1,000,000 cached tasks on one machine, DEC-078),
+  which is downtime. Stop all application processes, apply 0007, then start only code that
+  includes it. A worker already running is not stopped. It still runs plain jobs normally,
+  but the database refuses any terminal write it makes to a staged job's task (the guard):
+  a direct cancellation raises, and its sweep logs `sweep_failed` and retries. Its sweep
+  takes the oldest expired attempt first, so once a staged attempt has expired every retry
+  lands on that same attempt, and that worker recovers nothing behind it until a current
+  worker revokes it. The guard trusts the session variable `orqestra.stage_barrier`: it
+  stops code that does not know the rule, not someone who sets the variable by hand.
+- Nothing creates a `blocked` task yet: staged submission is a later change, and until then
+  `submit_job` refuses a staged plan (DEC-077).
 - A job whose started tasks were all requeued reads as `queued`; one failed task makes a
   whole job `failed` (the per-state counts give the detail).
 - Idempotency keys are global (not scoped per job kind or client) and never expire.
