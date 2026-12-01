@@ -58,6 +58,7 @@ def test_applies_packaged_schema_to_an_empty_schema(schema_url: str) -> None:
         "0004_task_availability",
         "0005_provider_usage",
         "0006_claim_index",
+        "0007_task_stages",
     ]
     assert _tables(schema_url) == {
         "schema_migrations",
@@ -67,8 +68,10 @@ def test_applies_packaged_schema_to_an_empty_schema(schema_url: str) -> None:
         "provider_calls",
         "provider_call_results",
         "attempt_usage_closures",
+        "staged_jobs",
+        "job_stages",
     }
-    initial, leases, grace, availability, usage, claim_index = load_migrations()
+    initial, leases, grace, availability, usage, claim_index, stages = load_migrations()
     assert _history(schema_url) == [
         (1, "initial_schema", initial.checksum),
         (2, "attempt_leases", leases.checksum),
@@ -76,6 +79,7 @@ def test_applies_packaged_schema_to_an_empty_schema(schema_url: str) -> None:
         (4, "task_availability", availability.checksum),
         (5, "provider_usage", usage.checksum),
         (6, "claim_index", claim_index.checksum),
+        (7, "task_stages", stages.checksum),
     ]
 
 
@@ -302,8 +306,9 @@ def test_many_concurrent_runners_apply_each_migration_exactly_once(
             "0004_task_availability",
             "0005_provider_usage",
             "0006_claim_index",
+            "0007_task_stages",
         ]
-        assert len(_history(url)) == 6
+        assert len(_history(url)) == 7
 
 
 def test_cli_migrate_applies_the_schema(
@@ -320,6 +325,7 @@ def test_cli_migrate_applies_the_schema(
             "0004_task_availability",
             "0005_provider_usage",
             "0006_claim_index",
+            "0007_task_stages",
         ],
     }
     assert main(["migrate"]) == 0
@@ -438,11 +444,11 @@ def _changed(statement: str) -> Callable[[str], None]:
         (
             _behind,
             "is behind; pending migrations: 0003_cancellation_grace, 0004_task_availability, "
-            "0005_provider_usage, 0006_claim_index",
+            "0005_provider_usage, 0006_claim_index, 0007_task_stages",
         ),
         (
-            _changed("INSERT INTO schema_migrations VALUES (7, 'future', 'x', now())"),
-            "database has migrations this code does not know: 0007_future",
+            _changed("INSERT INTO schema_migrations VALUES (8, 'future', 'x', now())"),
+            "database has migrations this code does not know: 0008_future",
         ),
         (
             _changed("UPDATE schema_migrations SET name = 'renamed' WHERE version = 2"),

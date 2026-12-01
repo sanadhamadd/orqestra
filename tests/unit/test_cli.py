@@ -863,7 +863,14 @@ def test_job_status_prints_the_derived_status_and_every_count(
         "idempotency_key": "k-1",
         "created_at": "2026-11-06T16:00:00+00:00",
         "job_status": "running",
-        "task_counts": {"queued": 1, "running": 2, "succeeded": 0, "failed": 0, "cancelled": 0},
+        "task_counts": {
+            "queued": 1,
+            "blocked": 0,
+            "running": 2,
+            "succeeded": 0,
+            "failed": 0,
+            "cancelled": 0,
+        },
     }
     assert db.submissions == []
 
@@ -1075,7 +1082,14 @@ EXPECTED_SUMMARY = {
     "kind": "invoice_verification",
     "observed_at": "2026-11-07T09:30:00+00:00",
     "job_status": "failed",
-    "task_counts": {"queued": 0, "running": 0, "succeeded": 2, "failed": 1, "cancelled": 0},
+    "task_counts": {
+        "queued": 0,
+        "blocked": 0,
+        "running": 0,
+        "succeeded": 2,
+        "failed": 1,
+        "cancelled": 0,
+    },
     "expected_items": 9,
     "processed_items": 5,
     "verified": 3,

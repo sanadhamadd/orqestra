@@ -20,13 +20,8 @@ from psycopg.rows import TupleRow
 
 from orqestra.domain.jobs import JobSubmission, Task, TaskSpec
 from orqestra.domain.leases import LeasePolicy
-from orqestra.persistence._shared import TASK_COLUMNS
-from orqestra.persistence.jobs import list_tasks, submit_job
-from orqestra.persistence.lifecycle import (
-    claim_next_attempt,
-    renew_lease,
-    request_cancellation,
-)
+from orqestra.persistence.jobs import submit_job
+from orqestra.persistence.lifecycle import renew_lease
 from orqestra.persistence.migrate import MigrationError, load_migrations, migrate, verify_current
 from tests.integration import historical
 from tests.integration.test_attempt_lifecycle import GRACE, POLICY, assert_invariants, until_expired
@@ -69,7 +64,7 @@ def at_0003(schema_url: str) -> Iterator[Callable[[], Conn]]:
 def new_tasks(conn: Conn, count: int) -> list[Task]:
     specs = tuple(TaskSpec(f"t{n}", {}, 3) for n in range(count))
     job = submit_job(conn, JobSubmission(KINDS[0], specs)).job
-    return list(list_tasks(conn, job.id))
+    return historical.list_tasks(conn, job.id)
 
 
 def versions(conn: Conn) -> list[int]:
@@ -87,7 +82,9 @@ def has_available_at(conn: Conn) -> bool:
 def snapshot(conn: Conn) -> dict[str, list[tuple[Any, ...]]]:
     """Every row as 0003 knew it: the task columns before 0004, and every attempt column."""
     return {
-        "tasks": conn.execute(f"SELECT {TASK_COLUMNS} FROM tasks ORDER BY id").fetchall(),
+        "tasks": conn.execute(
+            f"SELECT {historical.TASK_COLUMNS_BEFORE_0007} FROM tasks ORDER BY id"
+        ).fetchall(),
         "attempts": conn.execute("SELECT * FROM attempts ORDER BY id").fetchall(),
     }
 
@@ -125,7 +122,7 @@ def populate(conn: Conn) -> dict[str, Any]:
     until_expired(conn, expired)
     assert historical.revoke(conn) is not None  # requeued with budget left, as 0003 did
     live = historical.start(conn, running.id, "w", policy=POLICY)
-    request_cancellation(conn, cancelled.id, grace=GRACE)  # queued: cancelled at once
+    historical.request_cancellation(conn, cancelled.id, grace=GRACE)  # queued: cancelled at once
     done = historical.start(conn, succeeded.id, "w", policy=POLICY)
     historical.succeed(conn, done)
     return {"queued": queued, "requeued": requeued, "live": live}
@@ -152,13 +149,16 @@ def test_upgrades_a_populated_0003_schema_keeping_rows_and_making_tasks_eligible
     assert len(stamps) == 1  # one default, evaluated once by the upgrade
     (stamp,) = stamps
     assert upgrade_started <= stamp <= upgrade_ended
-    # Current code: both queued tasks are claimable at once; the running attempt carries on.
-    claimed = {
-        a.task_id
-        for a in (claim_next_attempt(conn, "w", policy=POLICY, kinds=KINDS) for _ in range(3))
-        if a is not None
+    # Both queued tasks are claimable at once under the current claim's eligibility rule
+    # (available_at reached); the running attempt carries on. The current claim itself
+    # reads tasks.stage, so it cannot run before 0007: its rule is applied directly.
+    claimable = {
+        task_id
+        for (task_id,) in conn.execute(
+            "SELECT id FROM tasks WHERE state = 'queued' AND available_at <= statement_timestamp()"
+        )
     }
-    assert claimed == {history["queued"].id, history["requeued"].id}
+    assert claimable == {history["queued"].id, history["requeued"].id}
     live = history["live"]
     renewed = renew_lease(conn, live.id, generation=1, worker_id="w", policy=POLICY)
     assert renewed.lease_expires_at is not None

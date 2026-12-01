@@ -5,29 +5,45 @@ Test-only. Since 0004 (DEC-053) the claim, completion and recovery read or write
 schema. These helpers reproduce what those three writes did there, with the
 same statements in the same lock order (task before attempt), so the
 historical upgrade tests keep exercising genuine 0002 and 0003 schemas.
-Operations 0004 did not change (submission, listing, cancellation requests,
-heartbeats, reads) are still the current code. The decisions themselves come
-from the production pure functions; only the SQL is reproduced here.
+Operations 0004 did not change (submission, heartbeats) are still the current code.
+Since 0007 (DEC-078) every current read of a task also reads ``tasks.stage``, so
+listing and cancellation requests are reproduced here too, and every statement
+reads the task columns as they were before 0007 (``TASK_COLUMNS_BEFORE_0007``).
+The decisions themselves come from the production pure functions; only the SQL is
+reproduced here.
 """
 
 import uuid
 from collections.abc import Collection
+from datetime import timedelta
 
 import psycopg
 from psycopg.rows import TupleRow
 
-from orqestra.domain.jobs import Attempt
-from orqestra.domain.leases import LeasePolicy, RevocationReason, initial_lease, revocation_reason
-from orqestra.domain.policy import next_task_state
+from orqestra.domain.jobs import Attempt, Task
+from orqestra.domain.leases import (
+    LeasePolicy,
+    RevocationReason,
+    cancellation_lease,
+    initial_lease,
+    revocation_reason,
+)
+from orqestra.domain.policy import next_task_state, state_after_cancel_request
 from orqestra.domain.states import TERMINAL_TASK_STATES, AttemptState, TaskState
 from orqestra.persistence._shared import (
     ATTEMPT_COLUMNS,
-    TASK_COLUMNS,
     attempt_from_row,
     task_from_row,
 )
 
 Conn = psycopg.Connection[TupleRow]
+
+# The task columns every release before 0007 read (0007 added ``stage``).
+TASK_COLUMNS_BEFORE_0007 = (
+    "id, job_id, task_key, state, payload, result, max_attempts, attempt_count, "
+    "cancel_requested_at, created_at, updated_at, finished_at"
+)
+TASK_COLUMNS = TASK_COLUMNS_BEFORE_0007
 
 _LOCK_TASK = f"SELECT {TASK_COLUMNS} FROM tasks WHERE id = %s FOR UPDATE"
 _LOCK_NEXT_QUEUED = (
@@ -148,6 +164,70 @@ def revoke(conn: Conn) -> tuple[RevocationReason, TaskState] | None:
             (next_state.value, now, now if next_state in TERMINAL_TASK_STATES else None, task.id),
         )
     return reason, next_state
+
+
+def list_tasks(conn: Conn, job_id: uuid.UUID) -> list[Task]:
+    """``list_tasks`` before 0007: a job's tasks in code-point order of their keys."""
+    rows = conn.execute(
+        f'SELECT {TASK_COLUMNS} FROM tasks WHERE job_id = %s ORDER BY task_key COLLATE "C"',
+        (job_id,),
+    ).fetchall()
+    return [task_from_row(row) for row in rows]
+
+
+def request_cancellation(conn: Conn, task_id: uuid.UUID, *, grace: timedelta) -> TaskState:
+    """``request_cancellation`` before 0007: lock the task, then its running attempt.
+
+    A queued task is cancelled at once; a running one records the request and, while
+    its lease holds, has the lease set to end ``grace`` after the request, capped at
+    its deadline (DEC-040). Returns the task's state afterwards.
+    """
+    with conn.transaction():
+        row = conn.execute(_LOCK_TASK, (task_id,)).fetchone()
+        assert row is not None
+        task = task_from_row(row)
+        target = state_after_cancel_request(task.state)
+        if target is not task.state:
+            conn.execute(
+                "UPDATE tasks SET state = %s, cancel_requested_at = statement_timestamp(), "
+                "finished_at = statement_timestamp(), updated_at = statement_timestamp() "
+                "WHERE id = %s",
+                (target.value, task_id),
+            )
+            return target
+        if task.state in TERMINAL_TASK_STATES or task.cancel_requested_at is not None:
+            return task.state
+        locked = conn.execute(
+            f"SELECT {ATTEMPT_COLUMNS} FROM attempts WHERE task_id = %s AND attempt_number = %s "
+            "FOR UPDATE",
+            (task_id, task.attempt_count),
+        ).fetchone()
+        assert locked is not None
+        attempt = attempt_from_row(locked)
+        assert attempt.lease_expires_at is not None
+        assert attempt.deadline_at is not None
+        requested = conn.execute(
+            "UPDATE tasks SET cancel_requested_at = statement_timestamp(), "
+            "updated_at = statement_timestamp() WHERE id = %s RETURNING cancel_requested_at",
+            (task_id,),
+        ).fetchone()
+        assert requested is not None
+        granted = cancellation_lease(
+            requested_at=requested[0],
+            grace=grace,
+            lease_expires_at=attempt.lease_expires_at,
+            deadline_at=attempt.deadline_at,
+        )
+        if granted != attempt.lease_expires_at:
+            conn.execute(
+                "UPDATE attempts SET lease_expires_at = %s WHERE id = %s", (granted, attempt.id)
+            )
+    return task.state
+
+
+def cancel_queued(conn: Conn, task_id: uuid.UUID) -> None:
+    """A cancellation request for a queued task, before 0007: cancelled at once."""
+    assert request_cancellation(conn, task_id, grace=timedelta(seconds=1)) is TaskState.CANCELLED
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

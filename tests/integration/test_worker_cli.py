@@ -34,11 +34,13 @@ import psycopg
 import pytest
 from psycopg.rows import TupleRow
 
-from orqestra.domain.jobs import JsonValue, Task
+from orqestra.domain.jobs import JobSubmission, JsonValue, Task, TaskSpec
+from orqestra.persistence.jobs import submit_job
 from orqestra.persistence.lifecycle import StaleAttemptError, request_cancellation
 from orqestra.persistence.migrate import load_migrations, migrate
 from orqestra.worker.builtin import ECHO, WAIT
 from orqestra.worker.fence import ExitCode, Guard
+from tests.integration import historical
 from tests.integration.pg_proxy import PgProxy
 from tests.integration.test_worker_runtime import WAIT as BOUND
 from tests.integration.test_worker_runtime import eventually, rows, submit, task_states
@@ -468,6 +470,7 @@ def test_the_console_script_is_installed() -> None:
     ("case", "error"),
     [
         ("behind", "the database schema is not current: schema "),
+        ("before-stages", "pending migrations: 0007_task_stages"),  # DEC-078
         ("unreachable", "the database could not be reached or read (OperationalError)"),
         ("production", "diagnostic handlers are refused in production: ['diagnostic.echo']"),
     ],
@@ -475,9 +478,14 @@ def test_the_console_script_is_installed() -> None:
 def test_a_refused_start_exits_1_safely_and_claims_nothing(
     schema_url: str, start: Launcher, case: str, error: str
 ) -> None:
-    migrate(schema_url, load_migrations()[:2] if case == "behind" else None)
+    behind = {"behind": 2, "before-stages": 6}.get(case)
+    migrate(schema_url, load_migrations()[:behind] if behind else None)
     with psycopg.connect(schema_url, autocommit=True) as db:
-        (task,) = submit(db, ECHO, {"n": 1})
+        if behind:  # today's reads need tasks.stage (0007): read the task as older code did
+            job = submit_job(db, JobSubmission(ECHO, (TaskSpec("t0", {"n": 1}, 3),))).job
+            (task,) = historical.list_tasks(db, job.id)
+        else:
+            (task,) = submit(db, ECHO, {"n": 1})
         start.watch(db, task)
         secret = "s3cret-not-the-real-one"
         url = f"postgresql://u:{secret}@127.0.0.1:1/orq" if case == "unreachable" else schema_url

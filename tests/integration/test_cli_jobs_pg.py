@@ -107,7 +107,14 @@ def test_submit_stores_the_file_and_status_reads_it_back(
         "idempotency_key": "k-1",
         "created_at": out["created_at"],
         "job_status": "queued",
-        "task_counts": {"queued": 2, "running": 0, "succeeded": 0, "failed": 0, "cancelled": 0},
+        "task_counts": {
+            "queued": 2,
+            "blocked": 0,
+            "running": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "cancelled": 0,
+        },
     }
 
 
@@ -345,6 +352,7 @@ def test_summary_counts_unfinished_and_failed_tasks_as_the_library_does(
     assert out == untimed(summary_document(summary))
     assert out["task_counts"] == {
         "queued": 0,
+        "blocked": 0,
         "running": 1,
         "succeeded": 1,
         "failed": 1,

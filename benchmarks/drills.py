@@ -139,6 +139,7 @@ from benchmarks.run import (
     MAX_ATTEMPTS,
     POLL,
     STARTUP_TIMEOUT,
+    UNFINISHED,
     Cell,
     Fleet,
     Profile,
@@ -1358,7 +1359,7 @@ def wait_over(counts: Mapping[TaskState, int], drill: Drill) -> bool:
     A drill's own step must undo its injection (D2 thaws its victim), so a job that
     finishes first does not end the wait while the drill is still pending.
     """
-    return counts[TaskState.QUEUED] + counts[TaskState.RUNNING] == 0 and not drill.pending()
+    return sum(counts[state] for state in UNFINISHED) == 0 and not drill.pending()
 
 
 def run_drill(

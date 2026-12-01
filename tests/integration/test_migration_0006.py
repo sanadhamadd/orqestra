@@ -109,7 +109,9 @@ def _uses_the_index(document: Any) -> bool:
 def test_the_claim_uses_the_index_as_a_custom_and_as_a_generic_plan(
     schema_url: str, at_0005: Conn
 ) -> None:
-    migrate(schema_url, UP_TO_0006)
+    # The current claim statement reads tasks.stage (0007), so it is planned on the current
+    # schema; the index it must use is 0006's, which later migrations keep.
+    migrate(schema_url)
     _seed(at_0005)
     with at_0005.transaction(force_rollback=True):
         (custom,) = at_0005.execute(

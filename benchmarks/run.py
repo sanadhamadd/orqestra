@@ -165,7 +165,7 @@ from orqestra.aggregation.budget import BudgetVerdict, read_job_call_budget
 from orqestra.aggregation.invoice import summarize_invoice_job
 from orqestra.aggregation.usage import UsageFinality
 from orqestra.domain.jobs import JobStatus, JsonValue
-from orqestra.domain.states import AttemptState, TaskState
+from orqestra.domain.states import TERMINAL_TASK_STATES, AttemptState, TaskState
 from orqestra.persistence.jobs import get_job_progress
 from orqestra.persistence.migrate import migrate
 from orqestra.worker.builtin import ECHO, WAIT
@@ -173,6 +173,9 @@ from orqestra.worker.fence import ExitCode
 from orqestra.worker.settings import WorkerSettings
 from orqestra.worker.usage import check_provider_call_budget, usage_handoff_bound
 from orqestra.workloads.invoice.handler import JOB_KIND
+
+# Queued, blocked or running: a job is finished when none of its tasks is (DEC-078).
+UNFINISHED = tuple(state for state in TaskState if state not in TERMINAL_TASK_STATES)
 
 MAX_ATTEMPTS = 3
 WAIT_SECONDS = 0.05
@@ -782,7 +785,7 @@ def run_gate(
     checks: list[dict[str, Any]] = []
     if progress is None:
         return [_check("terminal", False, "no such job")]
-    unfinished = progress.task_counts[TaskState.QUEUED] + progress.task_counts[TaskState.RUNNING]
+    unfinished = sum(progress.task_counts[state] for state in UNFINISHED)
     checks.append(
         _check(
             "terminal",
@@ -1332,7 +1335,7 @@ def _poll_job(
         progress = metrics.read_only(conn, partial(get_job_progress, job_id=job_id))
         assert progress is not None
         counts = progress.task_counts
-        if counts[TaskState.QUEUED] + counts[TaskState.RUNNING] == 0:
+        if sum(counts[state] for state in UNFINISHED) == 0:
             wait_ended = WaitEnded.FINISHED
             break
         if hook is not None:

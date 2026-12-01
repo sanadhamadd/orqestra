@@ -95,6 +95,9 @@ removing a move on either side fails it.
 stateDiagram-v2
     %% task states
     [*] --> queued
+    [*] --> blocked
+    blocked --> queued: the stage below finished
+    blocked --> cancelled: cancellation requested, or the stage below failed
     queued --> running: claimed
     queued --> cancelled: cancellation requested
     running --> succeeded: completed
@@ -110,10 +113,16 @@ stateDiagram-v2
 | --- | --- | --- |
 | queued | running | a worker claims it |
 | queued | cancelled | cancellation is requested while it waits for a claim |
+| blocked | queued | the stage below it has finished, every task succeeded, and its stage is released |
+| blocked | cancelled | cancellation is requested, or a task of a stage below failed or was cancelled |
 | running | succeeded | the current attempt completes with a result |
 | running | failed | a permanent or unclassified failure, or the last allowed attempt failed or was revoked |
 | running | queued | a transient failure or a revoked attempt with attempts left; it waits until `available_at` |
 | running | cancelled | the attempt completes as cancelled, or recovery revokes it after a cancellation request |
+
+A staged job's later stages are created `blocked`: they wait for the stage below, are released to
+`queued`, or are cancelled, and are never started directly (DEC-078). A plain job never has a
+`blocked` task.
 
 `succeeded`, `failed` and `cancelled` are final. A job has no stored state: its status is derived
 from its tasks (DEC-022, DEC-031).
