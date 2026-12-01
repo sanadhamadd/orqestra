@@ -844,12 +844,15 @@ METERED = {
     "ORQESTRA_WORKER_DB_OPERATION_TIMEOUT": "PT0.4S",
     "ORQESTRA_WORKER_LOCK_TIMEOUT": "PT0.2S",
 }
-# The mid-batch kill test only. METERED's 0.4 s bound leaves 60% of each 1 s heartbeat
-# interval open to usage records (DEC-070), so its calls flow steadily; on a loaded runner
-# a record outliving 0.4 s ended the worker (exit 4) before its 20 calls. These keep that
-# 60% ((4 s - 1.6 s) / 4 s) with four times the room per record. Test values (DEC-034),
+# The tests whose workers make many calls: the mid-batch kill and the competing-work test.
+# METERED's 0.4 s bound leaves 60% of each 1 s heartbeat interval open to usage records
+# (DEC-070), so its calls flow steadily; on a loaded runner a record outliving 0.4 s ended
+# the worker (exit 4) before the test was done with it. These keep that 60%
+# ((4 s - 1.6 s) / 4 s) with four times the room per record. Test values (DEC-034),
 # DEC-070-valid: heartbeat 4 s + bound 1.6 s + margin 1 s = 6.6 s < lease 8 s;
 # 4 s >= 2 x 1.6 s; lock 0.8 s < 1.6 s.
+MID_BATCH_HEARTBEAT = timedelta(seconds=4)
+MID_BATCH_LEASE = timedelta(seconds=8)
 MID_BATCH = {
     "ORQESTRA_WORKER_DB_OPERATION_TIMEOUT": "PT1.6S",
     "ORQESTRA_WORKER_LOCK_TIMEOUT": "PT0.8S",
@@ -883,13 +886,14 @@ def no_call_without_its_row(db: Conn) -> bool:
     )
 
 
-def calling(worker: WorkerProcess, db: Conn, calls: int) -> bool:
-    """Whether the worker is alive and the provider double has seen ``calls`` calls.
+def assert_alive(worker: WorkerProcess, db: Conn, task: Task | None = None) -> None:
+    """Drain the worker's stderr; fail at once, naming why, if the worker has ended.
 
     Every poll drains the worker's stderr: each usage record is logged, and an unread
     pipe fills after about 150 calls, blocking the worker in a log write until its
     operation guard ends it. A worker that has ended fails the wait at once, naming its
-    exit code and last event, instead of being polled until the wait runs out.
+    exit code and last event (and ``task``'s state and attempt count), instead of being
+    polled until the wait runs out.
     """
     worker.pump()
     code = worker.process.poll()
@@ -899,10 +903,16 @@ def calling(worker: WorkerProcess, db: Conn, calls: int) -> bool:
             for line in worker._read.splitlines()
             if line.startswith("{")
         ]
+        state = f", task {task_states(db, [task])}" if task is not None else ""
         pytest.fail(
             f"the worker ended (exit {code}, last event {events[-1] if events else None}) "
-            f"after {invocations(db)} calls"
+            f"after {invocations(db)} calls{state}"
         )
+
+
+def calling(worker: WorkerProcess, db: Conn, calls: int) -> bool:
+    """Whether the worker is alive and the provider double has seen ``calls`` calls."""
+    assert_alive(worker, db)
     return invocations(db) >= calls
 
 
@@ -950,20 +960,21 @@ def test_competing_work_and_a_stall_never_let_a_call_run_without_its_row(
     orphan_payloads: list[JsonValue] = [{"i": i} for i in range(8)]
     orphans = submit(usage_db, "orphaned", *orphan_payloads)
     for i, orphan in enumerate(orphans):
-        # Attempts of a kind no worker runs, with leases staggered from 0.5 s to 7.5 s: they
-        # keep expiring while the metered handler runs, so its sweeps really compete.
+        # Attempts of a kind no worker runs, with leases staggered from 1 s to 15 s: they
+        # keep expiring through the three renewals the metered handler is watched for, so
+        # its sweeps really compete.
         expiring = LeasePolicy(
-            lease=timedelta(milliseconds=500 + 1_000 * i), execution_timeout=timedelta(minutes=1)
+            lease=timedelta(seconds=1 + 2 * i), execution_timeout=timedelta(minutes=1)
         )
         start_attempt(usage_db, orphan.id, "dead-worker", policy=expiring)
     (task,) = submit(usage_db, "metered", {"calls": 5, "first_attempt_calls": ENDLESS})
     with PgProxy(schema_url) as proxy:
-        first = start(proxy.url(schema_url), METERED)
+        first = start(proxy.url(schema_url), MID_BATCH)
         leases: list[Any] = []
         calls: list[int] = []
 
         def renewals() -> bool:
-            first.pump()  # every intent and result is logged: keep the worker's pipe drained
+            assert_alive(first, usage_db, task)  # and keep the worker's logging pipe drained
             found = rows(
                 usage_db,
                 "SELECT lease_expires_at FROM attempts WHERE task_id = %s AND state = 'running'",
@@ -974,14 +985,19 @@ def test_competing_work_and_a_stall_never_let_a_call_run_without_its_row(
                 calls.append(invocations(usage_db))
             return len(leases) >= 4 and revoked_while_metered(usage_db, task) > 0
 
-        eventually(renewals, "three renewals and a revocation while calls are made")
+        # Three heartbeat intervals at the least, so the ceiling is the usual wait plus those.
+        eventually(
+            renewals,
+            "three renewals and a revocation while calls are made",
+            timeout=WAIT + 3 * MID_BATCH_HEARTBEAT.total_seconds(),
+        )
         revoked_before_the_stall = revoked_while_metered(usage_db, task)
         proxy.stall()
         code, lines = first.exit()
     # Before the stall: renewals kept their cadence while calls went on between them, and
     # at least one orphan was revoked after the metered attempt started.
     gaps = [later - earlier for earlier, later in itertools.pairwise(leases)]
-    assert max(gaps) < timedelta(seconds=2)  # heartbeat 1 s; a crowded-out one would show
+    assert max(gaps) < 2 * MID_BATCH_HEARTBEAT  # a crowded-out renewal would show two intervals
     assert calls == sorted(calls)
     assert calls[-1] > calls[0]
     assert revoked_before_the_stall > 0
@@ -994,8 +1010,15 @@ def test_competing_work_and_a_stall_never_let_a_call_run_without_its_row(
     assert no_failure_recorded(usage_db, task)
     assert no_call_without_its_row(usage_db)
     # Recovery by another worker closes the revoked attempt at T3; the retry numbers from 0.
-    second = start(overrides=METERED)
-    eventually(lambda: task_states(usage_db, [task]) == [("succeeded", 2)], "the retry")
+    # The retry cannot start before the first attempt's lease has run out and a sweep has
+    # revoked it, so the ceiling is the usual wait plus that lease.
+    second = start(overrides=MID_BATCH)
+
+    def retried() -> bool:
+        assert_alive(second, usage_db, task)
+        return task_states(usage_db, [task]) == [("succeeded", 2)]
+
+    eventually(retried, "the retry", timeout=WAIT + MID_BATCH_LEASE.total_seconds())
     stop(second)
     first_usage = usage_of(usage_db, task, 1)
     assert first_usage.attempt_state.value == "revoked"
