@@ -77,7 +77,7 @@ uv run orqestra job submit --kind invoice_verification --idempotency-key batch-2
     --max-attempts 3 tasks.json
 # {"status": "ok", "job_id": "…", "kind": "invoice_verification", "idempotency_key": "batch-2026-11-06", "created": true, "created_at": "…"}
 uv run orqestra job status <job_id>
-# {"status": "ok", "job_id": "…", "kind": "invoice_verification", "idempotency_key": "batch-2026-11-06", "created_at": "…", "job_status": "queued", "task_counts": {"queued": 2, "running": 0, "succeeded": 0, "failed": 0, "cancelled": 0}}
+# {"status": "ok", "job_id": "…", "kind": "invoice_verification", "idempotency_key": "batch-2026-11-06", "created_at": "…", "job_status": "queued", "task_counts": {"queued": 2, "blocked": 0, "running": 0, "succeeded": 0, "failed": 0, "cancelled": 0}}
 ```
 
 As above, the payloads are DEC-052 batches and the example is submission-only: no shipped

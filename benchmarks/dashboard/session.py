@@ -188,6 +188,9 @@ from tests.integration.pg_proxy import PgProxy
 
 logger = logging.getLogger("benchmarks.dashboard.session")
 
+# The dashboard runs plain jobs only, so its counts never carry a staged job's blocked state.
+PLAIN_STATES = tuple(state for state in TaskState if state is not TaskState.BLOCKED)
+
 TICK = 0.1  # the conductor's period, in seconds
 REPORTS_TIMEOUT = 30.0  # each read-only CLI command of the reports thread
 STATEMENT_TIMEOUT_MS = 2_000  # the conductor's reads
@@ -1628,7 +1631,7 @@ class Session:
     def _advance(self, run: Run) -> None:
         progress = run.harness.progress(run.job_id)
         counts = progress.task_counts
-        run.counts = {state.value: counts.get(state, 0) for state in TaskState}
+        run.counts = {state.value: counts.get(state, 0) for state in PLAIN_STATES}
         run.status = progress.status.value
         armed = run.current()
         if armed is not None:
@@ -2027,7 +2030,7 @@ class Session:
             for armed in run.drills:
                 self._tell_outcome(run, armed, run.rows)
             progress = run.harness.progress(run.job_id)
-            run.counts = {s.value: progress.task_counts.get(s, 0) for s in TaskState}
+            run.counts = {s.value: progress.task_counts.get(s, 0) for s in PLAIN_STATES}
             run.status = progress.status.value
 
     def _do_reset(self) -> None:
@@ -2290,7 +2293,7 @@ class Session:
         return {
             "id": str(run.job_id),
             "status": run.status,
-            "counts": dict(run.counts) or {state.value: 0 for state in TaskState},
+            "counts": dict(run.counts) or {state.value: 0 for state in PLAIN_STATES},
             "tasks": len(run.keys),
             "invoices": run.invoices,
             "batch": run.batch,

@@ -33,7 +33,12 @@ from orqestra.domain.jobs import JsonValue, TaskSpec
 from orqestra.domain.partitioning import partition
 
 MAX_STAGE = 15
-"""The highest stage number a plan may reach (stage 0 is the parts)."""
+"""The highest stage number a plan may reach (stage 0 is the parts).
+
+At the provisional ``MAX_STAGE_WIDTH`` of 1,000 and a ``fan_in`` of at least 2, an
+accepted plan has at most 11 combine stages, so this bound refuses nothing the width
+bound would not; it binds only if the width is raised.
+"""
 
 MAX_STAGE_WIDTH = 1000
 """Provisional: the most tasks a combine stage may have.
@@ -82,10 +87,13 @@ def stage_widths(parts: int, fan_in: int) -> tuple[int, ...]:
     """The number of tasks in each combine stage, from stage 1 to the single top task.
 
     Arithmetic only, so a plan is refused before any combine task is built:
-    ``ValueError`` when the top stage would be
+    ``ValueError`` for fewer than one part, or when the top stage would be
     above ``MAX_STAGE`` or a combine stage wider than ``MAX_STAGE_WIDTH``.
     """
     _check_fan_in(fan_in)
+    if isinstance(parts, bool) or not isinstance(parts, int) or parts < 1:
+        msg = f"a plan needs at least one part, got {parts!r}"
+        raise ValueError(msg)
     widths = [-(-parts // fan_in)]  # ceil: at least one combine stage, even for one part
     while widths[-1] > 1 and len(widths) <= MAX_STAGE:  # bounded, whatever fan_in is
         widths.append(-(-widths[-1] // fan_in))

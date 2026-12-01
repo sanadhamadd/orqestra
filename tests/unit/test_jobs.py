@@ -178,9 +178,10 @@ def test_control_plane_signals_are_not_recorded_as_failures(signal: BaseExceptio
 def expected_status(counts: dict[TaskState, int]) -> JobStatus:
     """The rules restated independently, case by case."""
     total = sum(counts.values())
-    if counts[TaskState.QUEUED] == total:
+    not_started = counts[TaskState.QUEUED] + counts[TaskState.BLOCKED]  # DEC-078
+    if not_started == total:
         return JobStatus.QUEUED
-    if counts[TaskState.QUEUED] or counts[TaskState.RUNNING]:
+    if not_started or counts[TaskState.RUNNING]:
         return JobStatus.RUNNING
     if counts[TaskState.FAILED]:
         return JobStatus.FAILED
@@ -201,7 +202,7 @@ ALL_COUNTS = [
 def test_job_status_decision_table(counts: dict[TaskState, int]) -> None:
     status = derive_job_status(counts)
     assert status is expected_status(counts)
-    finished = all(counts[s] == 0 for s in (TaskState.QUEUED, TaskState.RUNNING))
+    finished = all(counts[s] == 0 for s in TaskState if s not in TERMINAL_TASK_STATES)
     # A job is finished exactly when every task is terminal, and then its
     # status is a terminal task state.
     assert (status.value in {s.value for s in TERMINAL_TASK_STATES}) == finished
@@ -212,6 +213,9 @@ def test_job_status_decision_table(counts: dict[TaskState, int]) -> None:
     [
         ({TaskState.QUEUED: 3}, JobStatus.QUEUED),
         ({TaskState.QUEUED: 2, TaskState.SUCCEEDED: 1}, JobStatus.RUNNING),
+        ({TaskState.QUEUED: 4, TaskState.BLOCKED: 2}, JobStatus.QUEUED),  # nothing started
+        ({TaskState.SUCCEEDED: 4, TaskState.BLOCKED: 1}, JobStatus.RUNNING),
+        ({TaskState.FAILED: 1, TaskState.BLOCKED: 1}, JobStatus.RUNNING),  # not finished
         ({TaskState.RUNNING: 1}, JobStatus.RUNNING),
         ({TaskState.SUCCEEDED: 4}, JobStatus.SUCCEEDED),
         ({TaskState.SUCCEEDED: 3, TaskState.FAILED: 1}, JobStatus.FAILED),

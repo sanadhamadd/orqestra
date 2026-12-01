@@ -36,7 +36,7 @@ _CALLER_TRANSACTION = frozenset(
 
 TASK_COLUMNS = (
     "id, job_id, task_key, state, payload, result, max_attempts, attempt_count, "
-    "cancel_requested_at, created_at, updated_at, finished_at"
+    "cancel_requested_at, created_at, updated_at, finished_at, stage"
 )
 ATTEMPT_COLUMNS = (
     "id, task_id, attempt_number, worker_id, state, failure_kind, error_type, error_message, "

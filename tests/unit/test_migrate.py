@@ -34,8 +34,9 @@ def test_packaged_migrations_load() -> None:
         "0004_task_availability",
         "0005_provider_usage",
         "0006_claim_index",
+        "0007_task_stages",
     ]
-    initial, leases, grace, availability, usage, claim_index = migrations
+    initial, leases, grace, availability, usage, claim_index, stages = migrations
     assert (
         initial.version,
         leases.version,
@@ -43,7 +44,8 @@ def test_packaged_migrations_load() -> None:
         availability.version,
         usage.version,
         claim_index.version,
-    ) == (1, 2, 3, 4, 5, 6)
+        stages.version,
+    ) == (1, 2, 3, 4, 5, 6, 7)
     assert "CREATE TABLE tasks" in initial.sql
     assert "ADD COLUMN lease_expires_at" in leases.sql
     assert "'cancellation_grace_expired'" in grace.sql

@@ -270,7 +270,7 @@ kill -TERM "$WORKER"   # a controlled stop: no new work, then exit 0
 wait "$WORKER"; echo "worker exit code: $?"
 uv run orqestra job status "$JOB_ID"
 # worker exit code: 0
-# {"status": "ok", "job_id": "…", "kind": "diagnostic.echo", "idempotency_key": null, "created_at": "…", "job_status": "succeeded", "task_counts": {"queued": 0, "running": 0, "succeeded": 2, "failed": 0, "cancelled": 0}}
+# {"status": "ok", "job_id": "…", "kind": "diagnostic.echo", "idempotency_key": null, "created_at": "…", "job_status": "succeeded", "task_counts": {"queued": 0, "blocked": 0, "running": 0, "succeeded": 2, "failed": 0, "cancelled": 0}}
 ```
 
 The worker runs as `.venv/bin/orqestra`, not through `uv run`, so `kill` signals the worker

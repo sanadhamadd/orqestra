@@ -30,13 +30,12 @@ from psycopg.rows import TupleRow
 from orqestra.domain.jobs import JobSubmission, Task, TaskSpec
 from orqestra.domain.leases import RevocationReason
 from orqestra.domain.states import TaskState
-from orqestra.persistence.jobs import list_tasks, submit_job
+from orqestra.persistence.jobs import submit_job
 from orqestra.persistence.lifecycle import (
     CancellationRequestedError,
     LeaseExpiredError,
     get_attempt,
     renew_lease,
-    request_cancellation,
 )
 from orqestra.persistence.migrate import MigrationError, load_migrations, migrate
 from tests.integration import historical
@@ -89,7 +88,7 @@ def connect(url: str, *, autocommit: bool = True) -> Conn:
 def new_tasks(conn: Conn, count: int) -> list[Task]:
     specs = tuple(TaskSpec(f"t{n}", {}, 3) for n in range(count))
     job = submit_job(conn, JobSubmission("cancellation", specs)).job
-    return list(list_tasks(conn, job.id))
+    return historical.list_tasks(conn, job.id)
 
 
 def versions(conn: Conn) -> list[int]:
@@ -141,7 +140,7 @@ def upgrade_refused(url: str) -> MigrationError:
 def grace_expired_attempt(conn: Conn, task: Task) -> None:
     """Claim ``task``, request its cancellation with a brief grace, and wait for it to pass."""
     attempt = historical.start(conn, task.id, "w", policy=POLICY)
-    request_cancellation(conn, task.id, grace=BRIEF_GRACE)
+    historical.request_cancellation(conn, task.id, grace=BRIEF_GRACE)
     shortened = get_attempt(conn, attempt.id)
     assert shortened is not None
     until_expired(conn, shortened)
@@ -161,7 +160,7 @@ def test_upgrades_from_0002_keeping_revoked_history_and_running_attempts(
         assert historical.revoke(conn) is not None
     live = historical.start(conn, running.id, "w", policy=POLICY)
     asked = historical.start(conn, cancelling.id, "w", policy=POLICY)
-    request_cancellation(conn, cancelling.id, grace=GRACE)
+    historical.request_cancellation(conn, cancelling.id, grace=GRACE)
     reasons = {
         str(r)
         for (r,) in conn.execute("SELECT revoked_reason FROM attempts WHERE state = 'revoked'")
@@ -257,7 +256,8 @@ def test_a_retried_upgrade_applies_between_live_transactions_and_work_carries_on
     running, cancelling, queued = new_tasks(admin, 3)
     held = historical.start(worker, running.id, "w", policy=POLICY)
     asked = historical.start(worker, cancelling.id, "w", policy=POLICY)
-    request_cancellation(requester, cancelling.id, grace=BRIEF_GRACE)  # before the upgrade
+    # before the upgrade
+    historical.request_cancellation(requester, cancelling.id, grace=BRIEF_GRACE)
 
     worker.execute("BEGIN")  # mid-transaction on an attempt row, as a heartbeat would be
     worker.execute("SELECT id FROM attempts WHERE id = %s FOR UPDATE", (held.id,))
@@ -324,7 +324,7 @@ def upgrade_during_live_work(url: str) -> tuple[list[str], list[str]]:
         with connect(url) as conn:
             barrier.wait()
             for task in list(list_tasks_of_schema(conn))[::3]:
-                request_cancellation(conn, task, grace=GRACE)
+                historical.request_cancellation(conn, task, grace=GRACE)
         return "cancelled"
 
     def upgrade() -> list[str]:

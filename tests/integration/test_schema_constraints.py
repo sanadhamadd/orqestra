@@ -701,4 +701,175 @@ def test_a_revoked_attempt_must_keep_its_lease(db: Conn, running_task: uuid.UUID
     )
 
 
+# --- staged jobs (DEC-078) ------------------------------------------------------
+
+
+def staged_task(
+    db: Conn, job_id: uuid.UUID, *, stage: int | None, state: str = "queued", key: str = "s-1"
+) -> uuid.UUID:
+    task_id = uuid.uuid4()
+    db.execute(
+        "INSERT INTO tasks (id, job_id, task_key, payload, max_attempts, stage, state) "
+        "VALUES (%s, %s, %s, '{}', 3, %s, %s)",
+        (task_id, job_id, key, stage, state),
+    )
+    return task_id
+
+
+def test_a_plain_task_has_no_stage(db: Conn) -> None:
+    task_id = new_task(db, new_job(db))
+    assert db.execute("SELECT stage FROM tasks WHERE id = %s", (task_id,)).fetchone() == (None,)
+
+
+@pytest.mark.parametrize(("stage", "ok"), [(-1, False), (0, True), (15, True), (16, False)])
+def test_a_stage_is_0_to_15(db: Conn, stage: int, ok: bool) -> None:
+    job_id = new_job(db)
+    if ok:
+        staged_task(db, job_id, stage=stage)
+    else:
+        rejected(
+            db,
+            "INSERT INTO tasks (id, job_id, task_key, payload, max_attempts, stage) "
+            "VALUES (%s, %s, 'k', '{}', 3, %s)",
+            (uuid.uuid4(), job_id, stage),
+            constraint="tasks_stage_range",
+        )
+
+
+@pytest.mark.parametrize("stage", [None, 0])
+def test_only_a_later_stage_can_be_blocked(db: Conn, stage: int | None) -> None:
+    job_id = new_job(db)
+    rejected(
+        db,
+        "INSERT INTO tasks (id, job_id, task_key, payload, max_attempts, stage, state) "
+        "VALUES (%s, %s, 'k', '{}', 3, %s, 'blocked')",
+        (uuid.uuid4(), job_id, stage),
+        constraint="tasks_blocked_is_later_stage",
+    )
+    staged_task(db, job_id, stage=1, state="blocked", key="later")  # accepted
+
+
+def test_a_blocked_task_has_never_started(db: Conn) -> None:
+    task_id = staged_task(db, new_job(db), stage=1)
+    assert claim(db, task_id) == 1
+    rejected(
+        db,
+        "UPDATE tasks SET state = 'blocked' WHERE id = %s",
+        (task_id,),
+        constraint="tasks_blocked_has_no_attempt",
+    )
+
+
+def test_a_blocked_task_never_carries_a_cancellation_request(db: Conn) -> None:
+    task_id = staged_task(db, new_job(db), stage=2, state="blocked")
+    rejected(
+        db,
+        "UPDATE tasks SET cancel_requested_at = now() WHERE id = %s",
+        (task_id,),
+        constraint="tasks_cancel_request_not_blocked",
+    )
+
+
+@pytest.mark.parametrize(
+    ("before", "assignment"),
+    [
+        (None, "stage = 1"),
+        (1, "stage = NULL"),
+        (1, "stage = 2"),
+        (1, "stage = NULL, state = 'failed', finished_at = now()"),  # around the guard
+    ],
+    ids=["null-to-1", "1-to-null", "1-to-2", "null-and-failed"],
+)
+def test_a_task_s_stage_never_changes(db: Conn, before: int | None, assignment: str) -> None:
+    job_id = new_job(db)
+    task_id = new_task(db, job_id) if before is None else staged_task(db, job_id, stage=before)
+    read = "SELECT stage, state, finished_at FROM tasks WHERE id = %s"
+    row = db.execute(read, (task_id,)).fetchone()
+    rejected(
+        db,
+        f"UPDATE tasks SET {assignment} WHERE id = %s",
+        (task_id,),
+        constraint="tasks_stage_immutable",
+    )
+    assert db.execute(read, (task_id,)).fetchone() == row
+    db.execute("UPDATE tasks SET stage = stage WHERE id = %s", (task_id,))  # no change: allowed
+
+
+def staged_job(db: Conn, result: int = 100, combine: int = 400) -> uuid.UUID:
+    job_id = new_job(db)
+    db.execute("INSERT INTO staged_jobs VALUES (%s, %s, %s)", (job_id, result, combine))
+    return job_id
+
+
+@pytest.mark.parametrize(
+    ("result", "combine", "constraint"),
+    [
+        (0, 10, "staged_jobs_max_result_bytes_range"),
+        (100, 99, "staged_jobs_combine_input_holds_a_result"),
+    ],
+)
+def test_staged_job_bounds(db: Conn, result: int, combine: int, constraint: str) -> None:
+    rejected(
+        db,
+        "INSERT INTO staged_jobs VALUES (%s, %s, %s)",
+        (new_job(db), result, combine),
+        constraint=constraint,
+    )
+    staged_job(db, result=100, combine=100)  # equal is allowed
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "UPDATE staged_jobs SET max_result_bytes = 1 WHERE job_id = %s",
+        "DELETE FROM staged_jobs WHERE job_id = %s",
+    ],
+)
+def test_staged_job_bounds_never_change(db: Conn, statement: str) -> None:
+    job_id = staged_job(db)
+    rejected(db, statement, (job_id,), constraint="staged_jobs_immutable")
+
+
+def test_a_staged_job_needs_a_job_and_a_stage_row_needs_a_staged_job(db: Conn) -> None:
+    rejected(
+        db,
+        "INSERT INTO staged_jobs VALUES (%s, 1, 1)",
+        (uuid.uuid4(),),
+        constraint="staged_jobs_job_fk",
+    )
+    rejected(
+        db,
+        "INSERT INTO job_stages (job_id, stage, task_count) VALUES (%s, 0, 1)",
+        (new_job(db),),
+        constraint="job_stages_job_fk",
+    )
+
+
+@pytest.mark.parametrize(
+    ("columns", "values", "constraint"),
+    [
+        ("stage, task_count", "16, 1", "job_stages_stage_range"),
+        ("stage, task_count", "0, 0", "job_stages_task_count_range"),
+        ("stage, task_count, succeeded, finished", "0, 3, 2, 1", "job_stages_counts_valid"),
+        ("stage, task_count, finished", "0, 3, 4", "job_stages_counts_valid"),
+        ("stage, task_count, succeeded", "0, 3, -1", "job_stages_counts_valid"),
+    ],
+)
+def test_stage_counter_rows_stay_consistent(
+    db: Conn, columns: str, values: str, constraint: str
+) -> None:
+    job_id = staged_job(db)
+    rejected(
+        db,
+        f"INSERT INTO job_stages (job_id, {columns}) VALUES (%s, {values})",
+        (job_id,),
+        constraint=constraint,
+    )
+    db.execute(
+        "INSERT INTO job_stages (job_id, stage, task_count, succeeded, finished) "
+        "VALUES (%s, 1, 3, 2, 3)",
+        (job_id,),
+    )
+
+
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

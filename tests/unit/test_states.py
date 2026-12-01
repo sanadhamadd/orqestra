@@ -20,6 +20,8 @@ pytestmark = pytest.mark.unit
 ALLOWED = [
     (TaskState.QUEUED, TaskState.RUNNING),
     (TaskState.QUEUED, TaskState.CANCELLED),
+    (TaskState.BLOCKED, TaskState.QUEUED),  # a staged job's stage released (DEC-078)
+    (TaskState.BLOCKED, TaskState.CANCELLED),
     (TaskState.RUNNING, TaskState.SUCCEEDED),
     (TaskState.RUNNING, TaskState.FAILED),
     (TaskState.RUNNING, TaskState.QUEUED),
@@ -49,9 +51,10 @@ def test_terminal_states_have_no_exits() -> None:
         assert TASK_TRANSITIONS[state] == frozenset()
 
 
-def test_every_state_is_reachable_from_queued() -> None:
-    seen = {TaskState.QUEUED}
-    frontier = [TaskState.QUEUED]
+def test_every_state_is_reachable_from_an_entry_state() -> None:
+    # A task is created queued, or blocked for a staged job's later stage (DEC-078).
+    seen = {TaskState.QUEUED, TaskState.BLOCKED}
+    frontier = [TaskState.QUEUED, TaskState.BLOCKED]
     while frontier:
         for target in TASK_TRANSITIONS[frontier.pop()]:
             if target not in seen:
@@ -76,16 +79,22 @@ def test_allowed_sources_are_derived_from_the_table(target: TaskState) -> None:
 
 
 def test_allowed_sources_for_each_target() -> None:
-    assert allowed_sources(TaskState.QUEUED) == {TaskState.RUNNING}
-    assert allowed_sources(TaskState.RUNNING) == {TaskState.QUEUED}
+    assert allowed_sources(TaskState.QUEUED) == {TaskState.RUNNING, TaskState.BLOCKED}
+    assert allowed_sources(TaskState.BLOCKED) == set()  # nothing enters it: it is created so
+    assert allowed_sources(TaskState.RUNNING) == {TaskState.QUEUED}  # a blocked task never starts
     assert allowed_sources(TaskState.SUCCEEDED) == {TaskState.RUNNING}
     assert allowed_sources(TaskState.FAILED) == {TaskState.RUNNING}
-    assert allowed_sources(TaskState.CANCELLED) == {TaskState.QUEUED, TaskState.RUNNING}
+    assert allowed_sources(TaskState.CANCELLED) == {
+        TaskState.QUEUED,
+        TaskState.BLOCKED,
+        TaskState.RUNNING,
+    }
 
 
 def test_storage_values_are_stable() -> None:
     assert [state.value for state in TaskState] == [
         "queued",
+        "blocked",
         "running",
         "succeeded",
         "failed",

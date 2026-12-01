@@ -163,7 +163,7 @@ from benchmarks.worker import DEFAULT_CALL_TIMEOUT, DEFAULT_CAP
 from orqestra.aggregation.usage import AttemptCapture, attempt_capture
 from orqestra.domain.jobs import JobProgress, JobStatus, JsonValue
 from orqestra.domain.retry import RetryPolicy, retry_delay
-from orqestra.domain.states import TaskState
+from orqestra.domain.states import TERMINAL_TASK_STATES, TaskState
 from orqestra.persistence.jobs import get_job_progress
 from orqestra.persistence.migrate import migrate
 from orqestra.persistence.snapshots import job_batch_snapshot
@@ -171,6 +171,9 @@ from orqestra.worker.fence import ExitCode
 from orqestra.worker.settings import WorkerSettings
 from orqestra.workloads.invoice.handler import BATCH_PAYLOAD_INVALID
 from tests.integration.pg_proxy import PgProxy
+
+# Queued, blocked or running: a job is finished when none of its tasks is (DEC-078).
+UNFINISHED = tuple(state for state in TaskState if state not in TERMINAL_TASK_STATES)
 
 DRILLS_DIR = RESULTS_DIR / "drills"
 TRIGGER_SHARE = 0.3
@@ -1358,7 +1361,7 @@ def wait_over(counts: Mapping[TaskState, int], drill: Drill) -> bool:
     A drill's own step must undo its injection (D2 thaws its victim), so a job that
     finishes first does not end the wait while the drill is still pending.
     """
-    return counts[TaskState.QUEUED] + counts[TaskState.RUNNING] == 0 and not drill.pending()
+    return sum(counts[state] for state in UNFINISHED) == 0 and not drill.pending()
 
 
 def run_drill(
