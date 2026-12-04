@@ -44,12 +44,19 @@ class JobSubmission:
 
     Submissions that share an ``idempotency_key`` must be logically identical:
     the same ``kind`` and the same tasks by ``task_key``, each with an equal
-    payload and retry limit. Task order is not part of a submission's identity.
+    payload, retry limit and stage, and the same size bounds. Task order is not
+    part of a submission's identity.
+
+    A staged job (its tasks carry stages, from ``orqestra.domain.stages``) needs both
+    size bounds, and a plain job takes neither. A staged plan is checked whole here,
+    so no submission with a broken plan can exist (DEC-079).
     """
 
     kind: str
     tasks: tuple[TaskSpec, ...]
     idempotency_key: str | None = None
+    max_result_bytes: int | None = None
+    max_combine_input_bytes: int | None = None
 
     def __post_init__(self) -> None:
         if not self.tasks:
@@ -60,6 +67,96 @@ class JobSubmission:
         )
         if duplicates:
             msg = f"task keys must be unique within a job; repeated: {duplicates}"
+            raise ValueError(msg)
+        _check_staged_plan(self)
+
+
+def _check_staged_plan(submission: JobSubmission) -> None:
+    """Refuse a staged plan that breaks a rule, or size bounds on a plain job (DEC-079).
+
+    The rules: every task has a stage or none has; a staged job has both bounds, the
+    result bound at least 1 and the combine-input bound at least the result bound;
+    stages run from 0 to at most ``MAX_STAGE`` without a gap, with a single task at a
+    top of 1 or more; each combine task's payload is an object whose ``inputs`` is a
+    non-empty list of task keys of the stage directly below; every task below the top
+    is an input of exactly one task; and ``len(inputs) * max_result_bytes`` is at
+    most ``max_combine_input_bytes`` for every combine task.
+    """
+    from orqestra.domain.stages import MAX_STAGE  # stages imports this module
+
+    tasks = submission.tasks
+    result_bytes, input_bytes = submission.max_result_bytes, submission.max_combine_input_bytes
+    stage_of = {t.task_key: t.stage for t in tasks if t.stage is not None}
+    if not stage_of:
+        if result_bytes is not None or input_bytes is not None:
+            msg = (
+                "max_result_bytes and max_combine_input_bytes are for a staged job; "
+                "no task has a stage"
+            )
+            raise ValueError(msg)
+        return
+    if len(stage_of) != len(tasks):
+        plain = next(t.task_key for t in tasks if t.stage is None)
+        msg = f"task {plain!r} has no stage: in a staged job every task has one"
+        raise ValueError(msg)
+    if result_bytes is None or input_bytes is None:
+        msg = "a staged job needs both max_result_bytes and max_combine_input_bytes"
+        raise ValueError(msg)
+    if result_bytes < 1 or input_bytes < result_bytes:
+        msg = (
+            "max_result_bytes must be at least 1 and max_combine_input_bytes at least "
+            f"max_result_bytes; got {result_bytes} and {input_bytes}"
+        )
+        raise ValueError(msg)
+    stages = sorted(set(stage_of.values()))
+    top = stages[-1]
+    if stages != list(range(top + 1)) or top > MAX_STAGE:
+        msg = f"stages must run from 0 to at most {MAX_STAGE} without a gap; got {stages}"
+        raise ValueError(msg)
+    tops = sorted(key for key, stage in stage_of.items() if stage == top)
+    if top < 1 or len(tops) != 1:
+        msg = f"a staged job ends in one task at stage 1 or higher; stage {top} holds {tops}"
+        raise ValueError(msg)
+    used: Counter[str] = Counter()
+    for task in tasks:
+        stage = stage_of[task.task_key]
+        if stage == 0:
+            continue
+        inputs = task.payload.get("inputs") if isinstance(task.payload, dict) else None
+        if (
+            not isinstance(inputs, list)
+            or not inputs
+            or not all(isinstance(k, str) for k in inputs)
+        ):
+            msg = (
+                f"combine task {task.task_key!r} needs a payload whose inputs is a list "
+                "of task keys"
+            )
+            raise ValueError(msg)
+        for key in inputs:
+            assert isinstance(key, str)  # checked above; narrows for mypy
+            if key not in stage_of:
+                msg = f"combine task {task.task_key!r} names input {key!r}, which is not in the job"
+                raise ValueError(msg)
+            if stage_of[key] != stage - 1:
+                msg = (
+                    f"combine task {task.task_key!r} at stage {stage} names input {key!r} "
+                    f"of stage {stage_of[key]}; its inputs are of stage {stage - 1}"
+                )
+                raise ValueError(msg)
+            used[key] += 1
+        if len(inputs) * result_bytes > input_bytes:
+            msg = (
+                f"combine task {task.task_key!r} has {len(inputs)} inputs of up to "
+                f"{result_bytes} bytes each, more than max_combine_input_bytes {input_bytes}"
+            )
+            raise ValueError(msg)
+    for key, stage in stage_of.items():
+        if stage < top and used[key] != 1:
+            msg = (
+                f"task {key!r} is an input of {used[key]} combine tasks; every task below the "
+                "top is an input of exactly one"
+            )
             raise ValueError(msg)
 
 

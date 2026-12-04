@@ -23,6 +23,7 @@ from orqestra.domain.jobs import (
 )
 from orqestra.domain.leases import LeasePolicy, RevocationReason
 from orqestra.domain.policy import FailureKind
+from orqestra.domain.stages import plan_staged_job
 from orqestra.domain.states import TERMINAL_TASK_STATES, AttemptState, TaskState
 from orqestra.persistence.jobs import IdempotencyConflictError, SubmissionResult
 from orqestra.persistence.lifecycle import (
@@ -71,6 +72,120 @@ def test_submission_rejects_repeated_task_keys() -> None:
     tasks = (spec("b"), spec("a"), spec("b"), spec("c"), spec("a"))
     with pytest.raises(ValueError, match=r"repeated: \['a', 'b'\]"):
         JobSubmission(kind="k", tasks=tasks)
+
+
+# --- staged plans (DEC-079) --------------------------------------------------------------
+
+# 20 items in batches of 2 with fan_in 4: 10 parts, then 3 combine tasks, then 1.
+PLAN = plan_staged_job(list(range(20)), batch_size=2, fan_in=4, max_attempts=3, params=None)
+BOUNDS = {"max_result_bytes": 10, "max_combine_input_bytes": 40}  # 4 inputs fit exactly
+
+
+def staged(tasks: tuple[TaskSpec, ...] = PLAN, **bounds: int | None) -> JobSubmission:
+    return JobSubmission("k", tasks, **({**BOUNDS, **bounds}))  # type: ignore[arg-type]
+
+
+def replaced(tasks: tuple[TaskSpec, ...], key: str, **changes: Any) -> tuple[TaskSpec, ...]:
+    return tuple(dataclasses.replace(t, **changes) if t.task_key == key else t for t in tasks)
+
+
+def with_inputs(tasks: tuple[TaskSpec, ...], key: str, inputs: Any) -> tuple[TaskSpec, ...]:
+    return replaced(tasks, key, payload={"inputs": inputs, "params": None})
+
+
+def inputs_of(key: str) -> list[str]:
+    (task,) = [t for t in PLAN if t.task_key == key]
+    assert isinstance(task.payload, dict)
+    inputs = task.payload["inputs"]
+    assert isinstance(inputs, list)
+    return [str(k) for k in inputs]
+
+
+def chain(stages: int) -> tuple[TaskSpec, ...]:
+    """One part and a combine task on each stage above it, each the input of the next."""
+    keys = ["part"] + [f"c{s:02d}" for s in range(1, stages + 1)]
+    part = TaskSpec("part", {"offset": 0, "items": [1], "params": None}, 3, stage=0)
+    links = (
+        TaskSpec(key, {"inputs": [below], "params": None}, 3, stage=s)
+        for s, (below, key) in enumerate(itertools.pairwise(keys), start=1)
+    )
+    return (part, *links)
+
+
+def test_a_planned_job_with_its_bounds_is_a_valid_submission() -> None:
+    submission = staged()
+    assert [sum(t.stage == s for t in submission.tasks) for s in range(3)] == [10, 3, 1]
+    assert (submission.max_result_bytes, submission.max_combine_input_bytes) == (10, 40)
+    staged(chain(15))  # the deepest plan the schema holds
+    plain = JobSubmission("k", (spec("a"),))
+    assert (plain.max_result_bytes, plain.max_combine_input_bytes) == (None, None)
+
+
+TOP = "combine-02-0"
+FIRST = "combine-01-0"
+SECOND = "combine-01-1"
+PART = "batch-0"
+WIDE = {"max_combine_input_bytes": 50}  # room for a fifth input, so only the rule refuses
+
+
+@pytest.mark.parametrize(
+    ("tasks", "bounds", "refusal"),
+    [
+        ((spec("a"),), {"max_combine_input_bytes": None}, "are for a staged job"),
+        ((spec("a"),), {"max_result_bytes": None}, "are for a staged job"),
+        (replaced(PLAN, PART, stage=None), {}, f"{PART!r} has no stage"),
+        (PLAN, {"max_result_bytes": None}, "needs both"),
+        (PLAN, {"max_combine_input_bytes": None}, "needs both"),
+        (PLAN, {"max_result_bytes": 0, "max_combine_input_bytes": 0}, "at least 1"),
+        (PLAN, {"max_result_bytes": 10, "max_combine_input_bytes": 9}, "at least max_result"),
+        (replaced(PLAN, TOP, stage=3), {}, r"without a gap; got \[0, 1, 3\]"),
+        (chain(16), {}, "at most 15 without a gap"),
+        (tuple(t for t in PLAN if t.task_key != TOP), {}, "stage 1 holds"),
+        (tuple(t for t in PLAN if t.stage == 0), {}, "stage 1 or higher; stage 0"),
+        (with_inputs(PLAN, TOP, "combine-01-0"), {}, "list of task keys"),
+        (with_inputs(PLAN, TOP, []), {}, "list of task keys"),
+        (with_inputs(PLAN, TOP, [FIRST, 7]), {}, "list of task keys"),
+        (replaced(PLAN, TOP, payload=[FIRST]), {}, "list of task keys"),
+        (with_inputs(PLAN, TOP, [*inputs_of(TOP), "nowhere"]), {}, "'nowhere', which is not"),
+        (
+            with_inputs(PLAN, TOP, [*inputs_of(TOP), PART]),
+            {},
+            "of stage 0; its inputs are of stage 1",
+        ),
+        (with_inputs(PLAN, SECOND, [*inputs_of(SECOND), PART]), WIDE, f"{PART!r} is an input of 2"),
+        (with_inputs(PLAN, FIRST, inputs_of(FIRST)[1:]), {}, f"{PART!r} is an input of 0"),
+        (with_inputs(PLAN, FIRST, [PART, *inputs_of(FIRST)]), WIDE, f"{PART!r} is an input of 2"),
+        (PLAN, {"max_combine_input_bytes": 39}, "4 inputs of up to 10 bytes each"),
+    ],
+    ids=[
+        "bounds-on-a-plain-job",
+        "one-bound-on-a-plain-job",
+        "a-task-without-a-stage",
+        "no-result-bound",
+        "no-combine-input-bound",
+        "a-zero-result-bound",
+        "bounds-in-the-wrong-order",
+        "a-stage-gap",
+        "sixteen-combine-stages",
+        "two-top-tasks",
+        "no-combine-stage",
+        "inputs-not-a-list",
+        "no-inputs",
+        "an-input-not-a-key",
+        "a-payload-not-an-object",
+        "an-input-not-in-the-job",
+        "an-input-two-stages-down",
+        "a-part-used-twice",
+        "an-orphaned-part",
+        "a-repeated-input",
+        "combine-input-bound-one-byte-short",
+    ],
+)
+def test_a_broken_staged_plan_cannot_be_built(
+    tasks: tuple[TaskSpec, ...], bounds: dict[str, int | None], refusal: str
+) -> None:
+    with pytest.raises(ValueError, match=refusal):
+        staged(tasks, **bounds)
 
 
 def test_records_are_frozen_and_slotted() -> None:

@@ -210,8 +210,11 @@
   lands on that same attempt, and that worker recovers nothing behind it until a current
   worker revokes it. The guard trusts the session variable `orqestra.stage_barrier`: it
   stops code that does not know the rule, not someone who sets the variable by hand.
-- Nothing creates a `blocked` task yet: staged submission is a later change, and until then
-  `submit_job` refuses a staged plan (DEC-077).
+- A staged job is still one submission transaction (DEC-079): every task row, the
+  `staged_jobs` row and every `job_stages` row are written together, so the size of a plan
+  is bounded by that one transaction, as a plain job's is. Nothing runs a combine stage
+  yet: until the stage barrier lands, the guard refuses every terminal write of a staged
+  task, so a submitted staged job cannot finish.
 - A job whose started tasks were all requeued reads as `queued`; one failed task makes a
   whole job `failed` (the per-state counts give the detail).
 - Idempotency keys are global (not scoped per job kind or client) and never expire.

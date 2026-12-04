@@ -180,7 +180,8 @@ def test_a_plan_is_a_valid_submission_and_leaves_its_inputs_unchanged() -> None:
     before = (repr(items), repr(params))
     plan = plan_staged_job(items, batch_size=2, fan_in=2, max_attempts=3, params=params)
     assert (repr(items), repr(params)) == before
-    assert len(JobSubmission("kind", plan).tasks) == len(plan)
+    submission = JobSubmission("kind", plan, max_result_bytes=1, max_combine_input_bytes=2)
+    assert len(submission.tasks) == len(plan)
     assert plan == plan_staged_job(
         tuple(items), batch_size=2, fan_in=2, max_attempts=3, params=params
     )
