@@ -176,8 +176,11 @@ from orqestra.domain.stages import plan_staged_job
 
 tasks = plan_staged_job(items, batch_size=100, fan_in=32, max_attempts=3, params=settings)
 submission = JobSubmission(
-    "my_analysis", tasks, idempotency_key="run-43",
-    max_result_bytes=65_536, max_combine_input_bytes=2_097_152,  # examples, not advice
+    "my_analysis",
+    tasks,
+    idempotency_key="run-43",
+    max_result_bytes=65_536,  # an example, not advice
+    max_combine_input_bytes=2_097_152,  # an example, not advice
 )
 result = submit_job(conn, submission)
 ```
