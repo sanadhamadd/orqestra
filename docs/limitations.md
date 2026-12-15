@@ -212,9 +212,22 @@
   stops code that does not know the rule, not someone who sets the variable by hand.
 - A staged job is still one submission transaction (DEC-079): every task row, the
   `staged_jobs` row and every `job_stages` row are written together, so the size of a plan
-  is bounded by that one transaction, as a plain job's is. Nothing runs a combine stage
-  yet: until the stage barrier lands, the guard refuses every terminal write of a staged
-  task, so a submitted staged job cannot finish.
+  is bounded by that one transaction, as a plain job's is.
+- A stage is released, or the stages above it are cancelled, in the transaction that finishes
+  its last task (the stage barrier, DEC-080). That transaction touches up to
+  `MAX_STAGE_WIDTH` task rows per stage, and a cascade up to the whole plan above, inside the
+  supervisor's `db_operation_timeout`. One too slow for that bound ends each busy worker that
+  tries it (exit 4), so the job stalls at that stage. That's why `MAX_STAGE_WIDTH` exists.
+  Each stage's counter is one hot row: completions of one stage serialise on it, and a wait
+  for it past `lock_timeout` is retried whole (DEC-081). Finding a stage's blocked tasks reads
+  its job's tasks, parts included.
+- A cancellation from the CLI runs without the worker's session bounds, so no `lock_timeout`
+  ends its wait for a stage's counter. If a frozen worker holds that row, the cancellation
+  waits until PostgreSQL ends the frozen session (`idle_in_transaction_session_timeout`, the
+  worker's `db_operation_timeout`).
+- When a part fails, only the blocked stages above it are cancelled; the failed part's
+  siblings still run (and may make provider calls), and the job reads `running` until they
+  end. A cascaded task carries `cancel_requested_at` although no caller asked (DEC-082).
 - A job whose started tasks were all requeued reads as `queued`; one failed task makes a
   whole job `failed` (the per-state counts give the detail).
 - Idempotency keys are global (not scoped per job kind or client) and never expire.
