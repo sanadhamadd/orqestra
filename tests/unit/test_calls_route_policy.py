@@ -874,6 +874,59 @@ def test_the_estimate_is_the_sum_of_route_bounds_times_ceilings() -> None:
         result.exceeds(Decimal("NaN"))
 
 
+def scaled(value: Decimal, places: int) -> int:
+    """``value`` times ``10**places`` as an exact integer: an oracle independent of ``Decimal``."""
+    sign, digits, exponent = value.as_tuple()
+    assert isinstance(exponent, int)
+    assert sign == 0
+    assert places + exponent >= 0
+    whole: int = int("".join(map(str, digits)) or "0")
+    return whole * int("1" + "0" * (places + exponent))
+
+
+def test_large_bounds_times_fine_ceilings_are_exact_not_rounded_to_28_digits() -> None:
+    # D's reproduction: with the default context these products and the total were rounded.
+    policy = RoutingPolicy((RoutePolicy("a", 1), RoutePolicy("b", 1)), MAX_CALL_SEQ, 0)
+    ceilings = parse_prices(prices(a="999.999999999999999999", b="0.000000000000000001"))
+    attempts = 10**6
+    result = estimate(policy, ceilings, attempts)
+
+    bound = MAX_CALL_SEQ * attempts
+    places = 18
+    expected_a = bound * scaled(ceilings["a"], places)
+    expected_b = bound * scaled(ceilings["b"], places)
+    assert scaled(result.per_route["a"], places) == expected_a
+    assert scaled(result.per_route["b"], places) == expected_b
+    assert scaled(result.total, places) == expected_a + expected_b
+    assert str(result.per_route["a"]) == "2147483646999999999.997852516353000000"
+    assert str(result.per_route["b"]) == "0.002147483647000000"
+    # The two fractions add up to exactly 1, which a rounded "a" would miss.
+    assert result.total == 2147483647000000000
+    rounded = Decimal(bound) * ceilings["a"]  # the default 28-digit context
+    assert rounded != result.per_route["a"]
+    # One 10**-18 below the total, written out: arithmetic in the default context would round it.
+    assert result.exceeds(Decimal("2147483646999999999.999999999999999999"))
+    assert not result.exceeds(result.total)
+
+
+def test_property_the_estimate_equals_an_integer_oracle() -> None:
+    rng = random.Random(23)
+    for _ in range(300):
+        cap = rng.randrange(1, MAX_CALL_SEQ + 1)
+        policy = RoutingPolicy(
+            tuple(RoutePolicy(f"r{i}", 1) for i in range(rng.randrange(1, 4))), cap, 0
+        )
+        texts = {
+            route_id: f"{rng.randrange(0, 1000)}.{rng.randrange(0, 10**18):018d}"
+            for route_id in policy.route_ids
+        }
+        ceilings = parse_prices(prices(**texts))
+        attempts = rng.randrange(0, 10**9)
+        result = estimate(policy, ceilings, attempts)
+        want = sum(cap * attempts * scaled(c, 18) for c in ceilings.values())
+        assert scaled(result.total, 18) == want
+
+
 def test_a_route_without_a_ceiling_is_an_error_never_zero() -> None:
     with pytest.raises(PolicyError) as caught:
         estimate(parse_policy(plan_example()), parse_prices(prices(reader="0")), 1)

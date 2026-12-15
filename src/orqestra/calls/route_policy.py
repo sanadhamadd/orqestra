@@ -33,8 +33,8 @@ What is here:
 - **The fleet file** (``parse_fleet``, ``fleet_problems``): the operator's
   statement of the fleet's routes and timing for ``orqestra job submit
   --routes``. It is checked against the policy here, purely; it is a file, not
-  the running workers (G4). The timing rule is P2-3's, in ``worker/usage.py``,
-  since ``calls/`` cannot import the worker.
+  the running workers (G4). The fleet's timing check is ``worst_case_call_time``
+  with the fleet file's call timeouts, which P2-6 runs at submission.
 - **The estimate** (``parse_prices``, ``estimate``): the operator's dollar
   ceiling per call per route, times each route's bound (G5). Printed, never
   stored, and never a cost (DEC-062).
@@ -50,7 +50,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import timedelta
-from decimal import Decimal
+from decimal import Decimal, Inexact, localcontext
 from enum import StrEnum
 from types import MappingProxyType
 
@@ -677,8 +677,9 @@ def fleet_problems(
 
     The order: routes the fleet does not map, by id; routes whose workers wait
     longer than the policy's ``timeout_s``, by id; then caps below the largest
-    batch's worst case (the attempt's, then routes by id). The timing rule
-    (``check_route_budget``) is P2-3's and is checked separately.
+    batch's worst case (the attempt's, then routes by id). Timing is checked
+    separately, with ``worst_case_call_time`` and the fleet file's call
+    timeouts (P2-6 runs it at submission).
     """
     _check_policy(policy)
     missing: list[FleetProblem] = []
@@ -764,17 +765,53 @@ def estimate(
 
     A route with no ceiling is ``PolicyError`` (``missing_ceiling``) at its
     position in the policy's route order, never read as zero.
+
+    The arithmetic runs in a local decimal context whose precision is sized
+    from the figures themselves, with ``Inexact`` trapped: the default context
+    keeps 28 digits, and a large bound times an 18-place ceiling needs more. A
+    result that would still need rounding raises instead of being returned.
     """
     _check_policy(policy)
-    per_route: dict[str, Decimal] = {}
+    factors: list[tuple[str, int, Decimal]] = []
     for index, route in enumerate(policy.routes):
         ceiling = prices.get(route.route_id)
         if ceiling is None:
             raise PolicyError(PolicyErrorCode.MISSING_CEILING, f"routes[{index}]")
-        per_route[route.route_id] = (
-            route_bound(policy, route.route_id, max_attempts_total) * ceiling
+        factors.append(
+            (route.route_id, route_bound(policy, route.route_id, max_attempts_total), ceiling)
         )
-    return Estimate(MappingProxyType(per_route), sum(per_route.values(), Decimal(0)))
+    with localcontext() as exact:
+        exact.traps[Inexact] = True
+        per_route: dict[str, Decimal] = {}
+        for route_id, bound, ceiling in factors:
+            exact.prec = _digits(Decimal(bound)) + _digits(ceiling) + 1
+            per_route[route_id] = Decimal(bound) * ceiling
+        terms = list(per_route.values())
+        exact.prec = _sum_digits(terms)
+        total = sum(terms, Decimal(0))
+    return Estimate(MappingProxyType(per_route), total)
+
+
+def _digits(value: Decimal) -> int:
+    """The significant digits of a finite ``Decimal``, at least 1."""
+    return max(1, len(value.as_tuple().digits))
+
+
+def _sum_digits(terms: list[Decimal]) -> int:
+    """A precision that holds the exact sum of ``terms``: their span of places, plus carries."""
+    nonzero = [t for t in terms if t]
+    if not nonzero:
+        return 1
+    top = max(t.adjusted() for t in nonzero)
+    bottom = min(_exponent(t) for t in nonzero)
+    return top - bottom + 2 + len(str(len(nonzero)))
+
+
+def _exponent(value: Decimal) -> int:
+    exponent = value.as_tuple().exponent
+    if not isinstance(exponent, int):  # NaN or infinity: never a parsed ceiling
+        raise PolicyError(PolicyErrorCode.INVALID_CEILING, "prices")
+    return exponent
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.
