@@ -244,6 +244,24 @@ SELECT 'a running attempt holds a lease within its deadline', a.task_id
 FROM attempts a WHERE a.state = 'running' AND NOT (
     a.lease_expires_at > a.started_at AND a.lease_expires_at <= a.deadline_at
 )
+UNION ALL
+SELECT 'a blocked task waits on a queued or running task in a lower stage', t.id
+FROM tasks t WHERE t.state = 'blocked' AND NOT EXISTS (
+    SELECT FROM tasks lower WHERE lower.job_id = t.job_id AND lower.stage < t.stage
+        AND lower.state IN ('queued', 'running')
+)
+UNION ALL
+SELECT 'a stage''s counter equals its tasks'' terminal and succeeded counts', NULL
+FROM job_stages g WHERE (g.finished, g.succeeded) <> (
+    SELECT count(*) FILTER (WHERE t.state IN ('succeeded', 'failed', 'cancelled')),
+        count(*) FILTER (WHERE t.state = 'succeeded')
+    FROM tasks t WHERE t.job_id = g.job_id AND t.stage = g.stage
+)
+UNION ALL
+SELECT 'a released stage has no blocked task, and only a later stage is released', NULL
+FROM job_stages g WHERE g.released_at IS NOT NULL AND (g.stage = 0 OR EXISTS (
+    SELECT FROM tasks t WHERE t.job_id = g.job_id AND t.stage = g.stage AND t.state = 'blocked'
+))
 """
 
 

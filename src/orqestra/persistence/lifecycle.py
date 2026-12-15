@@ -113,6 +113,12 @@ from orqestra.persistence.provider_usage import (
     close_capture,
     close_capture_on_recovery,
 )
+from orqestra.persistence.stages import (
+    finish_in_stage,
+    needs_barrier,
+    open_barrier,
+    result_size,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -599,6 +605,9 @@ def complete_attempt(
         )
         # Jsonb(None) is JSON null, a result; SQL NULL means "no result" (DEC-030).
         result = Jsonb(outcome.result) if isinstance(outcome, AttemptSucceeded) else None
+        staged = needs_barrier(task, next_state)
+        if staged:
+            open_barrier(cur)
         task_row = _one(
             cur.execute(
                 _FINISH_TASK,
@@ -611,8 +620,12 @@ def complete_attempt(
                 ),
             )
         )
+        if staged and result is not None:
+            _check_result_size(cur, task)
         # Last, on this cursor: the attempt row is locked, so its intents cannot change.
         closure = None if usage_closure is None else close_capture(cur, usage_closure)
+        if staged:  # after the closure: the stage's counter is held as briefly as possible
+            finish_in_stage(cur, task, next_state)
         completion = AttemptCompletion(
             attempt_from_row(attempt_row), task_from_row(task_row), closure
         )
@@ -623,6 +636,27 @@ def complete_attempt(
     if closure is not None:
         _log_closure(task.id, attempt_id, closure)
     return completion
+
+
+_RESULT_TOO_LARGE = (
+    f"SELECT {result_size('t.result')}, s.max_result_bytes FROM tasks t "
+    "JOIN staged_jobs s ON s.job_id = t.job_id WHERE t.id = %s"
+)
+
+
+def _check_result_size(cur: Cursor, task: Task) -> None:
+    """Refuse a staged task's stored result over its job's ``max_result_bytes``.
+
+    Read after the task's write, so the result is sent once; raising rolls the whole
+    completion back. The worker measures first (DEC-080), so this is a backstop.
+    """
+    size, bound = _one(cur.execute(_RESULT_TOO_LARGE, (task.id,)))
+    if size > bound:
+        msg = (
+            f"the result of staged task {task.id} is {size} bytes as stored, "
+            f"over its job's max_result_bytes of {bound}"
+        )
+        raise ValueError(msg)
 
 
 def _check_worker_closure(attempt_id: uuid.UUID, closure: object) -> None:
@@ -853,6 +887,9 @@ def revoke_next_expired(
             if next_state is TaskState.QUEUED
             else None
         )
+        staged = needs_barrier(task, next_state)
+        if staged:
+            open_barrier(cur)
         task_row = _one(
             cur.execute(_RECOVER_TASK, (next_state.value, now, finished_at, not_before, task.id))
         )
@@ -862,6 +899,8 @@ def revoke_next_expired(
             tier = tiers.get(kind)
             if tier is not None:  # the attempt row is locked: its intents cannot change
                 closure = close_capture_on_recovery(cur, current.id, tier)
+        if staged:  # after the closure, as in complete_attempt
+            finish_in_stage(cur, task, next_state)
         revocation = AttemptRevocation(
             attempt_from_row(attempt_row), task_from_row(task_row), closure
         )
@@ -917,7 +956,12 @@ def request_cancellation(conn: Conn, task_id: uuid.UUID, *, grace: timedelta) ->
         target = state_after_cancel_request(task.state)
         if target is not task.state:
             transition(task.state, target)
+            staged = needs_barrier(task, target)
+            if staged:
+                open_barrier(cur)
             row = _one(cur.execute(_CANCEL_QUEUED_TASK, (target.value, task_id)))
+            if staged:
+                finish_in_stage(cur, task, target)
             outcome = CancellationOutcome.CANCELLED
         elif task.state in TERMINAL_TASK_STATES:
             row, outcome = None, CancellationOutcome.ALREADY_FINISHED
