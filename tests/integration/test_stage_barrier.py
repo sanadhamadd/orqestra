@@ -757,6 +757,28 @@ def test_a_staged_result_over_its_bound_is_refused_with_nothing_changed(checked:
     assert counter(db, job_of(stages), 0) == (10, 1, 1, False)
 
 
+RENDERED: list[JsonValue] = [
+    {"one": 1.0, "tenth": 0.10, "neg": -0.0},  # trailing zeros and a negative zero
+    {"hundred": 1e2, "tiny": 1e-7, "huge": 1e20},  # exponents
+    {"big": 10**30, "negative": -(10**25)},  # integers past int64
+    {"text": 'é😀\n"\\\u0001', "é": "key"},  # escapes, non-ASCII and a control character
+    [1, "z", None, True, {"b": 2, "a": 1}],  # not an object, keys out of order
+]
+
+
+def test_the_parameter_and_the_stored_result_measure_the_same(checked: Conn) -> None:
+    # AUDIT (C on the P1-4 plan): the backstop measures the stored result, and the size of
+    # a value as sent must agree with it, on numbers and strings as well as key order.
+    db = checked
+    tasks = staged_job(db, max_result_bytes=1000)[0][: len(RENDERED)]
+    measure = f"SELECT {result_size('%s')}"
+    stored = f"SELECT {result_size('result')} FROM tasks WHERE id = %s"
+    for task, value in zip(tasks, RENDERED, strict=True):
+        sent = db.execute(measure, (Jsonb(value),)).fetchone()
+        complete(db, start_attempt(db, task.id, "w", policy=POLICY), AttemptSucceeded(value))
+        assert db.execute(stored, (task.id,)).fetchone() == sent, value
+
+
 def test_a_plain_task_never_enters_the_barrier(
     checked: Conn, monkeypatch: pytest.MonkeyPatch
 ) -> None:
