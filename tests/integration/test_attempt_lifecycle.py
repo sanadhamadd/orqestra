@@ -244,7 +244,11 @@ SELECT 'a running attempt holds a lease within its deadline', a.task_id
 FROM attempts a WHERE a.state = 'running' AND NOT (
     a.lease_expires_at > a.started_at AND a.lease_expires_at <= a.deadline_at
 )
-UNION ALL
+"""
+
+# The stage rules need migration 0007's tables. The migration tests check older schemas
+# with the same helper, so these run only where job_stages exists.
+STAGE_INVARIANTS = """
 SELECT 'a blocked task waits on a queued or running task in a lower stage', t.id
 FROM tasks t WHERE t.state = 'blocked' AND NOT EXISTS (
     SELECT FROM tasks lower WHERE lower.job_id = t.job_id AND lower.stage < t.stage
@@ -267,6 +271,8 @@ FROM job_stages g WHERE g.released_at IS NOT NULL AND (g.stage = 0 OR EXISTS (
 
 def assert_invariants(db: Conn) -> None:
     assert db.execute(INVARIANTS).fetchall() == []
+    if db.execute("SELECT to_regclass('job_stages') IS NOT NULL").fetchone() == (True,):
+        assert db.execute(STAGE_INVARIANTS).fetchall() == []
 
 
 @pytest.fixture
