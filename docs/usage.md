@@ -166,6 +166,41 @@ result = submit_job(conn, JobSubmission("invoice_verification", tasks, idempoten
   ([docs/performance.md](performance.md)), and no value is decided from it yet. A job's
   batches are claimed in no particular order (DEC-033).
 
+### Submitting a staged job
+
+`plan_staged_job` (DEC-077) adds combine stages above the parts; the job's submission
+then carries two size bounds (DEC-079):
+
+```python
+from orqestra.domain.stages import plan_staged_job
+
+tasks = plan_staged_job(items, batch_size=100, fan_in=32, max_attempts=3, params=settings)
+submission = JobSubmission(
+    "my_analysis",
+    tasks,
+    idempotency_key="run-43",
+    max_result_bytes=65_536,  # an example, not advice
+    max_combine_input_bytes=2_097_152,  # an example, not advice
+)
+result = submit_job(conn, submission)
+```
+
+- **What is stored.** Stage 0 tasks are `queued` and every later stage `blocked`, with each
+  task's stage; one `staged_jobs` row holds the bounds and one `job_stages` row per stage
+  its task count. A plain job writes neither and its tasks' stage is NULL.
+- **Checked when the submission is built.** `JobSubmission` raises `ValueError`, naming the
+  task and the rule, unless: every task has a stage or none has; a staged job has both
+  bounds (the result bound at least 1, the combine-input bound at least the result bound)
+  and a plain job neither; stages run from 0 to at most 15 without a gap and end in one
+  task at stage 1 or higher; each combine payload's `inputs` is a list of task keys of the
+  stage directly below; every task below the top is an input of exactly one task; and
+  `len(inputs) × max_result_bytes ≤ max_combine_input_bytes` for every combine task. The
+  schema's constraints check again in the submission's transaction.
+- **Replay.** The stage of every task and both bounds are part of the submission's
+  identity: the same plan replays, and another `fan_in`, batch size or bound under the
+  same idempotency key raises `IdempotencyConflictError` with nothing stored.
+- **Not runnable yet.** No worker finishes a staged task until the stage barrier lands.
+
 ## Running attempts
 
 A worker claims the next queued task (or starts a task whose ID it already knows) with a
