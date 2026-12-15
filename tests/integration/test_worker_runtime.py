@@ -47,17 +47,22 @@ Conn = psycopg.Connection[TupleRow]
 # tripping the recording watchdog; the process tests use tighter ones. Measured on this
 # file under generated load (1-minute load average 20): the slowest supervisor call that
 # returned, outside the tests that stall a call on purpose, took 0.77 s, so a 0.9 s bound
-# left too little room. A 2 s bound is 2.6 times that. The heartbeat must be longer than
-# the bound (3 s), and the lease keeps room for one missed heartbeat, as the old 5 s lease
-# did for two: a heartbeat lock-timed at 3 s, even if retried only at the next interval
-# (6 s), is confirmed by 6 + 2 = 8 s, before the fence at 10 - 1 = 9 s. WorkerSettings'
-# rules hold: 3 + 2 + 1 < 10, and 10 >= 3 x 2 + 1 since 3 s is shorter than 2 x 2 s.
+# left too little room. A 2.5 s bound is over 3 times that. It is not a whole number of
+# seconds on purpose: the connect timeout is the bound rounded up to whole seconds
+# (supervisor_conninfo), so here 3 s, and a connect to a frozen server must outlast the
+# bound for the idle abort to fire first and count the stall (DEC-074). At a whole 2 s the
+# two expire together, and a connect timeout that wins is a sweep failure, not a stall.
+# The heartbeat must be longer than the bound (3 s), and the lease keeps room for one
+# missed heartbeat: a heartbeat lock-timed at 3 s, even if retried only at the next
+# interval (6 s), is confirmed by 6 + 2.5 = 8.5 s, before the fence at 10 - 1 = 9 s.
+# WorkerSettings' rules hold: 3 + 2.5 + 1 < 10, and 10 >= 3 x 2.5 + 1 since 3 s is
+# shorter than 2 x 2.5 s.
 SETTINGS = WorkerSettings(
     _env_file=None,
     lease=timedelta(seconds=10),
     execution_timeout=timedelta(minutes=5),
     heartbeat_interval=timedelta(seconds=3),
-    db_operation_timeout=timedelta(seconds=2),
+    db_operation_timeout=timedelta(milliseconds=2500),
     lock_timeout=timedelta(milliseconds=300),
     fence_margin=timedelta(seconds=1),
     poll_interval=timedelta(milliseconds=100),
@@ -1170,7 +1175,7 @@ def test_a_supervisor_blocked_while_draining_is_ended_by_the_drain_guard(
 ) -> None:
     gate = Gate()
     submit(checked, "gated", {})
-    # The drain ends 0.5 s after the latch; any call started after it, 2 s after its start.
+    # The drain ends 0.5 s after the latch; any call started after it, 2.5 s after its start.
     settings = SETTINGS.model_copy(update={"shutdown_timeout": timedelta(milliseconds=500)})
     with (
         PgProxy(schema_url) as proxy,
@@ -1323,7 +1328,7 @@ def test_an_abandoned_supervisor_transaction_is_ended_and_its_lock_released(
     (task,) = submit(checked, "orphaned", {})
     policy = LeasePolicy(lease=timedelta(minutes=1), execution_timeout=timedelta(minutes=5))
     attempt = start_attempt(checked, task.id, "frozen-worker", policy=policy)
-    bound = SETTINGS.db_operation_timeout.total_seconds()  # 2 s
+    bound = SETTINGS.db_operation_timeout.total_seconds()  # 2.5 s
     conn = connect_supervisor(schema_url, SETTINGS)  # exactly a worker's session options
     try:
         ms = server_milliseconds(SETTINGS.db_operation_timeout)
