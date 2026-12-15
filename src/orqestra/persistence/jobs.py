@@ -56,9 +56,17 @@ ON CONFLICT ON CONSTRAINT jobs_idempotency_key_unique DO NOTHING
 RETURNING created_at
 """
 
-# A plain job's tasks get a NULL stage and 'queued', exactly what the column defaults gave
-# before 0007; a staged job's tasks above stage 0 start 'blocked'.
-_INSERT_TASKS = """
+# A plain job sends the statement it sent before 0007, so its tasks take the column
+# defaults (a NULL stage, 'queued') and it still runs on a schema from before 0007.
+_INSERT_PLAIN_TASKS = """
+INSERT INTO tasks (id, job_id, task_key, payload, max_attempts)
+SELECT t.id, %s, t.task_key, t.payload, t.max_attempts
+FROM unnest(%s::uuid[], %s::text[], %s::jsonb[], %s::integer[])
+    AS t (id, task_key, payload, max_attempts)
+"""
+
+# A staged job's tasks carry their stage; those above stage 0 start 'blocked'.
+_INSERT_STAGED_TASKS = """
 INSERT INTO tasks (id, job_id, task_key, payload, max_attempts, stage, state)
 SELECT t.id, %s, t.task_key, t.payload, t.max_attempts, t.stage,
        CASE WHEN t.stage > 0 THEN 'blocked' ELSE 'queued' END
@@ -147,10 +155,15 @@ def submit_job(conn: Conn, submission: JobSubmission) -> SubmissionResult:
         inserted = cur.execute(_INSERT_JOB, (job_id, submission.kind, key)).fetchone()
         if inserted is not None:
             task_ids = [uuid.uuid4() for _ in task_keys]
-            cur.execute(
-                _INSERT_TASKS, (job_id, task_ids, task_keys, payloads, max_attempts, stages)
-            )
-            if widths:
+            if not widths:
+                cur.execute(
+                    _INSERT_PLAIN_TASKS, (job_id, task_ids, task_keys, payloads, max_attempts)
+                )
+            else:
+                cur.execute(
+                    _INSERT_STAGED_TASKS,
+                    (job_id, task_ids, task_keys, payloads, max_attempts, stages),
+                )
                 cur.execute(
                     _INSERT_STAGED_JOB,
                     (job_id, submission.max_result_bytes, submission.max_combine_input_bytes),
