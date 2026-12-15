@@ -7,6 +7,7 @@ thread, as separate processes would.
 """
 
 import contextlib
+import dataclasses
 import secrets
 import threading
 import time
@@ -797,17 +798,148 @@ def test_a_partitioned_job_stores_its_batches_in_order(db: Conn) -> None:
     assert {task.max_attempts for task in list_tasks(db, result.job.id)} == {3}
 
 
-def test_a_staged_plan_is_refused_before_anything_is_sent(db: Conn, unrelated: Any) -> None:
-    # Until staged submission exists, a planned job must never be stored as a plain one.
-    plan = plan_staged_job([1, 2, 3], batch_size=2, fan_in=2, max_attempts=3, params=None)
-    staged_last = (*tasks("plain-a"), plan[-1])
-    for request_ in (JobSubmission(KIND, plan), JobSubmission(KIND, staged_last, "staged-key")):
-        with pytest.raises(ValueError, match="has a stage"):
-            submit_job(db, request_)
-        assert db.info.transaction_status is TransactionStatus.IDLE
+# --- staged jobs (DEC-078, DEC-079) ------------------------------------------------------
+
+STAGED_ITEMS: list[JsonValue] = [{"n": i} for i in range(20)]
+
+
+def staged_plan(*, batch_size: int = 2, fan_in: int = 4) -> tuple[TaskSpec, ...]:
+    """Three stages at the defaults: 10 parts, then 3 combine tasks, then 1."""
+    return plan_staged_job(
+        STAGED_ITEMS, batch_size=batch_size, fan_in=fan_in, max_attempts=3, params={"k": 1}
+    )
+
+
+def staged_submission(
+    tasks: tuple[TaskSpec, ...] | None = None,
+    *,
+    key: str | None = None,
+    max_result_bytes: int = 10,
+    max_combine_input_bytes: int = 80,
+) -> JobSubmission:
+    return JobSubmission(
+        KIND,
+        staged_plan() if tasks is None else tasks,
+        idempotency_key=key,
+        max_result_bytes=max_result_bytes,
+        max_combine_input_bytes=max_combine_input_bytes,
+    )
+
+
+def stage_rows(db: Conn, job_id: uuid.UUID | None = None) -> list[tuple[Any, ...]]:
+    """The staged_jobs and job_stages rows, of one job or of all."""
+    where, args = ("WHERE s.job_id = %s", (job_id,)) if job_id else ("", ())
+    return db.execute(
+        "SELECT s.max_result_bytes, s.max_combine_input_bytes, g.stage, g.task_count, "
+        "g.succeeded, g.finished, g.released_at FROM staged_jobs s "
+        f"LEFT JOIN job_stages g ON g.job_id = s.job_id {where} ORDER BY s.job_id, g.stage",
+        args,
+    ).fetchall()
+
+
+def test_a_staged_job_is_stored_with_its_stages_and_bounds(db: Conn, unrelated: Any) -> None:
+    plan = staged_plan()
+    result = submit_job(db, staged_submission(plan))
+    assert result.created
+    assert_only_added(db, unrelated, jobs=1, tasks=14)
+    stored = {
+        key: (state, stage, attempts)
+        for key, state, stage, attempts in db.execute(
+            "SELECT task_key, state, stage, attempt_count FROM tasks WHERE job_id = %s",
+            (result.job.id,),
+        ).fetchall()
+    }
+    assert stored == {
+        task.task_key: ("queued" if task.stage == 0 else "blocked", task.stage, 0) for task in plan
+    }
+    assert [(t.task_key, t.payload, t.stage) for t in list_tasks(db, result.job.id)] == [
+        (t.task_key, t.payload, t.stage) for t in plan
+    ]
+    assert stage_rows(db, result.job.id) == [
+        (10, 80, 0, 10, 0, 0, None),
+        (10, 80, 1, 3, 0, 0, None),
+        (10, 80, 2, 1, 0, 0, None),
+    ]
+
+
+def test_a_plain_job_writes_no_stage_rows(db: Conn) -> None:
+    result = submit_job(db, submission("p-1", "p-2"))
+    assert {(t.state, t.stage) for t in list_tasks(db, result.job.id)} == {(TaskState.QUEUED, None)}
+    assert stage_rows(db) == []
+
+
+def test_a_staged_job_replays_and_conflicts_on_its_plan_and_bounds(db: Conn) -> None:
+    key = f"staged-{secrets.token_hex(4)}"
+    first = submit_job(db, staged_submission(key=key))
+    assert first.created
+    replay = submit_job(db, staged_submission(key=key))
+    assert (replay.created, replay.job.id) == (False, first.job.id)
+    before = (counts(db), stage_rows(db))
+    unstaged = tuple(dataclasses.replace(t, stage=None) for t in staged_plan())
+    others = {
+        "another fan_in": staged_submission(staged_plan(fan_in=3), key=key),
+        "another batch size": staged_submission(staged_plan(batch_size=4), key=key),
+        "another result bound": staged_submission(
+            key=key, max_result_bytes=11, max_combine_input_bytes=80
+        ),
+        "another combine bound": staged_submission(key=key, max_combine_input_bytes=81),
+        "the same tasks, plain": JobSubmission(KIND, unstaged, key),
+    }
+    for name, other in others.items():
+        with pytest.raises(IdempotencyConflictError):
+            submit_job(db, other)
+        assert (counts(db), stage_rows(db)) == before, name
+    # And the other way round: a plain job's key refuses the same tasks as a staged plan.
+    plain_key = f"plain-{secrets.token_hex(4)}"
+    assert submit_job(db, JobSubmission(KIND, unstaged, plain_key)).created
+    with pytest.raises(IdempotencyConflictError):
+        submit_job(db, staged_submission(key=plain_key))
+
+
+def unchecked(
+    tasks: tuple[TaskSpec, ...], max_result_bytes: Any, max_combine_input_bytes: Any
+) -> JobSubmission:
+    """A submission built without its checks: what the schema refuses on its own."""
+    request_ = object.__new__(JobSubmission)
+    for name, value in (
+        ("kind", KIND),
+        ("tasks", tasks),
+        ("idempotency_key", None),
+        ("max_result_bytes", max_result_bytes),
+        ("max_combine_input_bytes", max_combine_input_bytes),
+    ):
+        object.__setattr__(request_, name, value)
+    return request_
+
+
+@pytest.mark.parametrize(
+    ("tasks", "bounds", "constraint"),
+    [
+        (
+            (*staged_plan()[:-1], dataclasses.replace(staged_plan()[-1], stage=16)),
+            (10, 80),
+            "tasks_stage_range",
+        ),
+        (staged_plan(), (0, 80), "staged_jobs_max_result_bytes_range"),
+        (staged_plan(), (10, 9), "staged_jobs_combine_input_holds_a_result"),
+        (staged_plan(), (None, 80), None),
+    ],
+    ids=["a-stage-above-15", "a-zero-result-bound", "bounds-in-the-wrong-order", "no-result-bound"],
+)
+def test_the_schema_refuses_an_unchecked_staged_plan_and_stores_nothing(
+    db: Conn,
+    unrelated: Any,
+    tasks: tuple[TaskSpec, ...],
+    bounds: tuple[Any, Any],
+    constraint: str | None,
+) -> None:
+    # JobSubmission refuses each of these when it is built; the schema is the second line.
+    with pytest.raises(psycopg.errors.IntegrityError) as info:
+        submit_job(db, unchecked(tasks, *bounds))
+    assert info.value.diag.constraint_name == constraint
+    assert db.info.transaction_status is TransactionStatus.IDLE
     assert_only_added(db, unrelated, jobs=0, tasks=0)
-    # The key was never taken: a plain job can use it.
-    assert submit_job(db, submission("plain-a", key="staged-key")).created
+    assert stage_rows(db) == []
 
 
 def test_a_partitioned_submission_replays_by_its_tasks_not_its_settings(db: Conn) -> None:

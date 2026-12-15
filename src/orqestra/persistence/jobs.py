@@ -1,7 +1,9 @@
 """Transactional job submission, job and task reads, and derived job progress.
 
 ``submit_job`` inserts a job and all of its tasks in one short READ COMMITTED
-transaction that it owns: either everything is stored or nothing is. It
+transaction that it owns: either everything is stored or nothing is. A staged job's
+transaction also writes its ``staged_jobs`` row and one ``job_stages`` row per stage;
+its stage 0 tasks are queued and its later stages blocked (DEC-078, DEC-079). It
 refuses to run inside a transaction the caller already opened, because its
 atomicity and idempotency depend on committing on its own. A closed or broken
 connection is left to psycopg, which reports it as a connection error.
@@ -10,7 +12,8 @@ Idempotency (DEC-025): ``jobs.idempotency_key`` is unique. The job insert uses
 ``ON CONFLICT ... DO NOTHING``, so a concurrent submission with the same key
 waits for the first to commit or roll back instead of creating a second job.
 When the key is taken, the stored job and tasks are compared with the request
-in SQL, using PostgreSQL ``jsonb`` equality for payloads: an identical request
+in SQL, using PostgreSQL ``jsonb`` equality for payloads and comparing each task's
+stage and the job's size bounds: an identical request
 returns the existing job unchanged, a different one raises
 ``IdempotencyConflictError``. Submission columns are never updated, so the
 stored rows are the original request.
@@ -28,6 +31,7 @@ stored (DEC-022, DEC-031).
 
 import logging
 import uuid
+from collections import Counter
 from dataclasses import dataclass
 from types import MappingProxyType
 
@@ -52,11 +56,31 @@ ON CONFLICT ON CONSTRAINT jobs_idempotency_key_unique DO NOTHING
 RETURNING created_at
 """
 
-_INSERT_TASKS = """
+# A plain job sends the statement it sent before 0007, so its tasks take the column
+# defaults (a NULL stage, 'queued') and it still runs on a schema from before 0007.
+_INSERT_PLAIN_TASKS = """
 INSERT INTO tasks (id, job_id, task_key, payload, max_attempts)
 SELECT t.id, %s, t.task_key, t.payload, t.max_attempts
 FROM unnest(%s::uuid[], %s::text[], %s::jsonb[], %s::integer[])
     AS t (id, task_key, payload, max_attempts)
+"""
+
+# A staged job's tasks carry their stage; those above stage 0 start 'blocked'.
+_INSERT_STAGED_TASKS = """
+INSERT INTO tasks (id, job_id, task_key, payload, max_attempts, stage, state)
+SELECT t.id, %s, t.task_key, t.payload, t.max_attempts, t.stage,
+       CASE WHEN t.stage > 0 THEN 'blocked' ELSE 'queued' END
+FROM unnest(%s::uuid[], %s::text[], %s::jsonb[], %s::integer[], %s::smallint[])
+    AS t (id, task_key, payload, max_attempts, stage)
+"""
+
+_INSERT_STAGED_JOB = """
+INSERT INTO staged_jobs (job_id, max_result_bytes, max_combine_input_bytes) VALUES (%s, %s, %s)
+"""
+
+_INSERT_JOB_STAGES = """
+INSERT INTO job_stages (job_id, stage, task_count)
+SELECT %s, s.stage, s.task_count FROM unnest(%s::smallint[], %s::integer[]) AS s (stage, task_count)
 """
 
 # The existing job for a key, and whether its stored content equals the
@@ -65,14 +89,18 @@ FROM unnest(%s::uuid[], %s::text[], %s::jsonb[], %s::integer[])
 _FIND_BY_KEY = """
 SELECT j.id, j.kind, j.idempotency_key, j.created_at,
        j.kind = %(kind)s
+       AND s.max_result_bytes IS NOT DISTINCT FROM %(max_result_bytes)s::integer
+       AND s.max_combine_input_bytes IS NOT DISTINCT FROM %(max_combine_input_bytes)s::integer
        AND (SELECT count(*) FROM tasks WHERE job_id = j.id) = %(task_count)s
        AND NOT EXISTS (
            SELECT FROM unnest(%(task_keys)s::text[], %(payloads)s::jsonb[],
-                              %(max_attempts)s::integer[]) AS r (task_key, payload, max_attempts)
+                              %(max_attempts)s::integer[], %(stages)s::smallint[])
+               AS r (task_key, payload, max_attempts, stage)
            LEFT JOIN tasks t ON t.job_id = j.id AND t.task_key = r.task_key
            WHERE t.id IS NULL OR t.payload <> r.payload OR t.max_attempts <> r.max_attempts
+                 OR t.stage IS DISTINCT FROM r.stage
        )
-FROM jobs j
+FROM jobs j LEFT JOIN staged_jobs s ON s.job_id = j.id
 WHERE j.idempotency_key = %(key)s
 """
 
@@ -113,27 +141,35 @@ def submit_job(conn: Conn, submission: JobSubmission) -> SubmissionResult:
     transaction. Database and connection errors, including the schema's named constraint
     violations, propagate after the whole submission has been rolled back.
 
-    A staged plan (a task whose ``stage`` is not ``None``, from
-    ``orqestra.domain.stages``) cannot be stored yet: it raises ``ValueError`` before
-    anything is sent, so it is never stored as a plain job (DEC-077).
+    A staged job's plan was checked when its ``JobSubmission`` was built (DEC-079); the
+    schema's constraints check it again here, in the same transaction.
     """
-    staged = next((task.task_key for task in submission.tasks if task.stage is not None), None)
-    if staged is not None:
-        msg = (
-            f"task {staged!r} has a stage: staged jobs cannot be submitted until staged "
-            "submission is supported"
-        )
-        raise ValueError(msg)
     job_id = uuid.uuid4()
     key = submission.idempotency_key
     task_keys = [task.task_key for task in submission.tasks]
     payloads = [Jsonb(task.payload) for task in submission.tasks]
     max_attempts = [task.max_attempts for task in submission.tasks]
+    stages = [task.stage for task in submission.tasks]
+    widths = Counter(stage for stage in stages if stage is not None)
     with owned_transaction(conn, "submit_job") as cur:
         inserted = cur.execute(_INSERT_JOB, (job_id, submission.kind, key)).fetchone()
         if inserted is not None:
             task_ids = [uuid.uuid4() for _ in task_keys]
-            cur.execute(_INSERT_TASKS, (job_id, task_ids, task_keys, payloads, max_attempts))
+            if not widths:
+                cur.execute(
+                    _INSERT_PLAIN_TASKS, (job_id, task_ids, task_keys, payloads, max_attempts)
+                )
+            else:
+                cur.execute(
+                    _INSERT_STAGED_TASKS,
+                    (job_id, task_ids, task_keys, payloads, max_attempts, stages),
+                )
+                cur.execute(
+                    _INSERT_STAGED_JOB,
+                    (job_id, submission.max_result_bytes, submission.max_combine_input_bytes),
+                )
+                ordered = sorted(widths)
+                cur.execute(_INSERT_JOB_STAGES, (job_id, ordered, [widths[s] for s in ordered]))
             result = SubmissionResult(Job(job_id, submission.kind, key, inserted[0]), True)
         else:
             row = cur.execute(
@@ -145,6 +181,9 @@ def submit_job(conn: Conn, submission: JobSubmission) -> SubmissionResult:
                     "task_keys": task_keys,
                     "payloads": payloads,
                     "max_attempts": max_attempts,
+                    "stages": stages,
+                    "max_result_bytes": submission.max_result_bytes,
+                    "max_combine_input_bytes": submission.max_combine_input_bytes,
                 },
             ).fetchone()
             # A conflict means a committed job holds the key, and jobs with
