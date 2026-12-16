@@ -290,6 +290,7 @@ class Frozen(Exception):  # noqa: N818 - it names a state, not an error kind
 class FakeTask:
     payload: JsonValue = None
     job_id = uuid.UUID(int=3)
+    stage: int | None = None
 
 
 class FakeJob:
