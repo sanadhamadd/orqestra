@@ -22,7 +22,7 @@ from psycopg.rows import TupleRow
 from psycopg.types.json import Jsonb
 
 from orqestra.domain.jobs import AttemptSucceeded, JobSubmission, TaskSpec
-from orqestra.persistence.jobs import submit_job
+from orqestra.persistence.jobs import IdempotencyConflictError, submit_job
 from orqestra.persistence.lifecycle import (
     _CANCEL_QUEUED_TASK,
     _FINISH_TASK,
@@ -161,6 +161,20 @@ def test_upgrades_a_populated_0006_schema_keeping_rows_and_plain_work(
     assert request_cancellation(at_0006, running, grace=GRACE).task.stage is None
     assert live.task_id == running
     assert_invariants(at_0006)
+
+
+def test_a_plain_job_replays_and_conflicts_on_a_0006_schema(at_0006: Conn) -> None:
+    """A plain job's replay sends nothing from 0007, as its insert does (P1-6, from P1-3)."""
+    specs = tuple(TaskSpec(f"t{n}", {"n": n}, 3) for n in range(3))
+    first = submit_job(at_0006, JobSubmission(KIND, specs, "replay-before-0007"))
+    assert first.created
+    again = submit_job(at_0006, JobSubmission(KIND, tuple(reversed(specs)), "replay-before-0007"))
+    assert (again.created, again.job.id) == (False, first.job.id)
+    other = (*specs[:2], TaskSpec("t2", {"n": 9}, 3))
+    with pytest.raises(IdempotencyConflictError):
+        submit_job(at_0006, JobSubmission(KIND, other, "replay-before-0007"))
+    assert not has_stage(at_0006)
+    assert at_0006.execute("SELECT count(*) FROM jobs").fetchone() == (1,)
 
 
 def test_fails_at_once_while_a_session_holds_tasks_and_rolls_back(

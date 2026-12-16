@@ -1,12 +1,14 @@
 """The fixed, code-reviewed handlers ``orqestra worker run`` can register (DEC-051).
 
-There is no production workload yet, so the only handlers are two diagnostics
-for development and tests. Neither is an invoice or production handler, and
-``orqestra worker run`` refuses them when ``ORQESTRA_ENVIRONMENT`` is
-``production``. A worker runs only the kinds it is asked for with ``--kind``;
-nothing is imported dynamically.
+Two diagnostics for development and tests, which ``orqestra worker run`` refuses
+when ``ORQESTRA_ENVIRONMENT`` is ``production``, and one staged workload,
+``supplier_totals``: the reference staged job (``orqestra.workloads.supplier_totals``),
+pure and offline, with no provider call and no database connection. A worker runs
+only the kinds it is asked for with ``--kind``; nothing is imported dynamically.
 
 - ``diagnostic.echo`` returns its payload unchanged.
+- ``supplier_totals`` runs a staged job's parts (``part_totals``) and combine steps
+  (``combine_totals``, given the inputs the worker loads).
 - ``diagnostic.wait`` takes ``{"seconds": n}``: it waits up to ``n`` seconds on
   the attempt's read-only cancellation signal, then returns
   ``{"waited_seconds": n}``, or raises ``HandlerCancelled`` once told of a
@@ -24,13 +26,30 @@ from types import MappingProxyType
 
 from orqestra.domain.errors import PermanentError
 from orqestra.domain.jobs import JsonValue
-from orqestra.worker.handlers import Handler, HandlerCancelled, TaskContext
+from orqestra.worker.handlers import Handler, HandlerCancelled, StagedHandlers, TaskContext
 from orqestra.worker.settings import WorkerSettings
+from orqestra.workloads.supplier_totals import totals
 
 DIAGNOSTIC_PREFIX = "diagnostic."
 ECHO = "diagnostic.echo"
 WAIT = "diagnostic.wait"
-KINDS = (ECHO, WAIT)
+SUPPLIER_TOTALS = totals.JOB_KIND
+KINDS = (ECHO, WAIT, SUPPLIER_TOTALS)
+
+
+def supplier_totals_part(context: TaskContext, payload: JsonValue) -> JsonValue:
+    """A ``supplier_totals`` part: its items' totals."""
+    return totals.part_totals(payload)
+
+
+def supplier_totals_combine(context: TaskContext, payload: JsonValue) -> JsonValue:
+    """A ``supplier_totals`` combine step: the merge of the inputs the worker loaded."""
+    return totals.combine_totals(payload, context.inputs)
+
+
+SUPPLIER_TOTALS_HANDLERS = StagedHandlers(
+    part=supplier_totals_part, combine=supplier_totals_combine
+)
 
 
 def echo(context: TaskContext, payload: JsonValue) -> JsonValue:
@@ -74,9 +93,15 @@ def _seconds(payload: JsonValue, bound: float) -> int | float:
     return seconds
 
 
-def handlers(settings: WorkerSettings) -> Mapping[str, Handler]:
+def handlers(settings: WorkerSettings) -> Mapping[str, Handler | StagedHandlers]:
     """Every built-in handler by kind; ``diagnostic.wait`` is bounded by ``execution_timeout``."""
-    return MappingProxyType({ECHO: echo, WAIT: waiting(settings.execution_timeout)})
+    return MappingProxyType(
+        {
+            ECHO: echo,
+            WAIT: waiting(settings.execution_timeout),
+            SUPPLIER_TOTALS: SUPPLIER_TOTALS_HANDLERS,
+        }
+    )
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

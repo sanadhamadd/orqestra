@@ -228,6 +228,9 @@
 - When a part fails, only the blocked stages above it are cancelled; the failed part's
   siblings still run (and may make provider calls), and the job reads `running` until they
   end. A cascaded task carries `cancel_requested_at` although no caller asked (DEC-082).
+- `orqestra job result` prints a staged job's answer only once the whole job has succeeded;
+  a failed staged job has no partial answer, and is submitted again under a new idempotency
+  key. No test measures how fairly released stages share workers with newer jobs (N3).
 - A job kind is either staged or plain across a whole fleet (DEC-083). A worker that
   registers it the other way runs the refusing handler: the task fails for good
   (`StageHandlerMissing`), so the job fails and its blocked stages are cancelled.
