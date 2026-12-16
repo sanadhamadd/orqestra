@@ -15,6 +15,10 @@ It follows the engine's contracts and adds none:
   numbers every provider call of the batch, across items and routes, and holds the
   attempt to ``max_provider_calls_per_attempt``. An invoice that would exceed the
   remaining cap is ``needs_review`` (``provider_call_cap_reached``) without a call;
+- with ``route_caps``, each named route also has its own cap per attempt, inside the
+  attempt's. An invoice that would exceed what its chosen route has left is
+  ``needs_review`` (``provider_call_cap_reached``) without a call, and no other
+  route is chosen instead: routing does not fail over (DEC-055);
 - with a ``recorder``, every call is recorded (DEC-057). A billable provider
   requires one. Whatever the recorder raises fails the task like any handler error.
   The worker's durable sink (``orqestra.worker.usage``, DEC-059) raises only for an
@@ -54,6 +58,7 @@ from orqestra.workloads.invoice.verify import (
     VerificationOutcome,
     check_call_cap,
     check_recorder,
+    check_route_caps,
     check_wiring,
     verify_invoice,
 )
@@ -102,6 +107,7 @@ def invoice_verification_handler(
     max_provider_calls_per_attempt: int,
     recorder: ProviderCallRecorder | None = None,
     non_billable_routes: frozenset[str] = frozenset(),
+    route_caps: Mapping[str, int] | None = None,
 ) -> Handler:
     """The handler for ``JOB_KIND``.
 
@@ -111,8 +117,10 @@ def invoice_verification_handler(
     ``max_provider_calls_per_attempt`` is required: an ``int`` (not a ``bool``)
     from 0 to ``MAX_CALL_SEQ``, where 0 allows deterministic results only.
     ``recorder``, if given, must be a ``ProviderCallRecorder``, and it is required
-    when any provider is billable. Otherwise this raises now, not when a task
-    runs. The routes and providers are copied.
+    when any provider is billable. ``route_caps``, if given, maps routes of
+    ``routes`` to a cap each, from 0 to ``max_provider_calls_per_attempt``; a route
+    it leaves out is bounded by the attempt's cap alone. Otherwise this raises now,
+    not when a task runs. The routes, providers and route caps are copied.
 
     Whether the cap, the per-call timeout and the recorder's write bounds fit in
     the worker's execution timeout is not checked here: that needs the worker's
@@ -125,6 +133,10 @@ def invoice_verification_handler(
     if max_cost_units is not None:
         check_units("max_cost_units", max_cost_units)
     cap = check_call_cap("max_provider_calls_per_attempt", max_provider_calls_per_attempt)
+    caps = check_route_caps("route_caps", route_caps, cap)
+    if caps is not None and not set(caps) <= {route.route_id for route in checked_routes}:
+        msg = "route_caps names a route that is not one of the handler's routes"
+        raise ValueError(msg)
     billable = billable_routes(checked_providers, non_billable_routes)
     recorder = check_recorder(recorder)
     if billable and recorder is None:
@@ -133,7 +145,9 @@ def invoice_verification_handler(
 
     def handle(context: TaskContext, payload: JsonValue) -> JsonValue:
         offset, items = _batch(payload)
-        calls = ProviderCalls(attempt_id=context.attempt_id, cap=cap, recorder=recorder)
+        calls = ProviderCalls(
+            attempt_id=context.attempt_id, cap=cap, recorder=recorder, route_caps=caps
+        )
         results: list[JsonValue] = []
         for position, item in enumerate(items):
             if context.cancellation.is_set():

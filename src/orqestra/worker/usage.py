@@ -64,6 +64,7 @@ from enum import StrEnum
 from types import MappingProxyType
 
 from orqestra.calls.recording import MAX_CALL_SEQ, ProviderCallIntent, ProviderCallResult
+from orqestra.calls.route_policy import RoutingPolicy, worst_case_call_time
 from orqestra.domain.kinds import check_job_kinds
 from orqestra.domain.leases import check_duration
 from orqestra.persistence.provider_usage import (
@@ -178,6 +179,149 @@ def check_provider_call_budget(
         raise ValueError(msg)
 
 
+def _instance[T](name: str, value: object, kind: type[T]) -> T:
+    """``value`` if it is a ``kind``; ``TypeError`` otherwise (a caller may be untyped)."""
+    if not isinstance(value, kind):
+        msg = f"{name} must be a {kind.__name__}, got {type(value).__name__}"
+        raise TypeError(msg)
+    return value
+
+
+class RefusalCode(StrEnum):
+    """Why one worker cannot serve a task under a routing policy. Values are stable identifiers."""
+
+    ROUTE_UNAVAILABLE = "route_unavailable"
+    EXCEEDS_TIMING = "routing_policy_exceeds_timing"
+
+
+@dataclass(frozen=True, slots=True)
+class Refusal:
+    """One reason a worker cannot serve a policy.
+
+    ``route_id`` names the route concerned: the missing route, or the route whose
+    worker call timeout is above the policy's ``timeout_s``. It is ``None`` when
+    the attempt's calls as a whole do not fit in its execution time.
+    """
+
+    code: RefusalCode
+    route_id: str | None = None
+
+
+def _route_call_times(
+    settings: WorkerSettings, policy: RoutingPolicy, route_timeouts: Mapping[str, timedelta]
+) -> tuple[int, int]:
+    """The worst-case call time of ``policy`` and the time available, in whole microseconds.
+
+    The worst case is P2-1's ``worst_case_call_time`` with the worker's own call
+    timeouts and ``usage_handoff_bound(settings)``: the attempt's cap spent on the
+    slowest routes first, each up to its effective cap. ``ValueError`` for a route
+    with no timeout in ``route_timeouts``.
+    """
+    policy = _instance("policy", policy, RoutingPolicy)
+    timeouts: object = route_timeouts  # a caller may be untyped
+    if not isinstance(timeouts, Mapping):
+        msg = f"route_timeouts must map route ids to timedelta, got {type(timeouts).__name__}"
+        raise TypeError(msg)
+    for route in policy.routes:
+        if route.route_id not in route_timeouts:
+            msg = "route_timeouts has no call timeout for a route of the policy"
+            raise ValueError(msg)
+        check_duration("route call timeout", route_timeouts[route.route_id])
+    needed = worst_case_call_time(policy, route_timeouts, usage_handoff_bound(settings))
+    available = (settings.execution_timeout - settings.fence_margin) // _MICROSECOND
+    return needed, available
+
+
+def check_route_budget(
+    settings: WorkerSettings, policy: RoutingPolicy, route_timeouts: Mapping[str, timedelta]
+) -> None:
+    """Raise unless ``policy``'s calls, each with its two handoffs, fit in the execution time.
+
+    The rule generalises ``check_provider_call_budget`` to a routing policy:
+    ``worst_case_call_time(policy, route_timeouts, usage_handoff_bound) <=
+    execution_timeout - fence_margin``, compared exactly in whole microseconds.
+    ``route_timeouts`` holds the worker's call timeout for each route (a route
+    outside the policy is ignored). The worst case spends the attempt's cap on the
+    slowest routes first, each up to its own cap, so it is exact (FINAL-AUDIT-P2
+    H3): the most time any schedule of calls the caps allow can take. With one
+    route this is exactly today's rule for that cap and timeout.
+
+    ``TypeError`` or ``ValueError`` for a bad argument, and ``ValueError`` when the
+    calls do not fit; no message quotes a route id.
+    """
+    needed, available = _route_call_times(settings, policy, route_timeouts)
+    if needed > available:
+        msg = (
+            "the routing policy's worst-case call time (slowest routes first, each call "
+            "with 2 usage handoff bounds) must not exceed execution_timeout - fence_margin"
+        )
+        raise ValueError(msg)
+
+
+def policy_fits_worker(
+    policy: RoutingPolicy,
+    sink: "UsageSink",
+    settings: WorkerSettings,
+    worker_route_timeouts: Mapping[str, timedelta],
+    *,
+    kind: str,
+) -> Refusal | None:
+    """Why this worker cannot serve a ``kind`` task under ``policy``, or ``None``. Pure.
+
+    Only the kinds and routes ``sink`` covers are considered (FINAL-AUDIT-P2 G2). A
+    kind the sink does not record makes no provider call, so its policy is ignored
+    and this returns ``None``. Otherwise, in this order, each over the routes in
+    ``route_id`` order:
+
+    - ``route_unavailable``, with the first route that the sink does not map or
+      that has no call timeout in ``worker_route_timeouts``;
+    - ``routing_policy_exceeds_timing``, with the first route whose worker call
+      timeout is above the policy's ``timeout_s``, so a check with the policy's own
+      timeouts is never looser than this one;
+    - ``routing_policy_exceeds_timing`` (no route) when ``check_route_budget``
+      refuses the policy for ``settings``.
+    """
+    policy = _instance("policy", policy, RoutingPolicy)
+    sink = _instance("sink", sink, UsageSink)
+    if kind not in sink.kinds:
+        return None
+    for route in policy.routes:
+        if route.route_id not in sink.routes or route.route_id not in worker_route_timeouts:
+            return Refusal(RefusalCode.ROUTE_UNAVAILABLE, route.route_id)
+    for route in policy.routes:
+        timeout = worker_route_timeouts[route.route_id]
+        check_duration("route call timeout", timeout)
+        if timeout > route.timeout:
+            return Refusal(RefusalCode.EXCEEDS_TIMING, route.route_id)
+    needed, available = _route_call_times(settings, policy, worker_route_timeouts)
+    if needed > available:
+        return Refusal(RefusalCode.EXCEEDS_TIMING)
+    return None
+
+
+def _prompt_versions(
+    value: object, routes: Mapping[str, str]
+) -> tuple[str | None, Mapping[str, str] | None]:
+    """``prompt_version`` as one version for every route, or as a copied route map."""
+    if value is None or isinstance(value, str):
+        return value, None
+    if not isinstance(value, Mapping):
+        msg = (
+            f"prompt_version must be a str or a map of route ids to str, got {type(value).__name__}"
+        )
+        raise TypeError(msg)
+    versions: dict[str, str] = {}
+    for route, version in value.items():
+        if not isinstance(route, str) or not isinstance(version, str):
+            msg = "prompt_version must map str route ids to str versions"
+            raise TypeError(msg)
+        versions[route] = version
+    if not set(versions) <= set(routes):
+        msg = "prompt_version names a route that provider_for_route does not map"
+        raise ValueError(msg)
+    return None, MappingProxyType(versions)
+
+
 def representable_amount(amount: Decimal) -> bool:
     """Whether the ledger can store ``amount``: below ``1E+20``, at most 18 decimal places."""
     exponent = amount.as_tuple().exponent
@@ -250,11 +394,12 @@ class UsageSink:
     """A durable, intent-first recorder for the attempts of ``kinds``; see the module docstring.
 
     ``provider_for_route`` maps each route id to its provider name, and
-    ``model_for_route`` optionally to a model; ``prompt_version`` is recorded with
-    every intent. They are checked now against the ledger's identifier and text
-    rules (``TypeError`` or ``ValueError``). Construction does no I/O. A sink is
-    bound to one ``Worker`` (``Worker(usage=sink)``) and serves the attempt it
-    runs.
+    ``model_for_route`` optionally to a model. ``prompt_version`` is recorded with
+    every intent: one ``str`` for every route, or a map from route id to version,
+    where a route it leaves out records none. They are checked now against the
+    ledger's identifier and text rules (``TypeError`` or ``ValueError``).
+    Construction does no I/O. A sink is bound to one ``Worker``
+    (``Worker(usage=sink)``) and serves the attempt it runs.
     """
 
     def __init__(
@@ -262,7 +407,7 @@ class UsageSink:
         kinds: Collection[str],
         provider_for_route: Mapping[str, str],
         model_for_route: Mapping[str, str] | None = None,
-        prompt_version: str | None = None,
+        prompt_version: str | Mapping[str, str] | None = None,
     ) -> None:
         self.kinds: tuple[str, ...] = tuple(check_job_kinds(kinds))
         providers = _checked_routes("provider_for_route", provider_for_route)
@@ -275,6 +420,7 @@ class UsageSink:
         if not set(models) <= set(providers):
             msg = "model_for_route names a route that provider_for_route does not map"
             raise ValueError(msg)
+        default_version, versions = _prompt_versions(prompt_version, providers)
         for route, provider in providers.items():
             # The ledger's own checks, so a record built later cannot fail on the wiring.
             CallIntent(
@@ -283,17 +429,23 @@ class UsageSink:
                 provider=provider,
                 route_id=route,
                 capability=_PROBE_CAPABILITY,
-                prompt_version=prompt_version,
+                prompt_version=default_version if versions is None else versions.get(route),
                 model=models.get(route),
             )
         self._providers: Mapping[str, str] = MappingProxyType(providers)
         self._models: Mapping[str, str] = MappingProxyType(models)
-        self._prompt_version = prompt_version
+        self._prompt_version = default_version
+        self._prompt_versions = versions
         self._condition = threading.Condition()
         self._clock: Callable[[], float] | None = None
         self._wake: Callable[[], None] | None = None
         self._binding: _Binding | None = None
         self.recorder = SinkRecorder(self)
+
+    @property
+    def routes(self) -> frozenset[str]:
+        """The route ids this sink maps to a provider: the routes its worker can record."""
+        return frozenset(self._providers)
 
     @property
     def tiers(self) -> Mapping[str, CaptureTier]:
@@ -316,7 +468,11 @@ class UsageSink:
             provider=provider,
             route_id=intent.route_id,
             capability=intent.capability,
-            prompt_version=self._prompt_version,
+            prompt_version=(
+                self._prompt_version
+                if self._prompt_versions is None
+                else self._prompt_versions.get(intent.route_id)
+            ),
             model=self._models.get(intent.route_id),
             field_kind=intent.field_kind,
             item_index=intent.item_index,
