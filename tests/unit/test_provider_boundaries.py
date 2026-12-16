@@ -5,6 +5,10 @@ standard library modules below, the provider contract module, ``orqestra.domain`
 package itself. Only ``stdlib_transport`` may import the network stack. No other
 ``src`` module imports the package, so the adapter is unwired. The adapter copies
 the usage ledger's limits instead of importing persistence; a test keeps them equal.
+
+The routing policy module (``orqestra.calls.route_policy``) is held to its own
+allow-list: the standard library, the call recording contract and the domain. It
+imports no storage, worker, workload, report or provider code.
 """
 
 import ast
@@ -21,7 +25,7 @@ from pydantic import SecretStr
 
 import orqestra
 import orqestra.providers
-from orqestra.calls import routing
+from orqestra.calls import route_policy, routing
 from orqestra.calls.provider import FieldKind, make_request
 from orqestra.persistence import provider_usage
 from orqestra.persistence.provider_usage import CallIntent, CallOutcome, CallResult
@@ -304,6 +308,68 @@ def test_an_answer_at_every_limit_can_be_recorded_in_the_ledger() -> None:
     )
     assert result.reported_amount == Decimal(cost)
     assert provider_usage.amount_identity(Decimal(usage.amount)) == (Decimal(cost), 18)
+
+
+ROUTE_POLICY_STDLIB = frozenset(
+    {"collections", "dataclasses", "datetime", "decimal", "enum", "hashlib", "json", "re", "types"}
+)
+ROUTE_POLICY_ORQESTRA = ("orqestra.calls.recording", "orqestra.domain")
+
+
+def route_policy_violations(source: str) -> list[str]:
+    """What in ``source`` breaks the routing policy module's import rules."""
+    found: list[str] = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            modules = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            modules = ["." * node.level + (node.module or "")]
+        else:
+            modules = []
+            if isinstance(node, ast.Name) and node.id in FORBIDDEN_CALLS:
+                found.append(f"use of {node.id}")
+        for module in modules:
+            top = module.split(".")[0]
+            allowed = any(
+                module == root or module.startswith(f"{root}.") for root in ROUTE_POLICY_ORQESTRA
+            )
+            if not allowed if top == "orqestra" else top not in ROUTE_POLICY_STDLIB:
+                found.append(f"import {module} is not allowed")
+    return found
+
+
+def test_the_route_policy_imports_only_the_standard_library_and_the_contracts() -> None:
+    source = Path(route_policy.__file__ or "").read_text(encoding="utf-8")
+    assert route_policy_violations(source) == []
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("import orqestra.persistence", ["import orqestra.persistence is not allowed"]),
+        (
+            "from orqestra.persistence.provider_usage import x",
+            ["import orqestra.persistence.provider_usage is not allowed"],
+        ),
+        ("from orqestra.worker import usage", ["import orqestra.worker is not allowed"]),
+        ("import orqestra.workloads.invoice", ["import orqestra.workloads.invoice is not allowed"]),
+        ("from orqestra.aggregation import budget", ["import orqestra.aggregation is not allowed"]),
+        ("import orqestra.providers", ["import orqestra.providers is not allowed"]),
+        ("from orqestra.calls.routing import x", ["import orqestra.calls.routing is not allowed"]),
+        ("from orqestra import cli", ["import orqestra is not allowed"]),
+        ("import pydantic", ["import pydantic is not allowed"]),
+        ("import socket", ["import socket is not allowed"]),
+        ("from . import recording", ["import . is not allowed"]),
+        ("eval('1')", ["use of eval"]),
+        ("from orqestra.calls.recording import MAX_CALL_SEQ", []),
+        ("from orqestra.domain.errors import x", []),
+        ("from decimal import Decimal", []),
+    ],
+)
+def test_the_route_policy_scan_catches_what_it_is_meant_to_catch(
+    source: str, expected: list[str]
+) -> None:
+    assert route_policy_violations(source) == expected
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.
