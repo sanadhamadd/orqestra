@@ -76,6 +76,8 @@ _SEVERITY_OF = {
 
 FAILED_STATE = "failed"
 REVOKED_STATE = "revoked"
+FINISHED_STATES = frozenset({"succeeded", FAILED_STATE, "cancelled", REVOKED_STATE})
+"""Migration 0002's attempt states, less ``running``: the states an attempt finishes in."""
 FAILURE_KINDS = frozenset({"transient", "permanent", "unclassified"})
 """Migration 0001's closed set of ``attempts.failure_kind``."""
 COUNTED_FAILURE_KINDS = frozenset({"permanent", "unclassified"})
@@ -175,8 +177,8 @@ class FinishedCount:
 
     def __post_init__(self) -> None:
         _kind(self.kind)
-        if type(self.state) is not str or not self.state.strip():
-            raise ValueError("state must be a non-blank string")
+        if self.state not in FINISHED_STATES:
+            raise ValueError(f"state must be one of {sorted(FINISHED_STATES)}")
         _count("count", self.count)
 
 
@@ -217,7 +219,7 @@ def _unique(name: str, keys: Iterable[tuple[str, ...]]) -> None:
     seen: set[tuple[str, ...]] = set()
     for key in keys:
         if key in seen:
-            raise ValueError(f"{name} lists {key!r} twice")
+            raise ValueError(f"{name} lists a key twice")
         seen.add(key)
 
 
@@ -237,7 +239,7 @@ def _adds_up(
         split[part.kind] = split.get(part.kind, 0) + part.count
     for kind in set(totals) | set(split):
         if totals.get(kind, 0) != split.get(kind, 0):
-            raise ValueError(f"the {state} attempts of {kind!r} do not add up to their split")
+            raise ValueError(f"the {state} attempts of a kind do not add up to their split")
 
 
 @dataclass(frozen=True, slots=True)

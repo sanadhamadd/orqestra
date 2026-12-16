@@ -114,6 +114,24 @@ def test_a_snapshot_refuses_a_kind_listed_twice() -> None:
         snap(finished=(f, f))
 
 
+@pytest.mark.parametrize("state", ["revokd", "running", "queued", "", "Succeeded", None])
+def test_a_finished_count_refuses_a_state_an_attempt_cannot_finish_in(state: object) -> None:
+    # A misspelt state would escape the split invariant and still count in every share.
+    with pytest.raises(ValueError, match="state must be one of"):
+        FinishedCount("k", state, 1)  # type: ignore[arg-type]
+
+
+def test_the_list_refusals_never_quote_the_kind() -> None:
+    kind = "secret-shaped-kind"
+    q = KindQueue(kind, queued=0, eligible=0, oldest_eligible_age_s=None)
+    with pytest.raises(ValueError, match="twice") as twice:
+        snap(queues=(q, q))
+    with pytest.raises(ValueError, match="add up") as split:
+        snap(finished=(FinishedCount(kind, "failed", 2),))
+    for refusal in (twice, split):
+        assert kind not in str(refusal.value)
+
+
 def test_recovery_lag_is_given_exactly_when_a_lease_ended_unrevoked() -> None:
     with pytest.raises(ValueError, match="recovery_lag_s"):
         snap(running=(KindRunning("k", running=1, expired_unrevoked=1),))

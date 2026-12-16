@@ -50,6 +50,8 @@ READS_OUTSIDE_OWNED = frozenset(
         ("jobs", "get_task"),
         ("jobs", "list_tasks"),
         ("jobs", "get_job_progress"),
+        # Counts and ages computed in the database; its one instant is converted to UTC.
+        ("fleet", "read_fleet_snapshot"),
         ("lifecycle", "get_attempt"),
         ("lifecycle", "list_attempts"),
         ("lifecycle", "read_completion_evidence"),
