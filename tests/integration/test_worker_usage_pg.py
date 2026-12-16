@@ -32,7 +32,9 @@ from orqestra.calls.provider import (
     FieldKind,
     ProviderRequest,
     ProviderResponse,
+    ProviderTransientError,
     ProviderUsage,
+    TransientCode,
     make_request,
 )
 from orqestra.calls.recording import MAX_CALL_SEQ
@@ -616,6 +618,93 @@ def test_a_worker_without_a_sink_writes_no_usage(schema_url: str, checked: Conn)
         runner.join(WAIT)
     assert worker.finished
     assert usage_of(checked, task).closure is None
+
+
+# --- per-route caps (P2-3) -----------------------------------------------------------
+
+ROUTE_B = "route-b"
+# Test values only: route caps under an attempt cap of 3, and more calls asked for than
+# either route allows, so every attempt meets both route caps.
+ROUTE_CAPS = {ROUTE: 2, ROUTE_B: 1}
+ASKED = {ROUTE: 3, ROUTE_B: 2}
+VERSIONS = {ROUTE: "test-a-v1", ROUTE_B: "test-b-v1"}
+
+
+class Answering:
+    """A billable provider double that answers every call; it never reaches a real provider."""
+
+    def interpret(self, request: ProviderRequest) -> ProviderResponse:
+        return ProviderResponse(value="12", usage=ProviderUsage("0.25", "tokens"))
+
+
+def route_capped_sink() -> UsageSink:
+    return UsageSink([KIND], {ROUTE: PROVIDER, ROUTE_B: PROVIDER}, prompt_version=VERSIONS)
+
+
+@dataclass
+class RouteCapped(Metered):
+    """Asks for ``ASKED`` calls per route under ``ROUTE_CAPS``; the first attempt then fails.
+
+    It calls without checking ``remaining_for`` first, so only ``ProviderCalls`` keeps
+    each route within its cap. ``refused`` counts, per generation, the calls it refused.
+    """
+
+    sink: UsageSink = field(default_factory=route_capped_sink)
+    refused: dict[int, int] = field(default_factory=dict)
+
+    def handler(self, ctx: TaskContext, payload: JsonValue) -> JsonValue:
+        calls = ProviderCalls(
+            attempt_id=ctx.attempt_id,
+            cap=3,
+            recorder=self.sink.recorder,
+            route_caps=ROUTE_CAPS,
+        )
+        provider = Answering()
+        refused = 0
+        for route_id, asked in ASKED.items():
+            request = make_request(
+                capability="interpret_amount",
+                route_id=route_id,
+                field_kind=FieldKind.TOTAL,
+                raw="12",
+                timeout=timedelta(seconds=5),
+            )
+            for _ in range(asked):
+                try:
+                    calls.call(provider, request, item_index=calls.made, estimated_cost_units=3)
+                except RuntimeError:
+                    refused += 1
+        self.refused[ctx.attempt_number] = refused
+        if ctx.attempt_number == 1:
+            raise ProviderTransientError(TransientCode.RATE_LIMITED)
+        return {route_id: calls.made_on(route_id) for route_id in ASKED}
+
+
+def test_ledger_rows_per_route_never_exceed_the_route_cap_across_a_retry(
+    schema_url: str, checked: Conn
+) -> None:
+    routed = RouteCapped(schema_url)
+    (task,) = submit(checked, KIND, {})
+    with metered_worker(schema_url, routed) as probe:
+        eventually(lambda: task_states(checked, [task]) == [("succeeded", 2)], "the retried task")
+    assert probe.terminations == []
+    found = rows(
+        checked,
+        "SELECT a.attempt_number, c.route_id, c.prompt_version, count(*) "
+        "FROM provider_calls c JOIN attempts a ON a.id = c.attempt_id "
+        "WHERE a.task_id = %s GROUP BY 1, 2, 3 ORDER BY 1, 2",
+        task.id,
+    )
+    assert found == [
+        (generation, route_id, VERSIONS[route_id], ROUTE_CAPS[route_id])
+        for generation in (1, 2)
+        for route_id in sorted(ROUTE_CAPS)
+    ]
+    for _, route_id, _, count in found:
+        assert count <= ROUTE_CAPS[route_id]
+    # Each attempt asked for 5 calls and was allowed 3: the route caps, not the handler, refused 2.
+    assert routed.refused == {1: 2, 2: 2}
+    assert len(attempt_ids(checked, task)) == 2
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

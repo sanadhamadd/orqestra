@@ -27,6 +27,7 @@ from orqestra.calls.recording import (
     ProviderCallRecorder,
     ProviderCallResult,
 )
+from orqestra.calls.route_policy import RoutePolicy, RoutingPolicy
 from orqestra.domain.jobs import AttemptCancelled, AttemptSucceeded, JsonValue
 from orqestra.domain.states import AttemptState
 from orqestra.logging import JsonFormatter
@@ -51,11 +52,15 @@ from orqestra.worker.fence import ExitCode, Expiry, Watchdog
 from orqestra.worker.handlers import HandlerCancelled, HandlerRegistry, TaskContext
 from orqestra.worker.runtime import Step, Timing, Worker, next_step
 from orqestra.worker.usage import (
+    Refusal,
+    RefusalCode,
     Reply,
     UsageHandoffExpiredError,
     UsageSink,
     check_provider_call_budget,
+    check_route_budget,
     ledger_result,
+    policy_fits_worker,
     representable_amount,
     usage_handoff_bound,
 )
@@ -1143,6 +1148,254 @@ def test_a_whole_document_intent_is_recorded_without_a_field_kind() -> None:
     converted = sink.ledger_intent(whole)
     assert converted.field_kind is None
     assert (converted.capability, converted.item_index) == ("extract_invoice", 4)
+
+
+# --- per-route prompt versions, budget and fit (P2-3) -------------------------------------------
+
+
+def two_route_sink(prompt_version: Any = None, kinds: tuple[str, ...] = ("k",)) -> UsageSink:
+    return UsageSink(
+        kinds, {"route-a": "provider-a", "route-b": "provider-b"}, prompt_version=prompt_version
+    )
+
+
+def test_a_sink_records_each_routes_own_prompt_version() -> None:
+    sink = two_route_sink({"route-a": "extract.v2"})
+    assert sink.ledger_intent(intent(0, route="route-a")).prompt_version == "extract.v2"
+    assert sink.ledger_intent(intent(1, route="route-b")).prompt_version is None
+
+
+def test_one_prompt_version_still_serves_every_route() -> None:
+    sink = two_route_sink("extract.v1")
+    assert sink.ledger_intent(intent(0, route="route-a")).prompt_version == "extract.v1"
+    assert sink.ledger_intent(intent(1, route="route-b")).prompt_version == "extract.v1"
+
+
+def test_a_prompt_version_map_is_copied() -> None:
+    versions = {"route-a": "v1"}
+    sink = two_route_sink(versions)
+    versions["route-a"] = "v2"
+    assert sink.ledger_intent(intent(0)).prompt_version == "v1"
+
+
+@pytest.mark.parametrize(
+    ("prompt_version", "error", "match"),
+    [
+        ({"route-c": "v1"}, ValueError, "does not map"),
+        ({"route-a": "has space"}, ValueError, "prompt_version"),
+        ({"route-a": ""}, ValueError, "prompt_version"),
+        ({"route-a": 1}, TypeError, "prompt_version"),
+        ({1: "v1"}, TypeError, "prompt_version"),
+        (["route-a"], TypeError, "prompt_version"),
+        ("has space", ValueError, "prompt_version"),
+    ],
+)
+def test_a_sink_refuses_a_bad_prompt_version(
+    prompt_version: Any, error: type[Exception], match: str
+) -> None:
+    with pytest.raises(error, match=match) as caught:
+        two_route_sink(prompt_version)
+    assert "route-c" not in str(caught.value)
+    assert "has space" not in str(caught.value)
+
+
+def test_a_sink_names_the_routes_it_maps() -> None:
+    assert two_route_sink().routes == frozenset({"route-a", "route-b"})
+
+
+def policy(*routes: RoutePolicy, cap: int = 3) -> RoutingPolicy:
+    return RoutingPolicy(routes=routes, max_calls_per_attempt=cap, retries_per_call=0)
+
+
+def route(route_id: str, cap: int | None = None, timeout_s: int = 60) -> RoutePolicy:
+    return RoutePolicy(route_id, timeout_s, cap)
+
+
+SECONDS = timedelta(seconds=1)
+
+
+@pytest.mark.parametrize(
+    ("cap", "timeout"),
+    [
+        (0, timedelta(days=1)),
+        (3, timedelta(seconds=187)),
+        (3, timedelta(seconds=187, microseconds=1)),
+        (29, timedelta(seconds=8)),
+        (30, timedelta(seconds=8)),
+    ],
+)
+def test_one_route_gives_exactly_todays_budget(cap: int, timeout: timedelta) -> None:
+    one = policy(route("route-a"), cap=cap)
+    try:
+        check_provider_call_budget(
+            SETTINGS, max_provider_calls_per_attempt=cap, provider_call_timeout=timeout
+        )
+    except ValueError:
+        today = False
+    else:
+        today = True
+    if today:
+        check_route_budget(SETTINGS, one, {"route-a": timeout})
+    else:
+        with pytest.raises(ValueError, match="must not exceed"):
+            check_route_budget(SETTINGS, one, {"route-a": timeout})
+
+
+def test_the_budget_spends_the_attempt_cap_on_the_slowest_routes_first() -> None:
+    # 597 s available; each call costs its timeout + 12 s of handoffs.
+    two = policy(route("route-a", cap=1), route("route-b", cap=2), cap=3)
+    # 1 x (187 + 12) + 2 x (187 + 12) = 597, exactly
+    check_route_budget(SETTINGS, two, {"route-a": 187 * SECONDS, "route-b": 187 * SECONDS})
+    # 1 x 205 + 2 x 199 = 603 > 597
+    with pytest.raises(ValueError, match="must not exceed"):
+        check_route_budget(SETTINGS, two, {"route-a": 193 * SECONDS, "route-b": 187 * SECONDS})
+    with pytest.raises(ValueError, match="must not exceed"):
+        check_route_budget(
+            SETTINGS,
+            two,
+            {"route-a": 187 * SECONDS, "route-b": timedelta(seconds=187, microseconds=1)},
+        )
+
+
+def test_route_caps_above_the_attempt_cap_in_total_count_only_the_attempts_calls() -> None:
+    two = policy(route("route-a", cap=2), route("route-b", cap=2), cap=3)
+    # slowest first: 2 x (190 + 12) + 1 x (181 + 12) = 597, exactly; a sum of caps gives 790
+    check_route_budget(SETTINGS, two, {"route-a": 190 * SECONDS, "route-b": 181 * SECONDS})
+    with pytest.raises(ValueError, match="must not exceed"):
+        check_route_budget(
+            SETTINGS,
+            two,
+            {"route-a": 190 * SECONDS, "route-b": timedelta(seconds=181, microseconds=1)},
+        )
+
+
+def test_two_uncapped_routes_that_fit_the_exact_rule_but_not_a_sum_fit_h3() -> None:
+    """The rule is exact: two uncapped routes share the attempt cap, not twice it."""
+    two = policy(route("route-a"), route("route-b"), cap=2)
+    slowest = timedelta(seconds=286, microseconds=500_000)
+    # 2 x (286.5 + 12) = 597, exactly; a sum over the routes would give 597 + 2 x 13 = 623
+    check_route_budget(SETTINGS, two, {"route-a": slowest, "route-b": SECONDS})
+    with pytest.raises(ValueError, match="must not exceed"):
+        check_route_budget(
+            SETTINGS, two, {"route-a": slowest + timedelta(microseconds=1), "route-b": SECONDS}
+        )
+
+
+def test_the_budget_is_exact_to_the_microsecond() -> None:
+    one = policy(route("route-a"), cap=3)
+    check_route_budget(SETTINGS, one, {"route-a": 187 * SECONDS})
+    with pytest.raises(ValueError, match="must not exceed"):
+        check_route_budget(SETTINGS, one, {"route-a": timedelta(seconds=187, microseconds=1)})
+
+
+@pytest.mark.parametrize(
+    ("timeouts", "error"),
+    [
+        ({}, ValueError),
+        ({"route-a": timedelta(0)}, ValueError),
+        ({"route-a": 1.0}, TypeError),
+        ([("route-a", SECONDS)], TypeError),
+    ],
+)
+def test_the_route_budget_refuses_bad_timeouts(timeouts: Any, error: type[Exception]) -> None:
+    with pytest.raises(error) as caught:
+        check_route_budget(SETTINGS, policy(route("route-a")), timeouts)
+    assert "route-a" not in str(caught.value)
+
+
+def test_the_route_budget_refuses_a_policy_that_is_not_one() -> None:
+    with pytest.raises(TypeError, match="RoutingPolicy"):
+        check_route_budget(SETTINGS, {"routes": []}, {})  # type: ignore[arg-type]
+
+
+def test_timeouts_for_routes_outside_the_policy_are_ignored() -> None:
+    check_route_budget(
+        SETTINGS, policy(route("route-a")), {"route-a": SECONDS, "route-z": timedelta(days=9)}
+    )
+
+
+FITS = {"route-a": SECONDS, "route-b": SECONDS}
+
+
+def test_a_worker_that_serves_every_route_in_time_fits() -> None:
+    two = policy(route("route-a"), route("route-b"))
+    assert policy_fits_worker(two, two_route_sink(), SETTINGS, FITS, kind="k") is None
+
+
+def test_a_route_the_sink_does_not_map_is_unavailable() -> None:
+    three = policy(route("route-a"), route("route-c"), route("route-d"))
+    assert policy_fits_worker(three, two_route_sink(), SETTINGS, FITS, kind="k") == Refusal(
+        RefusalCode.ROUTE_UNAVAILABLE, "route-c"
+    )
+
+
+def test_a_route_without_a_call_timeout_on_the_worker_is_unavailable() -> None:
+    two = policy(route("route-a"), route("route-b"))
+    found = policy_fits_worker(two, two_route_sink(), SETTINGS, {"route-a": SECONDS}, kind="k")
+    assert found == Refusal(RefusalCode.ROUTE_UNAVAILABLE, "route-b")
+
+
+def test_a_policy_over_the_workers_timing_does_not_fit() -> None:
+    two = policy(route("route-a", timeout_s=200), route("route-b"))
+    slow = {"route-a": 200 * SECONDS, "route-b": SECONDS}  # 3 x 212 > 597
+    assert policy_fits_worker(two, two_route_sink(), SETTINGS, slow, kind="k") == Refusal(
+        RefusalCode.EXCEEDS_TIMING
+    )
+
+
+def test_a_worker_timeout_above_the_policys_timeout_does_not_fit() -> None:
+    two = policy(route("route-a"), route("route-b"))  # timeout_s 60 each
+    equal = {"route-a": 60 * SECONDS, "route-b": SECONDS}
+    assert policy_fits_worker(two, two_route_sink(), SETTINGS, equal, kind="k") is None
+    over = {"route-a": 60 * SECONDS + timedelta(microseconds=1), "route-b": SECONDS}
+    assert policy_fits_worker(two, two_route_sink(), SETTINGS, over, kind="k") == Refusal(
+        RefusalCode.EXCEEDS_TIMING, "route-a"
+    )
+
+
+def test_a_timeout_above_the_policy_is_found_before_the_budget() -> None:
+    """Route b's timeout is over its timeout_s, and the attempt's calls would not fit either."""
+    two = policy(route("route-a", timeout_s=300), route("route-b"))
+    slow = {"route-a": 300 * SECONDS, "route-b": 61 * SECONDS}
+    assert policy_fits_worker(two, two_route_sink(), SETTINGS, slow, kind="k") == Refusal(
+        RefusalCode.EXCEEDS_TIMING, "route-b"
+    )
+
+
+def test_unavailable_comes_before_timing() -> None:
+    three = policy(route("route-a"), route("route-c"))
+    slow = {"route-a": timedelta(days=1)}
+    found = policy_fits_worker(three, two_route_sink(), SETTINGS, slow, kind="k")
+    assert found == Refusal(RefusalCode.ROUTE_UNAVAILABLE, "route-c")
+
+
+def test_refusals_name_the_first_route_by_id_whatever_the_order_given() -> None:
+    missing = policy(route("route-d"), route("route-c"))
+    assert policy_fits_worker(missing, two_route_sink(), SETTINGS, {}, kind="k") == Refusal(
+        RefusalCode.ROUTE_UNAVAILABLE, "route-c"
+    )
+    two = policy(route("route-b"), route("route-a"))
+    over = {"route-a": 61 * SECONDS, "route-b": 61 * SECONDS}
+    assert policy_fits_worker(two, two_route_sink(), SETTINGS, over, kind="k") == Refusal(
+        RefusalCode.EXCEEDS_TIMING, "route-a"
+    )
+
+
+def test_the_policy_is_checked_before_the_kind() -> None:
+    with pytest.raises(TypeError, match="RoutingPolicy"):
+        policy_fits_worker(
+            {"routes": []},  # type: ignore[arg-type]
+            two_route_sink(),
+            SETTINGS,
+            {},
+            kind="other",
+        )
+
+
+def test_a_kind_the_sink_does_not_cover_is_not_judged_g2() -> None:
+    """Its handler makes no provider call, so the stored policy is ignored."""
+    three = policy(route("route-c"))
+    assert policy_fits_worker(three, two_route_sink(), SETTINGS, {}, kind="other") is None
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.
