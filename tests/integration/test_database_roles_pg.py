@@ -209,6 +209,16 @@ def test_the_documented_roles_run_orqestra_and_refuse_everything_else(
         conn.execute("INSERT INTO job_stages SELECT * FROM job_stages WHERE false")
         conn.execute("UPDATE job_stages SET released_at = released_at WHERE false")
         refused(conn, "DELETE FROM job_stages")
+        conn.execute(
+            "INSERT INTO job_shared_data (job_id, data) VALUES (%s, %s::jsonb)",
+            (job_id, '{"prompt": "p"}'),
+        )
+        shared = conn.execute(
+            "SELECT data FROM job_shared_data WHERE job_id = %s", (job_id,)
+        ).fetchone()
+        assert shared == ({"prompt": "p"},)
+        refused(conn, "UPDATE job_shared_data SET data = data")
+        refused(conn, "DELETE FROM job_shared_data")
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

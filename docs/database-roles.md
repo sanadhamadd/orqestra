@@ -71,6 +71,7 @@ GRANT SELECT, INSERT ON orqestra.provider_calls, orqestra.provider_call_results,
 GRANT SELECT, INSERT ON orqestra.staged_jobs TO orqestra_app;
 GRANT SELECT, INSERT, UPDATE ON orqestra.job_stages TO orqestra_app;
 GRANT SELECT, INSERT ON orqestra.job_routing_policies TO orqestra_app;
+GRANT SELECT, INSERT ON orqestra.job_shared_data TO orqestra_app;
 ```
 <!-- END SQL: after migrate -->
 
@@ -85,6 +86,7 @@ What each grant is for:
 | `staged_jobs` | `SELECT`, `INSERT` | a staged job's limits, written once at submission and never changed |
 | `job_stages` | `SELECT`, `INSERT`, `UPDATE` | the stage barrier: each stage's counters and its release; row locks need `UPDATE` |
 | `job_routing_policies` | `SELECT`, `INSERT` | the routing policy a job was submitted with, written once by `job submit` and read by the route budget check |
+| `job_shared_data` | `SELECT`, `INSERT` | `job submit` stores a job's shared data with the job, and a worker reads it; its rows never change once written |
 
 The application role cannot delete rows, create objects, or change, disable or drop a table, a trigger or
 a constraint.
