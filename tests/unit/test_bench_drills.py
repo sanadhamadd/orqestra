@@ -1,8 +1,10 @@
 """The drills' D3b checks and command-line refusals, without a database or Docker."""
 
 import contextlib
+import json
 import signal
 import subprocess
+import threading
 import time
 import uuid
 from collections.abc import Iterator, Sequence
@@ -14,6 +16,8 @@ import psycopg
 import pytest
 
 import benchmarks.drills
+import benchmarks.run
+import benchmarks.worker
 from benchmarks.database import BENCH_DATABASE_URL_ENV, UnsafeBenchDatabaseError
 from benchmarks.documents import generate_documents
 from benchmarks.drills import (
@@ -30,6 +34,7 @@ from benchmarks.drills import (
     Poll,
     RestartDrill,
     RestartRefusedError,
+    StagedDrill,
     StageRow,
     Victim,
     _process_state,
@@ -43,21 +48,41 @@ from benchmarks.drills import (
     result_equality_check,
     stage_count_checks,
     staged_items,
+    staged_worker_command,
+    staged_workload,
+    standard_workload,
     wait_over,
 )
 from benchmarks.generate import generate_invoices
 from benchmarks.live import BUDGET_FILE_NAME, DOUBLE, ProviderChoice, ProviderName
+from benchmarks.result import DirtyTreeError
 from benchmarks.run import (
+    BATCHED,
     BENCH_WORKER_SETTINGS,
+    CELL_PROFILES,
     LIVE_WORKER_SETTINGS,
     Cell,
     Profile,
+    StagedForm,
     bench_settings,
+    build_workload,
+    provider_refusal,
+    run_cell,
+    run_gate,
 )
-from benchmarks.worker import parse_duration
+from benchmarks.worker import (
+    WorkloadName,
+    build_worker,
+    parse_duration,
+    staged_slowed,
+    workload_refusal,
+)
+from orqestra.domain.jobs import JobProgress, JobStatus, JsonValue
 from orqestra.domain.retry import RetryPolicy
-from orqestra.domain.stages import plan_staged_job
+from orqestra.domain.stages import MAX_STAGE_WIDTH, plan_staged_job
 from orqestra.domain.states import TaskState
+from orqestra.worker.handlers import CancellationSignal, StagedHandlers, TaskContext
+from orqestra.worker.runtime import Worker
 from orqestra.workloads.supplier_totals.totals import (
     combine_totals,
     jsonb_text,
@@ -1073,6 +1098,340 @@ def test_d5_injects_into_the_parts_then_into_a_combine_stage() -> None:
 def test_d5_waits_for_the_parts_injection_and_for_counters() -> None:
     assert d5_injection_due([], frozenset()) is None
     assert d5_injection_due(stages((10, 10), (0, 3, True)), frozenset()) == D5_PARTS
+
+
+# --- d5: the staged profile, its worker and the drill ---------------------------------------
+
+
+def test_the_staged_profile_is_not_a_cell_profile(capsys: pytest.CaptureFixture[str]) -> None:
+    assert Profile.STAGED not in CELL_PROFILES
+    with pytest.raises(SystemExit):
+        benchmarks.run.main(["--profile", "supplier_totals", "--size", "10", "--workers", "1"])
+    assert "invalid choice" in capsys.readouterr().err
+
+
+def test_the_generic_cell_path_refuses_the_staged_profile(tmp_path: Path) -> None:
+    cell = Cell(Profile.STAGED, 10, 5, 1)
+    with pytest.raises(ValueError, match="only through drill d5"):
+        build_workload(cell)
+    with pytest.raises(ValueError, match="only through drill d5"):
+        run_cell("postgresql://unused", cell, raw_dir=tmp_path, stop_after=1.0)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_staged_cell_needs_a_batch_size_and_no_provider() -> None:
+    with pytest.raises(ValueError, match="batch size"):
+        Cell(Profile.STAGED, 10, None, 1)
+    assert Profile.STAGED not in BATCHED
+    choice = ProviderChoice(
+        name=ProviderName.OPENROUTER, model="vendor/model-a", max_provider_calls=5, dry_run=True
+    )
+    refusal = provider_refusal(choice, Cell(Profile.STAGED, 10, 5, 1), None, {})
+    assert refusal == "--provider openrouter runs only the invoice profile or the extract profile"
+
+
+class _GateConn:
+    """Answers run_gate's counts with 0 and its failed-keys read with no rows."""
+
+    def execute(self, query: str, params: object = None) -> "_GateConn":
+        self.rows: list[tuple[object, ...]] = [] if "task_key" in query else [(0,)]
+        return self
+
+    def fetchone(self) -> tuple[object, ...] | None:
+        return self.rows[0] if self.rows else None
+
+    def __iter__(self) -> Iterator[tuple[object, ...]]:
+        return iter(self.rows)
+
+
+def test_the_staged_gate_is_the_shared_checks_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    job_id = uuid.uuid4()
+    counts = dict.fromkeys(TaskState, 0) | {TaskState.SUCCEEDED: 9}
+    progress = JobProgress(job_id, JobStatus.SUCCEEDED, counts)
+    monkeypatch.setattr(benchmarks.run, "get_job_progress", lambda conn, job: progress)
+    checks = run_gate(cast(Any, _GateConn()), job_id, Profile.STAGED, None, [0, 0])
+    assert [check["name"] for check in checks] == [
+        "terminal",
+        "one_succeeded_attempt",
+        "no_double_running",
+        "nothing_running",
+        "failed_tasks",
+        "worker_exits",
+    ]
+    assert all(check["passed"] for check in checks)
+
+
+def test_the_stages_form_bounds_a_combine_by_its_fan_in() -> None:
+    form = StagedForm([{"supplier": "a", "currency": "EUR", "total": "1.00"}], 5, 3, 1000)
+    assert form.document() == {
+        "items": form.items,
+        "batch_size": 5,
+        "fan_in": 3,
+        "params": None,
+        "max_result_bytes": 1000,
+        "max_combine_input_bytes": 3000,
+    }
+
+
+def test_a_staged_workload_counts_every_planned_task() -> None:
+    workload = staged_workload(generate_documents(240, 7), 10)
+    assert workload.items == 240
+    assert workload.widths == (24, 6, 2, 1)
+    assert workload.task_count == 33
+    assert workload.tasks == []
+    with pytest.raises(ValueError, match="only a staged workload"):
+        _ = standard_workload(generate_invoices(20), 10).widths
+
+
+def test_the_staged_worker_serves_only_supplier_totals() -> None:
+    settings = bench_settings(BENCH_WORKER_SETTINGS)
+    worker = build_worker(
+        "postgresql://unused",
+        settings,
+        cap=1,
+        call_timeout=timedelta(seconds=1),
+        workload=WorkloadName.SUPPLIER_TOTALS,
+    )
+    assert type(worker) is Worker
+    slowed = build_worker(
+        "postgresql://unused",
+        settings,
+        cap=1,
+        call_timeout=timedelta(seconds=1),
+        workload=WorkloadName.SUPPLIER_TOTALS,
+        invoice_delay=0.01,
+    )
+    assert isinstance(slowed, benchmarks.worker._SlowMotionWorker)
+    choice = ProviderChoice(
+        name=ProviderName.OPENROUTER, model="vendor/model-a", max_provider_calls=5, dry_run=True
+    )
+    assert "no provider call" in (
+        workload_refusal(WorkloadName.SUPPLIER_TOTALS, choice, None, None) or ""
+    )
+    assert workload_refusal(WorkloadName.SUPPLIER_TOTALS, DOUBLE, None, None) is None
+
+
+def test_the_staged_slow_motion_waits_per_item_and_per_input() -> None:
+    seen: list[str] = []
+
+    def part(context: TaskContext, payload: JsonValue) -> JsonValue:
+        seen.append("part")
+        return {"totals": {}}
+
+    def combine(context: TaskContext, payload: JsonValue) -> JsonValue:
+        seen.append("combine")
+        return {"totals": {}}
+
+    handlers = StagedHandlers(part=part, combine=combine)
+    slowed = staged_slowed(handlers, 0.05, benchmarks.worker.StopFlag())
+    context = TaskContext(
+        uuid.uuid4(), uuid.uuid4(), 1, "supplier_totals", CancellationSignal(threading.Event())
+    )
+    began = time.monotonic()
+    slowed.part(context, {"offset": 0, "items": [{}, {}], "params": None})
+    part_seconds = time.monotonic() - began
+    began = time.monotonic()
+    slowed.combine(context, {"inputs": ["a", "b", "c"], "params": None})
+    combine_seconds = time.monotonic() - began
+    assert seen == ["part", "combine"]
+    assert part_seconds >= 0.1
+    assert combine_seconds >= 0.15
+
+
+def _staged_drill(*, kill: bool, baseline: str | None = None, seed: int = 3) -> StagedDrill:
+    return StagedDrill((4, 2, 1), "oracle", seed=seed, kill=kill, baseline=baseline)
+
+
+def test_d5_chooses_a_victim_of_the_point_s_stage_seeded() -> None:
+    owners: list[tuple[Any, ...]] = [
+        (uuid.uuid4(), f"w-{index}", 0 if index < 4 else 1, f"k{index}") for index in range(7)
+    ]
+    first = _staged_drill(kill=True)._choose(D5_PARTS)(list(owners))
+    again = _staged_drill(kill=True)._choose(D5_PARTS)(list(owners))
+    other = _staged_drill(kill=True, seed=4)._choose(D5_PARTS)(list(owners))
+    assert first == again
+    assert {row[2] for row in first} == {0}
+    assert sorted(first) == sorted(owners[:4])
+    assert sorted(other) == sorted(first)
+    combine = _staged_drill(kill=True)._choose(D5_COMBINE)(list(owners))
+    assert sorted(combine) == sorted(owners[4:])
+
+
+_DONE_ROWS = [StageRow(0, 4, 4, 4, False), StageRow(1, 2, 2, 2, True), StageRow(2, 1, 1, 1, True)]
+
+
+def _canned(monkeypatch: pytest.MonkeyPatch, answer: str | None, lost: int = 0) -> None:
+    monkeypatch.setattr(benchmarks.drills, "stage_rows", lambda conn, job: _DONE_ROWS)
+    monkeypatch.setattr(benchmarks.drills, "top_result_text", lambda conn, job: answer)
+    monkeypatch.setattr(benchmarks.drills, "lost_tasks", lambda conn, job: lost)
+
+
+def test_d5_s_uninterrupted_run_keeps_its_answer_as_the_baseline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _canned(monkeypatch, "the text")
+    drill = _staged_drill(kill=False)
+    checks = drill.checks(cast(Any, None), uuid.uuid4(), cast(DrillFleet, None))
+    assert [c["name"] for c in checks] == [
+        "stages",
+        "stage_counts",
+        "stages_released",
+        "no_lost_tasks",
+        "answer_stored",
+    ]
+    assert all(c["passed"] for c in checks)
+    assert drill.answer == "the text"
+
+
+@pytest.mark.parametrize(
+    ("answer", "lost", "failing"),
+    [
+        ("the text", 0, []),
+        ("the texT", 0, ["answer"]),
+        ("the text", 1, ["no_lost_tasks"]),
+    ],
+)
+def test_d5_s_killed_run_gates_on_the_baseline_and_the_counters(
+    monkeypatch: pytest.MonkeyPatch, answer: str, lost: int, failing: list[str]
+) -> None:
+    _canned(monkeypatch, answer, lost)
+    drill = _staged_drill(kill=True, baseline="the text")
+    drill.injected = True
+    monkeypatch.setattr(
+        StagedDrill,
+        "_victims",
+        lambda self, conn: [{"state": "revoked", "revoked_reason": "lease_expired"}] * 2,
+    )
+    checks = drill.checks(cast(Any, None), uuid.uuid4(), cast(DrillFleet, None))
+    assert [c["name"] for c in checks] == [
+        "injected",
+        "victims_revoked_lease_expired",
+        "stages",
+        "stage_counts",
+        "stages_released",
+        "no_lost_tasks",
+        "answer",
+    ]
+    assert [c["name"] for c in checks if not c["passed"]] == failing
+
+
+def test_d5_s_answer_gate_never_falls_back_to_the_oracle(monkeypatch: pytest.MonkeyPatch) -> None:
+    _canned(monkeypatch, "oracle")
+    drill = _staged_drill(kill=True, baseline="the stored text")
+    drill.injected = True
+    monkeypatch.setattr(StagedDrill, "_victims", lambda self, conn: [])
+    checks = {c["name"]: c for c in drill.checks(cast(Any, None), uuid.uuid4(), None)}  # type: ignore[arg-type]
+    assert checks["answer"]["passed"] is False
+    assert checks["answer"]["detail"]["oracle_agrees"] is True
+    assert checks["victims_revoked_lease_expired"]["passed"] is False
+
+
+def test_only_d5_runs_the_staged_profile() -> None:
+    workload = staged_workload(generate_documents(20, 7), 10)
+    cell = Cell(Profile.STAGED, 20, 10, 1)
+    with pytest.raises(ValueError, match="only with d5"):
+        benchmarks.drills._refuse_drill(cell, KillDrill(1), workload, None, DOUBLE, None, "PT0.1S")
+    with pytest.raises(ValueError, match="only with d5"):
+        benchmarks.drills._refuse_drill(
+            Cell(Profile.INVOICE, 20, 10, 1),
+            _staged_drill(kill=True),
+            workload,
+            None,
+            DOUBLE,
+            None,
+            "PT0.1S",
+        )
+    benchmarks.drills._refuse_drill(
+        cell, _staged_drill(kill=True), workload, ["true"], DOUBLE, None, "PT0.1S"
+    )
+
+
+def test_d5_s_flags_belong_to_d5(named: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+    assert benchmarks.drills.main(["d1", "--seed", "5"]) == 1
+    assert "--seed and --delay apply only to d5" in capsys.readouterr().err
+    assert benchmarks.drills.main(["d5", "--seed", "5", "--delay", "0.01"]) == 0
+    assert named == ["d5"]
+
+
+def test_d5_s_worker_is_the_bench_worker_for_supplier_totals() -> None:
+    assert staged_worker_command(0.05)[-4:] == [
+        "--workload",
+        "supplier_totals",
+        "--invoice-delay",
+        "0.05",
+    ]
+    assert "d5" in benchmarks.drills.DRILLS
+
+
+# --- staged-figures: the parts the database is not needed for --------------------------------
+
+
+def test_lock_retries_count_only_lock_timeouts_and_zero_is_zero(tmp_path: Path) -> None:
+    assert benchmarks.run.lock_retries(tmp_path) == 0
+    (tmp_path / "worker-1.log").write_text(
+        '{"event": "completion_retry", "message": "completion_retry: LockNotAvailable"}\n'
+        '{"event": "completion_retry", "message": "completion_retry: QueryCanceled"}\n'
+        '{"event": "task_succeeded"}\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "worker-2.log").write_text(
+        '{"event": "completion_retry", "message": "completion_retry: LockNotAvailable"}\n',
+        encoding="utf-8",
+    )
+    assert benchmarks.run.lock_retries(tmp_path) == 2
+
+
+def test_the_throughput_items_are_valid_supplier_totals_items() -> None:
+    items = benchmarks.run.throughput_items(120)
+    assert len(items) == 120
+    totals = part_totals({"offset": 0, "items": items, "params": None})
+    assert isinstance(totals, dict)
+    assert len(cast(dict[str, Any], totals["totals"])) == benchmarks.run.THROUGHPUT_SUPPLIERS
+
+
+def test_a_widest_barrier_plan_is_one_the_planner_accepts() -> None:
+    plan = benchmarks.run._parts_plan(
+        benchmarks.run.BARRIER_FAN_IN * max(benchmarks.run.BARRIER_WIDTHS),
+        benchmarks.run.BARRIER_FAN_IN,
+    )
+    assert sum(1 for spec in plan if spec.stage == 1) == MAX_STAGE_WIDTH
+    plan = benchmarks.run._parts_plan(
+        max(benchmarks.run.STAGED_PARTS), benchmarks.run.STAGED_FAN_IN
+    )
+    assert sum(1 for spec in plan if spec.stage == 1) == MAX_STAGE_WIDTH
+
+
+def _figures(dirty: bool) -> dict[str, Any]:
+    return {
+        "format": 1,
+        "kind": benchmarks.run.STAGED_FIGURES_KIND,
+        "recorded_at": "20261216T120000Z",
+        "environment": {"git_sha": "abcdef1234", "git_dirty": dirty, "postgres": {}},
+        "throughput": [{"job": "plain", "lock_timeout_retries": 0}],
+    }
+
+
+def test_staged_figures_from_a_dirty_tree_are_refused_unless_allowed(tmp_path: Path) -> None:
+    with pytest.raises(DirtyTreeError):
+        benchmarks.run.write_staged_figures(_figures(True), tmp_path)
+    path = benchmarks.run.write_staged_figures(_figures(True), tmp_path, allow_dirty=True)
+    assert path.name == "20261216T120000Z-abcdef1-staged-figures.json"
+    assert json.loads(path.read_text(encoding="utf-8"))["environment"]["dirty_allowed"] is True
+    with pytest.raises(FileExistsError):
+        benchmarks.run.write_staged_figures(_figures(False), tmp_path)
+
+
+def test_staged_figures_is_its_own_command(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def dirty(allow: bool) -> None:
+        raise DirtyTreeError("refusing: dirty")
+
+    monkeypatch.setattr(benchmarks.run, "refuse_dirty", dirty)
+    assert benchmarks.run.main(["staged-figures", "barrier"]) == 1
+    assert "refused: refusing: dirty" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        benchmarks.run.main(["staged-figures", "everything"])
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

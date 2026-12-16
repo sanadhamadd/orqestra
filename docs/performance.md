@@ -286,6 +286,10 @@ Commit `eac0c04164ea` · machine: macOS-26.4-arm64-arm-64bit, 8 CPUs · server: 
 | waiting | 50000 | 25000 | 200 | 6.076 | 7.781 | 11.999 | 3.922 | Limit > LockRows > Nested Loop > Index Scan on tasks > Materialize > Seq Scan on jobs | yes |
 | waiting | 100000 | 50000 | 200 | 10.420 | 13.590 | 20.903 | 9.554 | Limit > LockRows > Nested Loop > Index Scan on tasks > Materialize > Seq Scan on jobs | yes |
 
+## Staged jobs
+
+_No results._
+
 ## Failure drills (never in the performance tables)
 
 ### Drills

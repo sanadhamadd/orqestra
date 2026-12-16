@@ -27,6 +27,10 @@ drill     injection, once the succeeded tasks reach 30 %
 ``d4``    two jobs on workers with ``benchmarks.faults``: a payload job with one
           extra non-batch task, and a retry job with an always-failing and a
           fail-once provider answer
+``d5``    a staged ``supplier_totals`` job: SIGKILL one worker running a part
+          (stage 0 at 30 %), then one running a combine step of a released
+          stage, each chosen at random among the running attempts (``--seed``);
+          the answer must equal an uninterrupted run's byte for byte (R7)
 ========  =========================================================================
 
 The job is submitted before any worker starts, and the harness polls every
@@ -81,12 +85,13 @@ import itertools
 import json
 import math
 import os
+import random
 import signal
 import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from functools import partial
@@ -106,9 +111,10 @@ from benchmarks.database import (
     run_schema_name,
     schema_url,
 )
-from benchmarks.documents import Document
+from benchmarks.documents import Document, generate_documents
 from benchmarks.faults import Fault, create_fault_table, poison_total
 from benchmarks.generate import (
+    DEFAULT_SEED,
     POISON_KEY_PREFIX,
     Expected,
     Kind,
@@ -147,6 +153,7 @@ from benchmarks.run import (
     Cell,
     Fleet,
     Profile,
+    StagedForm,
     WorkerHandle,
     add_common_arguments,
     add_provider_arguments,
@@ -160,6 +167,7 @@ from benchmarks.run import (
     refuse_dirty,
     run_gate,
     submit,
+    submit_staged,
     usage_figures,
     worker_command,
 )
@@ -411,7 +419,8 @@ def _wait_stopped(handles: Sequence[WorkerHandle], deadline: float) -> set[int] 
 
 
 _RUNNING_ATTEMPTS = (
-    "SELECT a.id, a.worker_id FROM attempts a JOIN tasks t ON t.id = a.task_id "
+    "SELECT a.id, a.worker_id, t.stage, t.task_key FROM attempts a "
+    "JOIN tasks t ON t.id = a.task_id "
     "WHERE t.job_id = %s AND a.state = 'running' ORDER BY a.started_at, a.id"
 )
 
@@ -420,6 +429,13 @@ _RUNNING_ATTEMPTS = (
 class Victim:
     pid: int
     attempt_id: uuid.UUID
+    stage: int | None = None
+    task_key: str = ""
+
+
+# Reorders or filters the running attempts ``freeze_victims`` reads (attempt id, worker
+# id, stage, task key), oldest first, before the victims are taken from the front.
+type Choose = Callable[[list[tuple[Any, ...]]], list[tuple[Any, ...]]]
 
 
 # A backend waiting on its stopped client does not count (DEC-076). Every worker
@@ -468,7 +484,12 @@ def _await_quiet(poll: Poll, deadline: float) -> list[str]:
 
 
 def freeze_victims(
-    poll: Poll, count: int, taken: set[int], *, freezes: Freezes | None = None
+    poll: Poll,
+    count: int,
+    taken: set[int],
+    *,
+    freezes: Freezes | None = None,
+    choose: Choose | None = None,
 ) -> list[Victim]:
     """Stop up to ``count`` workers, each owning an attempt still running once it is stopped.
 
@@ -484,7 +505,8 @@ def freeze_victims(
     a freeze is logged and the next one waits until the workers have run at least
     as long as they were stopped (``FREEZE_REST`` at least): they are never stopped
     more than half the time, and a call whose answer arrived while it was stopped
-    is read before the next freeze.
+    is read before the next freeze. Without ``choose`` the oldest running attempts are
+    taken (d1); d5 passes one that keeps a stage's attempts and shuffles them, seeded.
     """
     if freezes is not None and time.monotonic() < freezes.not_before:
         return []
@@ -504,15 +526,15 @@ def freeze_victims(
         entry["waits"] = _await_quiet(poll, deadline)
         if entry["waits"]:
             return []  # tried again on a later poll
-        owners = poll.conn.execute(_RUNNING_ATTEMPTS, (poll.job_id,)).fetchall()
+        owners = [tuple(row) for row in poll.conn.execute(_RUNNING_ATTEMPTS, (poll.job_id,))]
         if time.monotonic() >= deadline:
             return []  # tried again on a later poll
         entry["quiet"] = True
-        for attempt_id, worker_id in owners:
+        for attempt_id, worker_id, *task in owners if choose is None else choose(owners):
             pid = worker_pid(worker_id)
             chosen = {victim.pid for victim in victims}
             if pid in stopped and pid not in chosen and len(victims) < count:
-                victims.append(Victim(pid, attempt_id))
+                victims.append(Victim(pid, attempt_id, *task))
     except BaseException:
         victims = []
         raise
@@ -1234,6 +1256,20 @@ class DrillWorkload:
     status: JobStatus = JobStatus.SUCCEEDED
     failed: tuple[str, ...] = ()
     documents: list[Document] | None = None
+    staged: StagedForm | None = None  # d5: submitted in the stages form; ``tasks`` is empty
+
+    @property
+    def widths(self) -> tuple[int, ...]:
+        """A staged workload's planned task count of every stage, stage 0 first."""
+        if self.staged is None:
+            msg = "only a staged workload has stages"
+            raise ValueError(msg)
+        parts = math.ceil(len(self.staged.items) / self.staged.batch_size)
+        return planned_widths(parts, self.staged.fan_in)
+
+    @property
+    def task_count(self) -> int:
+        return len(self.tasks) if self.staged is None else sum(self.widths)
 
     @property
     def oracle(self) -> Expected:
@@ -1245,6 +1281,8 @@ class DrillWorkload:
 
     @property
     def items(self) -> int:
+        if self.staged is not None:
+            return len(self.staged.items)
         return len(self.documents) if self.documents is not None else self.oracle.invoices
 
 
@@ -1427,8 +1465,12 @@ def _refuse_drill(
 ) -> None:
     """Raise ``ValueError`` if ``run_drill`` cannot run ``drill`` on ``cell`` as given."""
     extracting = cell.profile is Profile.EXTRACT
-    if cell.profile not in {Profile.INVOICE, Profile.EXTRACT}:
-        msg = "drills run the invoice or the extract profile"
+    staged = cell.profile is Profile.STAGED
+    if cell.profile not in {Profile.INVOICE, Profile.EXTRACT, Profile.STAGED}:
+        msg = "drills run the invoice, the extract or the supplier_totals profile"
+        raise ValueError(msg)
+    if staged != (drill.name == "d5") or staged != (workload.staged is not None):
+        msg = "the supplier_totals profile runs only with d5 and a staged workload"
         raise ValueError(msg)
     if extracting and (
         drill.name != "d1"
@@ -1438,7 +1480,7 @@ def _refuse_drill(
     ):
         msg = "the extract workload runs only with d1, on --provider openrouter, with prices"
         raise ValueError(msg)
-    if provider.openrouter and (drill.name != "d1" or command is not None):
+    if provider.openrouter and (drill.name != "d1" or command is not None or staged):
         msg = "--provider openrouter runs only with d1"
         raise ValueError(msg)
     refusal = provider_refusal(
@@ -1542,7 +1584,10 @@ def _run_drill_fleet(
     try:
         record_environment = environment(harness.conn, note=note)
         # Submitted before any worker starts, so polling begins before the job does.
-        job_id, submission = submit(url, KIND_OF[cell.profile], workload.tasks, raw_dir)
+        if workload.staged is not None:
+            job_id, submission = submit_staged(url, workload.staged, raw_dir)
+        else:
+            job_id, submission = submit(url, KIND_OF[cell.profile], workload.tasks, raw_dir)
         for _ in range(cell.workers):
             fleet.start()
         sysload.start()
@@ -1594,7 +1639,7 @@ def _drill_wait(
         counts = harness.progress(job_id).task_counts
         if wait_over(counts, drill):
             return True
-        poll = Poll(harness, job_id, fleet, len(workload.tasks), counts[TaskState.SUCCEEDED], quiet)
+        poll = Poll(harness, job_id, fleet, workload.task_count, counts[TaskState.SUCCEEDED], quiet)
         drill.step(poll)
         _supervise(fleet, seen, due, exits)
         time.sleep(POLL if drill.injected else INJECTION_POLL)
@@ -1642,7 +1687,7 @@ def _drill_outcome(
     gate += drill.checks(conn, job_id, fleet)
     figures = metrics.timing_figures(metrics.read_stored_times(conn, job_id))
     failures = failure_figures(conn, job_id, codes)
-    usage = None if extracting else usage_figures(conn, job_id, DEFAULT_CAP)
+    usage = usage_figures(conn, job_id, DEFAULT_CAP) if cell.profile is Profile.INVOICE else None
     extraction: dict[str, Any] | None = None
     if extracting:
         assert workload.documents is not None
@@ -1704,7 +1749,7 @@ def _drill_record(
         "timing": {
             **figures["timing"],
             "submission": run.submission,
-            "tasks": len(workload.tasks),
+            "tasks": workload.task_count,
             "items": workload.items,
             "stop_after_s": stop_after,
         },
@@ -1894,7 +1939,196 @@ def result_equality_check(name: str, got: str | None, expected: str) -> Check:
     )
 
 
-DRILLS = ("d1", "d2", "d3a", "d3b", "d4")
+class StagedDrill(KillDrill):
+    """D5: a staged ``supplier_totals`` job, killed during a part and during a combine step.
+
+    With ``kill`` false it is the uninterrupted run: no injection, and its stored answer
+    (``answer``) becomes the killed run's ``baseline``. Each victim is chosen at random,
+    with ``random.Random(seed)``, among the attempts running at that stage (stage 0, then
+    a stage above it), and recorded with its stage and task key. The kind makes no
+    provider call, so d1's usage-closure and ledger checks do not apply; the victims'
+    revocation, the counters, the lost tasks and the answer do.
+    """
+
+    name = "d5"
+
+    def __init__(
+        self, widths: Sequence[int], oracle: str, *, seed: int, kill: bool, baseline: str | None
+    ) -> None:
+        super().__init__(1)
+        self.widths = tuple(widths)
+        self.oracle = oracle
+        self.seed = seed
+        self.kill = kill
+        self.baseline = baseline
+        self.random = random.Random(seed)
+        self.done: set[str] = set()
+        self.answer: str | None = None
+
+    def _choose(self, point: str) -> Choose:
+        def choose(owners: list[tuple[Any, ...]]) -> list[tuple[Any, ...]]:
+            wanted = [row for row in owners if (row[2] == 0) == (point == D5_PARTS)]
+            self.random.shuffle(wanted)
+            return wanted
+
+        return choose
+
+    def step(self, poll: Poll) -> None:
+        if not self.kill or self.injected:
+            return
+        point = d5_injection_due(stage_rows(poll.conn, poll.job_id), frozenset(self.done))
+        if point is None:
+            return
+        taken = {entry["pid"] for entry in self.injections}
+        for victim in freeze_victims(
+            poll, 1, taken, freezes=self.freezes, choose=self._choose(point)
+        ):
+            os.kill(victim.pid, signal.SIGKILL)
+            self.killed.add(victim.pid)
+            handle = poll.fleet.handle(victim.pid)
+            assert handle is not None
+            deadline = time.monotonic() + STOP_BOUND
+            while handle.running() and time.monotonic() < deadline:  # reaped: no write follows
+                time.sleep(0.01)
+            self.injections.append(
+                {
+                    "pid": victim.pid,
+                    "attempt_id": str(victim.attempt_id),
+                    "killed_at": _iso(poll.harness.clock()),
+                    "ledger_rows_at_kill": 0,
+                    "point": point,
+                    "stage": victim.stage,
+                    "task_key": victim.task_key,
+                }
+            )
+            self.done.add(point)
+        self.injected = self.done == {D5_PARTS, D5_COMBINE}
+
+    def checks(self, conn: Conn, job_id: uuid.UUID, fleet: DrillFleet) -> list[Check]:
+        self.answer = top_result_text(conn, job_id)
+        lost = lost_tasks(conn, job_id)
+        counters = stage_count_checks(stage_rows(conn, job_id), self.widths)
+        if not self.kill:
+            return [
+                *counters,
+                _check("no_lost_tasks", lost == 0, {"lost_tasks": lost}),
+                _check("answer_stored", self.answer is not None),
+            ]
+        revoked = [(v["state"], v["revoked_reason"]) for v in self._victims(conn)]
+        return [
+            *Drill.checks(self, conn, job_id, fleet),
+            _check(
+                "victims_revoked_lease_expired",
+                bool(revoked) and all(pair == ("revoked", "lease_expired") for pair in revoked),
+                {"victims": revoked},
+            ),
+            *counters,
+            _check("no_lost_tasks", lost == 0, {"lost_tasks": lost}),
+            d5_answer_check(self.answer, self.baseline, self.oracle),
+        ]
+
+    def measured(self, conn: Conn, job_id: uuid.UUID, fleet: DrillFleet) -> dict[str, Any]:
+        rows = stage_rows(conn, job_id)
+        answer = top_result_text(conn, job_id)
+        figures: dict[str, Any] = {
+            "seed": self.seed,
+            "uninterrupted": not self.kill,
+            "stages": [asdict(row) for row in rows],
+            "answer_bytes": None if answer is None else len(answer.encode()),
+            "oracle_agrees": answer == self.oracle,
+            "lost_tasks": lost_tasks(conn, job_id),
+        }
+        if not self.kill:
+            return figures
+        killed = super().measured(conn, job_id, fleet)
+        points = {entry["attempt_id"]: entry for entry in self.injections}
+        for victim in killed["victims"]:
+            entry = points[victim["attempt_id"]]
+            victim.update(point=entry["point"], stage=entry["stage"], task_key=entry["task_key"])
+        figures.update(
+            {
+                key: killed[key]
+                for key in (
+                    "victims",
+                    "revocation_after_lease_s",
+                    "recovery_delay_s",
+                    "recovery_delay_formula",
+                    "recovery_from_kill_s",
+                    "recovery_from_kill_formula",
+                )
+            }
+        )
+        return figures
+
+
+D5_FAN_IN = 4
+D5_DELAY = 0.05  # seconds per item of a part and per input of a combine step, killed run only
+# Far above any answer of this workload: d5 is about recovery, not the result bound (N1).
+D5_MAX_RESULT_BYTES = 1_000_000
+
+
+def staged_workload(
+    documents: Sequence[Document], batch_size: int, fan_in: int = D5_FAN_IN
+) -> DrillWorkload:
+    """d5's staged supplier totals job over ``documents``."""
+    form = StagedForm(staged_items(documents), batch_size, fan_in, D5_MAX_RESULT_BYTES)
+    return DrillWorkload([], None, staged=form)
+
+
+def staged_worker_command(delay: float) -> list[str]:
+    """A d5 worker: ``benchmarks.worker`` serving only ``supplier_totals``, slowed by
+    ``delay`` seconds per item and per input (0: not slowed)."""
+    return [
+        sys.executable,
+        "-m",
+        "benchmarks.worker",
+        "--workload",
+        "supplier_totals",
+        "--invoice-delay",
+        f"{delay:g}",
+    ]
+
+
+def run_d5(
+    baseline_url: str,
+    url: str,
+    cell: Cell,
+    workload: DrillWorkload,
+    *,
+    seed: int,
+    delay: float = D5_DELAY,
+    worker_settings: Mapping[str, str] = BENCH_WORKER_SETTINGS,
+    raw_dir: Path,
+    stop_after: float,
+    run_id: str | None = None,
+    note: str = "",
+) -> list[dict[str, Any]]:
+    """d5's two records: the uninterrupted run on ``baseline_url``, then the killed run on
+    ``url``, whose answer is gated on the first's stored text. The two may be one schema."""
+    oracle = expected_staged_text(workload.staged.items if workload.staged else [])
+    records = []
+    baseline: str | None = None
+    for kill, delayed in ((False, 0.0), (True, delay)):
+        drill = StagedDrill(workload.widths, oracle, seed=seed, kill=kill, baseline=baseline)
+        records.append(
+            run_drill(
+                url if kill else baseline_url,
+                cell,
+                drill,
+                workload,
+                command=staged_worker_command(delayed),
+                worker_settings=worker_settings,
+                raw_dir=raw_dir / ("killed" if kill else "uninterrupted"),
+                stop_after=stop_after,
+                run_id=run_id,
+                note=note,
+            )
+        )
+        baseline = drill.answer
+    return records
+
+
+DRILLS = ("d1", "d2", "d3a", "d3b", "d4", "d5")
 
 
 def _jobs(
@@ -1938,6 +2172,8 @@ MIX_WORKLOAD = "mix"
 def drill_cell(args: argparse.Namespace) -> Cell:
     """The drill's cell: the invoice mix, or the extraction workload for ``d1 --workload
     extract``."""
+    if getattr(args, "drill", None) == "d5":
+        return Cell(Profile.STAGED, args.invoices, args.batch, args.workers, seed=args.seed)
     profile = Profile.EXTRACT if args.workload == EXTRACT_WORKLOAD else Profile.INVOICE
     return Cell(profile, args.invoices, args.batch, args.workers)
 
@@ -1959,6 +2195,8 @@ def run_named(name: str, args: argparse.Namespace, url: str) -> list[tuple[dict[
     if name == "d3b":
         with connect_verified(url) as admin:
             check_restart_target(admin)
+    if name == "d5":
+        return _run_d5_named(args, url, run_id, cell)
     for number in range(2 if name == "d4" else 1):
         schema = run_schema_name(run_id, f"{name.replace('-', '')}j{number}")
         with connect_verified(url) as admin:
@@ -1995,6 +2233,42 @@ def run_named(name: str, args: argparse.Namespace, url: str) -> list[tuple[dict[
     return written
 
 
+def _run_d5_named(
+    args: argparse.Namespace, url: str, run_id: str, cell: Cell
+) -> list[tuple[dict[str, Any], Path]]:
+    """d5 in two fresh run schemas: the uninterrupted run's, then the killed run's."""
+    schemas = [run_schema_name(run_id, f"d5j{number}") for number in range(2)]
+    targets = []
+    try:
+        for schema in schemas:
+            with connect_verified(url) as admin:
+                create_run_schema(admin, schema)
+                targets.append(schema_url(admin, url, schema))
+            migrate(targets[-1])
+        workload = staged_workload(generate_documents(cell.size, cell.seed), args.batch)
+        records = run_d5(
+            targets[0],
+            targets[1],
+            cell,
+            workload,
+            seed=args.seed,
+            delay=args.delay,
+            raw_dir=RAW_DIR / run_id / "d5",
+            stop_after=args.stop_after,
+            run_id=run_id,
+            note=args.note,
+        )
+        return [
+            (record, write_result(record, args.out_dir, allow_dirty=args.allow_dirty))
+            for record in records
+        ]
+    finally:
+        if not args.keep_schema:
+            for schema in schemas:
+                with connect_verified(url) as admin:
+                    drop_run_schema(admin, schema)
+
+
 def drill_worker_settings(choice: ProviderChoice) -> Mapping[str, str]:
     """The settings a drill's workers start from: the double's ``BENCH_WORKER_SETTINGS``,
     or for OpenRouter (live or dry run) ``LIVE_WORKER_SETTINGS``, as every OpenRouter cell
@@ -2018,6 +2292,9 @@ def drill_provider_refusal(args: argparse.Namespace, environ: Mapping[str, str])
     choice = choice_of(args)
     if choice.openrouter and args.drill != "d1":
         return "--provider openrouter runs only with d1"
+    d5_flags = (getattr(args, "seed", DEFAULT_SEED), getattr(args, "delay", D5_DELAY))
+    if args.drill != "d5" and d5_flags != (DEFAULT_SEED, D5_DELAY):
+        return "--seed and --delay apply only to d5"
     if args.workload == EXTRACT_WORKLOAD and args.drill != "d1":
         return "--workload extract runs only with d1"
     try:
@@ -2062,6 +2339,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="d1: the invoice mix (default) or the extraction workload (needs openrouter)",
     )
     parser.add_argument("--stop-after", type=float, default=1800.0, help="a bound, in seconds")
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=DEFAULT_SEED,
+        help="d5: the documents' seed and the victims' choice",
+    )
+    parser.add_argument(
+        "--delay",
+        type=float,
+        default=D5_DELAY,
+        help="d5: seconds per item of a part and per input of a combine step (killed run)",
+    )
     parser.add_argument(
         "--allow-db-restart",
         action="store_true",
