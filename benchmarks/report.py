@@ -76,6 +76,7 @@ from typing import Any
 
 from benchmarks import claims, metrics
 from benchmarks.result import RESULTS_DIR, ROOT, Status, WaitEnded, validate_result
+from benchmarks.run import STAGED_DIR, validate_staged_figures
 
 BEGIN = "<!-- BEGIN GENERATED: python -m benchmarks.report -->"
 END = "<!-- END GENERATED -->"
@@ -562,6 +563,192 @@ def drill_sections(loaded: Sequence[Loaded]) -> list[str]:
     return lines
 
 
+# --- staged jobs (P1-7): the tables the measurements fill ------------------------------------
+
+STAGED_JOBS = ("plain", "staged", "staged, snapshot held")
+"""The jobs measured at each size, in table order: a plain job of the same size, a
+staged job, and a staged job with a REPEATABLE READ snapshot held open across a stage."""
+
+
+@dataclass(frozen=True, slots=True)
+class StagedThroughput:
+    """One size and job's repetitions: completions per second, lock-timeout retries and
+    each run's median attempt time (``finished_at - started_at``), in ms."""
+
+    parts: int
+    job: str
+    completions_per_s: Sequence[float | None]
+    lock_timeout_retries: Sequence[int | None]
+    attempt_ms: Sequence[float | None] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class BarrierTiming:
+    """One stage width's repetitions of a release and of a full cascade, in seconds.
+
+    ``job_tasks`` is the job's whole task count, parts included: a release or a
+    cascade finds blocked tasks through ``(job_id, task_key)``, so it reads every task
+    of the job, and its cost follows the job's size as well as the stage's width.
+    """
+
+    width: int
+    job_tasks: int
+    release_s: Sequence[float | None]
+    cascade_s: Sequence[float | None]
+
+
+def _job_order(job: str) -> tuple[int, str]:
+    return (STAGED_JOBS.index(job), "") if job in STAGED_JOBS else (len(STAGED_JOBS), job)
+
+
+def _milliseconds(values: Sequence[float | None]) -> list[float | None]:
+    return [None if value is None else value * 1000 for value in values]
+
+
+def staged_throughput_table(figures: Sequence[StagedThroughput]) -> list[str]:
+    """Completions per second and lock-timeout retries by size, plain beside staged (R12, N2).
+
+    Each cell is ``median [min, max]`` over the repetitions; ``—`` where none was measured.
+    """
+    if not figures:
+        return [NO_RESULTS]
+    rows = [
+        [
+            f"{figure.parts:,}",
+            figure.job,
+            summary(figure.completions_per_s, 1),
+            summary([None if r is None else float(r) for r in figure.lock_timeout_retries], 0),
+            summary(figure.attempt_ms, 1),
+            len(figure.completions_per_s),
+        ]
+        for figure in sorted(figures, key=lambda f: (f.parts, _job_order(f.job)))
+    ]
+    header = ["Parts", "Job", "Completions/s", "Lock-timeout retries", "Attempt (ms)", "Runs"]
+    return _table(header, rows)
+
+
+def barrier_timing_table(timings: Sequence[BarrierTiming]) -> list[str]:
+    """The time of one release and of one full cascade by stage width and job size, in ms (R16)."""
+    if not timings:
+        return [NO_RESULTS]
+    rows = [
+        [
+            f"{timing.width:,}",
+            f"{timing.job_tasks:,}",
+            summary(_milliseconds(timing.release_s), 1),
+            summary(_milliseconds(timing.cascade_s), 1),
+            max(len(timing.release_s), len(timing.cascade_s)),
+        ]
+        for timing in sorted(timings, key=lambda t: (t.width, t.job_tasks))
+    ]
+    header = ["Stage width", "Job tasks", "Release (ms)", "Cascade (ms)", "Runs"]
+    return _table(header, rows)
+
+
+STAGED_JOB_LABELS = {
+    "plain": "plain",
+    "staged": "staged",
+    "staged+snapshot": "staged, snapshot held",
+}
+
+
+def _staged_throughput(records: Sequence[Mapping[str, Any]]) -> list[StagedThroughput]:
+    runs: dict[tuple[int, str], list[Mapping[str, Any]]] = defaultdict(list)
+    for record in records:
+        for run in record.get("throughput", []):
+            runs[(int(run["parts"]), STAGED_JOB_LABELS[str(run["job"])])].append(run)
+    return [
+        StagedThroughput(
+            parts,
+            job,
+            [r["completions_per_s"] for r in group],
+            [r["lock_timeout_retries"] for r in group],
+            [None if r["attempt_ms"] is None else r["attempt_ms"]["p50"] for r in group],
+        )
+        for (parts, job), group in runs.items()
+    ]
+
+
+def _barrier_timings(records: Sequence[Mapping[str, Any]]) -> list[BarrierTiming]:
+    runs: dict[tuple[int, int], list[Mapping[str, Any]]] = defaultdict(list)
+    for record in records:
+        for run in record.get("barrier", []):
+            runs[(int(run["width"]), int(run["job_tasks"]))].append(run)
+    return [
+        BarrierTiming(
+            width, tasks, [r["release_s"] for r in group], [r["cascade_s"] for r in group]
+        )
+        for (width, tasks), group in runs.items()
+    ]
+
+
+def blocked_lookup_table(records: Sequence[Mapping[str, Any]]) -> list[str]:
+    """The time to find a stage's blocked tasks by job size, and the plan's nodes (N8)."""
+    runs = [run for record in records for run in record.get("lookup", [])]
+    if not runs:
+        return [NO_RESULTS]
+    rows = [
+        [
+            f"{run['parts']:,}",
+            f"{run['job_tasks']:,}",
+            f"{run['blocked']:,}",
+            summary(_milliseconds(run["seconds"]), 2),
+            " → ".join(run["plan_nodes"]),
+            run["shared_buffers"],
+        ]
+        for run in sorted(runs, key=lambda r: int(r["parts"]))
+    ]
+    header = ["Parts", "Job tasks", "Blocked found", "Lookup (ms)", "Plan", "Buffers"]
+    return _table(header, rows)
+
+
+def input_load_table(records: Sequence[Mapping[str, Any]]) -> list[str]:
+    """The time to load one combine task's inputs against their total bytes."""
+    runs = [run for record in records for run in record.get("inputs", [])]
+    if not runs:
+        return [NO_RESULTS]
+    rows = [
+        [run["inputs"], f"{run['input_bytes']:,}", summary(_milliseconds(run["seconds"]), 2)]
+        for run in sorted(runs, key=lambda r: int(r["input_bytes"]))
+    ]
+    return _table(["Inputs", "Input bytes", "Load (ms)"], rows)
+
+
+def staged_sections(loaded: Sequence[Loaded]) -> list[str]:
+    """The staged-job tables (P1-7), one group per commit and machine."""
+    groups: dict[tuple[str, str, str, str], list[Loaded]] = defaultdict(list)
+    for item in loaded:
+        groups[cell_environment(item.record)].append(item)
+    lines: list[str] = []
+    for key in sorted(groups):
+        records = [item.record for item in groups[key]]
+        lines += [
+            "### Staged jobs",
+            "",
+            _environment_line(*key),
+            "",
+            "Files: " + _files(item.name for item in groups[key]),
+            "",
+            "#### Throughput, plain and staged (R12, N2)",
+            "",
+            *staged_throughput_table(_staged_throughput(records)),
+            "",
+            "#### One release and one cascade (R16)",
+            "",
+            *barrier_timing_table(_barrier_timings(records)),
+            "",
+            "#### Finding a stage's blocked tasks (N8)",
+            "",
+            *blocked_lookup_table(records),
+            "",
+            "#### Loading a combine task's inputs",
+            "",
+            *input_load_table(records),
+            "",
+        ]
+    return lines
+
+
 REAL_NOTE = (
     "Each row is one result file, shown as written: nothing is pooled across files or "
     "recomputed. A dry run answered every call with canned responses and says nothing about a "
@@ -720,6 +907,7 @@ def render(root: Path = RESULTS_DIR) -> str:
     loaded_cells = _load(root, None, _validate_cell)
     claim_results = _load(root, CLAIMS_DIR, claims.validate_result)
     loaded_drills = _load(root, DRILLS_DIR, _validate_drill)
+    staged = _load(root, STAGED_DIR, validate_staged_figures)
     cells = [i for i in loaded_cells if double_record(i.record)]
     drills = [i for i in loaded_drills if double_record(i.record)]
     real = [
@@ -766,6 +954,11 @@ def render(root: Path = RESULTS_DIR) -> str:
         lines += [NO_RESULTS, ""]
     lines += ["## Claim cost against queue depth", ""]
     lines += claims_sections(clean_claims) or [NO_RESULTS, ""]
+    lines += ["## Staged jobs", ""]
+    lines += staged_sections([i for i in staged if not i.record["environment"]["git_dirty"]]) or [
+        NO_RESULTS,
+        "",
+    ]
     lines += ["## Failure drills (never in the performance tables)", ""]
     lines += drill_sections(drills) or [NO_RESULTS, ""]
     lines += real_provider_sections(real)

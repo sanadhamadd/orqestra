@@ -1,0 +1,447 @@
+{
+  "cell": {
+    "batch": null,
+    "profile": "echo",
+    "repetition": 3,
+    "seed": 20261107,
+    "size": 10000,
+    "workers": 8
+  },
+  "claim_gap": {
+    "max": 0.4792649745941162,
+    "n": 9992,
+    "p50": 0.018761873245239258,
+    "p95": 0.08309006690979004,
+    "p99": 0.1573169231414795
+  },
+  "contention": {
+    "by_state": {
+      "active/Client": {
+        "max": 5,
+        "mean": 0.5471698113207547
+      },
+      "active/IO": {
+        "max": 1,
+        "mean": 0.3584905660377358
+      },
+      "active/LWLock": {
+        "max": 4,
+        "mean": 0.24528301886792453
+      },
+      "active/Lock": {
+        "max": 2,
+        "mean": 0.07547169811320754
+      },
+      "active/none": {
+        "max": 8,
+        "mean": 1.849056603773585
+      },
+      "idle in transaction/Client": {
+        "max": 7,
+        "mean": 2.9245283018867925
+      },
+      "idle in transaction/IO": {
+        "max": 1,
+        "mean": 0.018867924528301886
+      },
+      "idle in transaction/LWLock": {
+        "max": 1,
+        "mean": 0.018867924528301886
+      },
+      "idle in transaction/none": {
+        "max": 3,
+        "mean": 0.41509433962264153
+      },
+      "idle/Client": {
+        "max": 7,
+        "mean": 2.4716981132075473
+      },
+      "idle/none": {
+        "max": 1,
+        "mean": 0.07547169811320754
+      }
+    },
+    "sample_errors": 0,
+    "samples": 53,
+    "window_s": 52.68600533400604
+  },
+  "database_stats": {
+    "checkpoints": {
+      "count": 0,
+      "events": [],
+      "longest_ms": null,
+      "lost_samples": 0,
+      "requested": 0,
+      "samples": 50,
+      "source": "pg_stat_bgwriter",
+      "sync_ms": 0.0,
+      "timed": 0,
+      "write_ms": 0.0
+    },
+    "commits": {
+      "estimate_commits": 40197.48165190539,
+      "expected_idle_rate_per_s": 164.0,
+      "idle_rate_per_s": 127.74355801366782,
+      "idle_seconds": 3.1744719999987865,
+      "idle_window_s": 2.0274994999927003,
+      "job_commits": 40197.48165190539,
+      "method": "xact_commit delta from just before the submission to STATS_SETTLE after the wait, less idle_rate_per_s x idle_seconds (the submission and the settle); the harness's reads roll back and never commit; it includes the submit command's own few commits (its schema check and the submission), fixed per job; each end may be off by up to about 1 s of idle claims, because counters are published at most once a second; that uncertainty (uncertainty_commits) uses the larger of the measured idle rate and the rate the settings imply (expected_idle_rate_per_s: workers x (1/poll_interval + 1/recovery_interval), an upper estimate, not a floor, since each call takes time), and a figure is kept only at twice that uncertainty or more",
+      "uncertainty_commits": 841.5521937259914,
+      "xact_commit_delta": 40603.0
+    },
+    "commits_per_task": 4.019748165190539,
+    "database": {
+      "blks_hit": 46839780.0,
+      "blks_read": 3.0,
+      "deadlocks": 0.0,
+      "temp_bytes": 0.0,
+      "tup_fetched": 46313018.0,
+      "tup_inserted": 20031.0,
+      "tup_updated": 30092.0,
+      "xact_commit": 40603.0,
+      "xact_rollback": 391.0
+    },
+    "tables": {
+      "attempts": {
+        "idx_scan": 30236.0,
+        "n_dead_tup": 7525.0,
+        "n_tup_upd": 10000.0,
+        "seq_scan": 0.0
+      },
+      "provider_calls": {
+        "idx_scan": 0.0,
+        "n_dead_tup": 0.0,
+        "n_tup_upd": 0.0,
+        "seq_scan": 0.0
+      },
+      "tasks": {
+        "idx_scan": 60461.0,
+        "n_dead_tup": 15042.0,
+        "n_tup_upd": 20000.0,
+        "seq_scan": 122.0
+      }
+    }
+  },
+  "drill": null,
+  "environment": {
+    "compose_project": "not_measured",
+    "cores": 8,
+    "cpu_model": "Apple M3",
+    "docker": {
+      "container": "orqestra-bench-d",
+      "image": "postgres:16.15",
+      "image_id": "sha256:f9a7b9ebf6f56201f949db745e47bc423c0f0f8294bafe991cc10bf74b029657",
+      "vm_cpus": 8,
+      "vm_memory_bytes": 4108828672
+    },
+    "git_dirty": false,
+    "git_sha": "46f5bc71c79551e223b44a97cc8d3b350c6ea3d3",
+    "memory_bytes": 8589934592,
+    "note": "P1-7 N4: plain-job overhead before migration 0007 (baseline), same session",
+    "platform": "macOS-26.4-arm64-arm-64bit",
+    "postgres": {
+      "fsync": "on",
+      "max_connections": "100",
+      "shared_buffers": "128MB",
+      "synchronous_commit": "on",
+      "version": "PostgreSQL 16.15 (Debian 16.15-1.pgdg13+2) on aarch64-unknown-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit",
+      "work_mem": "4MB"
+    },
+    "python": "3.12.12",
+    "uv_lock_sha256": "843119c60748bc464789268bf124cc18fbe3839bda8e1708320ddb552c139742"
+  },
+  "failures": {
+    "attempts_by_state": {
+      "succeeded": 10000
+    },
+    "exits_while_running": [],
+    "extra_attempts_per_task": 0.0,
+    "failed_tasks": 0,
+    "replacements": 0,
+    "worker_exit_codes": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ]
+  },
+  "format": 1,
+  "gate": [
+    {
+      "detail": {
+        "job_status": "succeeded",
+        "unfinished_tasks": 0
+      },
+      "name": "terminal",
+      "passed": true
+    },
+    {
+      "detail": {
+        "violations": 0
+      },
+      "name": "one_succeeded_attempt",
+      "passed": true
+    },
+    {
+      "detail": {
+        "violations": 0
+      },
+      "name": "no_double_running",
+      "passed": true
+    },
+    {
+      "detail": {
+        "running": 0
+      },
+      "name": "nothing_running",
+      "passed": true
+    },
+    {
+      "detail": {
+        "failed": []
+      },
+      "name": "failed_tasks",
+      "passed": true
+    },
+    {
+      "detail": {
+        "exit_codes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "name": "worker_exits",
+      "passed": true
+    },
+    {
+      "detail": {
+        "mismatches": 0
+      },
+      "name": "results_exact",
+      "passed": true
+    }
+  ],
+  "idle_claim_rate": {
+    "commits": 259.0,
+    "formula": "pg_stat_database xact_commit delta over an idle window after the finished job; the harness's reads roll back and never commit",
+    "per_s": 127.74355801366782,
+    "window_s": 2.0274994999927003
+  },
+  "ladder": "overhead",
+  "latency": {
+    "end_to_end_s": {
+      "max": 53.02390503883362,
+      "n": 10000,
+      "p50": 34.24118900299072,
+      "p95": 50.12553596496582,
+      "p99": 52.08821511268616
+    },
+    "queue_wait_s": {
+      "max": 53.007368087768555,
+      "n": 10000,
+      "p50": 34.23494601249695,
+      "p95": 50.10385704040527,
+      "p99": 52.06306195259094
+    },
+    "service_s": {
+      "max": 0.17005395889282227,
+      "n": 10000,
+      "p50": 0.008037090301513672,
+      "p95": 0.02432703971862793,
+      "p99": 0.051629066467285156
+    }
+  },
+  "provider": null,
+  "recorded_at": "20261216T152211Z",
+  "resources": {
+    "database": {
+      "cpu_percent": {
+        "max": 507.06,
+        "n": 26,
+        "p50": 149.4,
+        "p95": 503.29,
+        "p99": 507.06
+      },
+      "memory_bytes_max": 231001292.8,
+      "samples": 26,
+      "window_s": 52.97361625000485
+    },
+    "harness": {
+      "process_maxrss_bytes": 73809920,
+      "scope": "cell",
+      "sys_s": 0.6102340000000002,
+      "user_s": 0.31151799999999996
+    },
+    "sysload": {
+      "cpu_count": 8,
+      "errors": 0,
+      "interval_s": 1.0,
+      "methods": {
+        "db_connections": "pg_stat_activity rows of the run's database, the sampler's own connection excluded",
+        "db_connections_active": "the same rows whose state is 'active'",
+        "load_1m": "the one-minute load average (os.getloadavg)",
+        "machine_memory_used_bytes": "Linux: MemTotal - MemAvailable (/proc/meminfo); macOS: (pages active + wired down + occupied by compressor) x page size (vm_stat)",
+        "worker_cpu_cores": "sum over the worker processes of the growth of their cumulative CPU time (ps time) since the previous sample, divided by the wall time between the samples",
+        "worker_rss_bytes": "sum of the worker processes' resident set size (ps rss, KiB x 1024)"
+      },
+      "metrics": {
+        "db_connections": {
+          "mean": 11.0,
+          "n": 53,
+          "peak": 11.0
+        },
+        "db_connections_active": {
+          "mean": 2.8867924528301887,
+          "n": 53,
+          "peak": 8.0
+        },
+        "load_1m": {
+          "mean": 10.923818912146226,
+          "n": 53,
+          "peak": 16.875
+        },
+        "machine_memory_used_bytes": {
+          "mean": 6786541838.490566,
+          "n": 53,
+          "peak": 6810943488.0
+        },
+        "worker_cpu_cores": {
+          "mean": 0.7740806151119923,
+          "n": 52,
+          "peak": 1.3891309832602738
+        },
+        "worker_rss_bytes": {
+          "mean": 203654665.66037735,
+          "n": 53,
+          "peak": 486866944.0
+        }
+      },
+      "samples": 53
+    },
+    "workers": [
+      {
+        "cpu_utilization": 0.10986154255771391,
+        "exit_code": 0,
+        "killed": false,
+        "maxrss_bytes": 70057984,
+        "pid": 86810,
+        "sys_s": 1.403659,
+        "user_s": 4.421629
+      },
+      {
+        "cpu_utilization": 0.11029645960094393,
+        "exit_code": 0,
+        "killed": false,
+        "maxrss_bytes": 73498624,
+        "pid": 86811,
+        "sys_s": 1.4011069999999999,
+        "user_s": 4.447242
+      },
+      {
+        "cpu_utilization": 0.1107117817086588,
+        "exit_code": 0,
+        "killed": false,
+        "maxrss_bytes": 72925184,
+        "pid": 86812,
+        "sys_s": 1.42274,
+        "user_s": 4.447631
+      },
+      {
+        "cpu_utilization": 0.10996887150671968,
+        "exit_code": 0,
+        "killed": false,
+        "maxrss_bytes": 72335360,
+        "pid": 86813,
+        "sys_s": 1.408627,
+        "user_s": 4.422352
+      },
+      {
+        "cpu_utilization": 0.11033745997612204,
+        "exit_code": 0,
+        "killed": false,
+        "maxrss_bytes": 74563584,
+        "pid": 86814,
+        "sys_s": 1.398053,
+        "user_s": 4.45247
+      },
+      {
+        "cpu_utilization": 0.11020951768301798,
+        "exit_code": 0,
+        "killed": false,
+        "maxrss_bytes": 69779456,
+        "pid": 86815,
+        "sys_s": 1.399955,
+        "user_s": 4.443784
+      },
+      {
+        "cpu_utilization": 0.1093247846561758,
+        "exit_code": 0,
+        "killed": false,
+        "maxrss_bytes": 71581696,
+        "pid": 86816,
+        "sys_s": 1.4116279999999999,
+        "user_s": 4.385199
+      },
+      {
+        "cpu_utilization": 0.11000585482582007,
+        "exit_code": 0,
+        "killed": false,
+        "maxrss_bytes": 70533120,
+        "pid": 86817,
+        "sys_s": 1.415589,
+        "user_s": 4.417351
+      }
+    ]
+  },
+  "run_id": "bc43d1dfe992",
+  "status": "complete",
+  "throughput": {
+    "makespan_items_per_s": 188.59418205196704,
+    "makespan_tasks_per_s": 188.59418205196704,
+    "processing_items_per_s": 189.95885505902277,
+    "steady": {
+      "completions": 8000,
+      "items_per_s": 215.92257173120657,
+      "seconds": 37.04568696022034
+    }
+  },
+  "timing": {
+    "items": 10000,
+    "makespan_s": 53.02390503883362,
+    "processing_s": 52.64297890663147,
+    "stop_after_s": 3600.0,
+    "submission": {
+      "file_bytes": 658892,
+      "seconds": 0.8317998749989783,
+      "tasks": 10000
+    },
+    "tasks": 10000,
+    "wait_ended": "finished",
+    "waited_s": 52.68051837499661
+  },
+  "usage": null,
+  "worker_settings": {
+    "ORQESTRA_WORKER_DB_OPERATION_TIMEOUT": "PT1S",
+    "ORQESTRA_WORKER_EXECUTION_TIMEOUT": "PT2M",
+    "ORQESTRA_WORKER_FENCE_MARGIN": "PT2S",
+    "ORQESTRA_WORKER_HEARTBEAT_INTERVAL": "PT2S",
+    "ORQESTRA_WORKER_LEASE": "PT10S",
+    "ORQESTRA_WORKER_LOCK_TIMEOUT": "PT0.5S",
+    "ORQESTRA_WORKER_POLL_INTERVAL": "PT0.05S",
+    "ORQESTRA_WORKER_RECOVERY_BATCH_LIMIT": "10",
+    "ORQESTRA_WORKER_RECOVERY_INTERVAL": "PT2S",
+    "ORQESTRA_WORKER_RETRY_BASE_DELAY": "PT0.5S",
+    "ORQESTRA_WORKER_RETRY_MAX_DELAY": "PT5S",
+    "ORQESTRA_WORKER_SHUTDOWN_TIMEOUT": "PT5S"
+  }
+}

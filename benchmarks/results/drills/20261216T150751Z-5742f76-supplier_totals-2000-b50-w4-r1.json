@@ -1,0 +1,446 @@
+{
+  "cell": {
+    "batch": 50,
+    "profile": "supplier_totals",
+    "repetition": 1,
+    "seed": 20261216,
+    "size": 2000,
+    "workers": 4
+  },
+  "claim_gap": {
+    "max": 10.554277896881104,
+    "n": 50,
+    "p50": 0.02582097053527832,
+    "p95": 5.093966960906982,
+    "p99": 10.554277896881104
+  },
+  "contention": null,
+  "database_stats": null,
+  "drill": {
+    "exits_while_running": [
+      {
+        "exit_code": -9,
+        "pid": 82959
+      },
+      {
+        "exit_code": -9,
+        "pid": 82957
+      }
+    ],
+    "injected": true,
+    "injections": [
+      {
+        "attempt_id": "d73987a0-1b36-4341-90a6-393898cc5d56",
+        "killed_at": "2026-12-16T15:06:57.563119+00:00",
+        "ledger_rows_at_kill": 0,
+        "pid": 82959,
+        "point": "parts",
+        "stage": 0,
+        "task_key": "batch-24"
+      },
+      {
+        "attempt_id": "2a719f12-6b9d-455d-b00f-9d7ba39c2ca0",
+        "killed_at": "2026-12-16T15:07:37.967073+00:00",
+        "ledger_rows_at_kill": 0,
+        "pid": 82957,
+        "point": "combine",
+        "stage": 1,
+        "task_key": "combine-01-5"
+      }
+    ],
+    "measured": {
+      "answer_bytes": 116812,
+      "lost_tasks": 0,
+      "oracle_agrees": true,
+      "recovery_delay_formula": "next attempt's started_at - revoked attempt's lease_expires_at",
+      "recovery_delay_s": {
+        "max": 5.161626,
+        "n": 2,
+        "p50": 1.436643,
+        "p95": 5.161626,
+        "p99": 5.161626
+      },
+      "recovery_from_kill_formula": "next attempt's started_at - the kill (clock_timestamp() read just before it)",
+      "recovery_from_kill_s": {
+        "max": 15.130261,
+        "n": 2,
+        "p50": 11.402489,
+        "p95": 15.130261,
+        "p99": 15.130261
+      },
+      "revocation_after_lease_s": {
+        "max": 1.093417,
+        "n": 2,
+        "p50": 0.906613,
+        "p95": 1.093417,
+        "p99": 1.093417
+      },
+      "seed": 20261216,
+      "stages": [
+        {
+          "finished": 40,
+          "released": false,
+          "stage": 0,
+          "succeeded": 40,
+          "task_count": 40
+        },
+        {
+          "finished": 10,
+          "released": true,
+          "stage": 1,
+          "succeeded": 10,
+          "task_count": 10
+        },
+        {
+          "finished": 3,
+          "released": true,
+          "stage": 2,
+          "succeeded": 3,
+          "task_count": 3
+        },
+        {
+          "finished": 1,
+          "released": true,
+          "stage": 3,
+          "succeeded": 1,
+          "task_count": 1
+        }
+      ],
+      "uninterrupted": false,
+      "victims": [
+        {
+          "attempt_id": "d73987a0-1b36-4341-90a6-393898cc5d56",
+          "killed_at": "2026-12-16T15:06:57.563119+00:00",
+          "lease_expires_at": "2026-12-16T15:07:07.531754+00:00",
+          "next_started_at": "2026-12-16T15:07:12.693380+00:00",
+          "point": "parts",
+          "revoked_at": "2026-12-16T15:07:08.625171+00:00",
+          "stage": 0,
+          "task_key": "batch-24",
+          "unresolved_calls": 0
+        },
+        {
+          "attempt_id": "2a719f12-6b9d-455d-b00f-9d7ba39c2ca0",
+          "killed_at": "2026-12-16T15:07:37.967073+00:00",
+          "lease_expires_at": "2026-12-16T15:07:47.932919+00:00",
+          "next_started_at": "2026-12-16T15:07:49.369562+00:00",
+          "point": "combine",
+          "revoked_at": "2026-12-16T15:07:48.839532+00:00",
+          "stage": 1,
+          "task_key": "combine-01-5",
+          "unresolved_calls": 0
+        }
+      ]
+    },
+    "name": "d5",
+    "restarts": 2
+  },
+  "environment": {
+    "compose_project": "not_measured",
+    "cores": 8,
+    "cpu_model": "Apple M3",
+    "docker": "not_measured",
+    "git_dirty": false,
+    "git_sha": "5742f7689e56aa65be15062f835647464c440eef",
+    "memory_bytes": 8589934592,
+    "note": "P1-7: d5 at 2,000 items",
+    "platform": "macOS-26.4-arm64-arm-64bit",
+    "postgres": {
+      "fsync": "on",
+      "max_connections": "100",
+      "shared_buffers": "128MB",
+      "synchronous_commit": "on",
+      "version": "PostgreSQL 16.15 (Debian 16.15-1.pgdg13+2) on aarch64-unknown-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit",
+      "work_mem": "4MB"
+    },
+    "python": "3.12.12",
+    "uv_lock_sha256": "843119c60748bc464789268bf124cc18fbe3839bda8e1708320ddb552c139742"
+  },
+  "failures": {
+    "attempts_by_state": {
+      "revoked/lease_expired": 2,
+      "succeeded": 54
+    },
+    "extra_attempts_per_task": 0.037037037037037035,
+    "failed_tasks": 0,
+    "worker_exit_codes": [
+      -9,
+      0,
+      -9,
+      0,
+      0,
+      0
+    ]
+  },
+  "format": 1,
+  "gate": [
+    {
+      "detail": {
+        "job_status": "succeeded",
+        "unfinished_tasks": 0
+      },
+      "name": "terminal",
+      "passed": true
+    },
+    {
+      "detail": {
+        "violations": 0
+      },
+      "name": "one_succeeded_attempt",
+      "passed": true
+    },
+    {
+      "detail": {
+        "violations": 0
+      },
+      "name": "no_double_running",
+      "passed": true
+    },
+    {
+      "detail": {
+        "running": 0
+      },
+      "name": "nothing_running",
+      "passed": true
+    },
+    {
+      "detail": {
+        "failed": []
+      },
+      "name": "failed_tasks",
+      "passed": true
+    },
+    {
+      "detail": {
+        "exit_codes": [
+          -9,
+          0,
+          -9,
+          0,
+          0,
+          0
+        ]
+      },
+      "name": "worker_exits",
+      "passed": true
+    },
+    {
+      "detail": {
+        "freezes_not_quiet": 0,
+        "injections": 2
+      },
+      "name": "injected",
+      "passed": true
+    },
+    {
+      "detail": {
+        "victims": [
+          [
+            "revoked",
+            "lease_expired"
+          ],
+          [
+            "revoked",
+            "lease_expired"
+          ]
+        ]
+      },
+      "name": "victims_revoked_lease_expired",
+      "passed": true
+    },
+    {
+      "detail": null,
+      "name": "stages",
+      "passed": true
+    },
+    {
+      "detail": null,
+      "name": "stage_counts",
+      "passed": true
+    },
+    {
+      "detail": null,
+      "name": "stages_released",
+      "passed": true
+    },
+    {
+      "detail": {
+        "lost_tasks": 0
+      },
+      "name": "no_lost_tasks",
+      "passed": true
+    },
+    {
+      "detail": {
+        "oracle_agrees": true
+      },
+      "name": "answer",
+      "passed": true
+    }
+  ],
+  "idle_claim_rate": null,
+  "ladder": "drill",
+  "latency": {
+    "end_to_end_s": {
+      "max": 68.52480292320251,
+      "n": 54,
+      "p50": 35.79235792160034,
+      "p95": 68.11999988555908,
+      "p99": 68.52480292320251
+    },
+    "queue_wait_s": {
+      "max": 68.15482997894287,
+      "n": 54,
+      "p50": 30.77852201461792,
+      "p95": 67.65592288970947,
+      "p99": 68.15482997894287
+    },
+    "service_s": {
+      "max": 5.037524938583374,
+      "n": 54,
+      "p50": 5.01459002494812,
+      "p95": 5.03265905380249,
+      "p99": 5.037524938583374
+    }
+  },
+  "provider": {
+    "call_timeout": "PT0.1S",
+    "cap": 16,
+    "route": "route-a"
+  },
+  "recorded_at": "20261216T150751Z",
+  "resources": {
+    "harness": {
+      "process_maxrss_bytes": 65355776,
+      "scope": "cell",
+      "sys_s": 1.35114,
+      "user_s": 1.662032
+    },
+    "sysload": {
+      "cpu_count": 8,
+      "errors": 0,
+      "interval_s": 1.0,
+      "methods": {
+        "db_connections": "pg_stat_activity rows of the run's database, the sampler's own connection excluded",
+        "db_connections_active": "the same rows whose state is 'active'",
+        "load_1m": "the one-minute load average (os.getloadavg)",
+        "machine_memory_used_bytes": "Linux: MemTotal - MemAvailable (/proc/meminfo); macOS: (pages active + wired down + occupied by compressor) x page size (vm_stat)",
+        "worker_cpu_cores": "sum over the worker processes of the growth of their cumulative CPU time (ps time) since the previous sample, divided by the wall time between the samples",
+        "worker_rss_bytes": "sum of the worker processes' resident set size (ps rss, KiB x 1024)"
+      },
+      "metrics": {
+        "db_connections": {
+          "mean": 4.811594202898551,
+          "n": 69,
+          "peak": 6.0
+        },
+        "db_connections_active": {
+          "mean": 0.043478260869565216,
+          "n": 69,
+          "peak": 1.0
+        },
+        "load_1m": {
+          "mean": 4.338039232336956,
+          "n": 69,
+          "peak": 4.91064453125
+        },
+        "machine_memory_used_bytes": {
+          "mean": 6762410518.26087,
+          "n": 69,
+          "peak": 6816546816.0
+        },
+        "worker_cpu_cores": {
+          "mean": 0.04777306724279179,
+          "n": 68,
+          "peak": 0.7195159154502244
+        },
+        "worker_rss_bytes": {
+          "mean": 122794518.26086956,
+          "n": 69,
+          "peak": 194723840.0
+        }
+      },
+      "samples": 69
+    },
+    "workers": [
+      {
+        "exit_code": -9,
+        "killed": false,
+        "maxrss_bytes": 53919744,
+        "pid": 82957,
+        "sys_s": 0.133098,
+        "user_s": 0.30463599999999996
+      },
+      {
+        "exit_code": 0,
+        "killed": false,
+        "maxrss_bytes": 53526528,
+        "pid": 82958,
+        "sys_s": 0.29989099999999996,
+        "user_s": 0.6690499999999999
+      },
+      {
+        "exit_code": -9,
+        "killed": false,
+        "maxrss_bytes": 53395456,
+        "pid": 82959,
+        "sys_s": 0.050872,
+        "user_s": 0.196935
+      },
+      {
+        "exit_code": 0,
+        "killed": false,
+        "maxrss_bytes": 53788672,
+        "pid": 82960,
+        "sys_s": 0.29922699999999997,
+        "user_s": 0.637097
+      },
+      {
+        "exit_code": 0,
+        "killed": false,
+        "maxrss_bytes": 53149696,
+        "pid": 83041,
+        "sys_s": 0.287018,
+        "user_s": 0.630437
+      },
+      {
+        "exit_code": 0,
+        "killed": false,
+        "maxrss_bytes": 53477376,
+        "pid": 83165,
+        "sys_s": 0.1311,
+        "user_s": 0.417643
+      }
+    ]
+  },
+  "run_id": "8a7edd74c3a9",
+  "status": "complete",
+  "throughput": null,
+  "timing": {
+    "items": 2000,
+    "makespan_s": 68.52480292320251,
+    "processing_s": 68.26950788497925,
+    "stop_after_s": 1800.0,
+    "submission": {
+      "file_bytes": 145599,
+      "items": 2000,
+      "seconds": 0.22251087499898858
+    },
+    "tasks": 54
+  },
+  "usage": null,
+  "worker_settings": {
+    "ORQESTRA_WORKER_DB_OPERATION_TIMEOUT": "PT1S",
+    "ORQESTRA_WORKER_EXECUTION_TIMEOUT": "PT2M",
+    "ORQESTRA_WORKER_FENCE_MARGIN": "PT2S",
+    "ORQESTRA_WORKER_HEARTBEAT_INTERVAL": "PT2S",
+    "ORQESTRA_WORKER_LEASE": "PT10S",
+    "ORQESTRA_WORKER_LOCK_TIMEOUT": "PT0.5S",
+    "ORQESTRA_WORKER_POLL_INTERVAL": "PT0.05S",
+    "ORQESTRA_WORKER_RECOVERY_BATCH_LIMIT": "10",
+    "ORQESTRA_WORKER_RECOVERY_INTERVAL": "PT2S",
+    "ORQESTRA_WORKER_RETRY_BASE_DELAY": "PT0.5S",
+    "ORQESTRA_WORKER_RETRY_MAX_DELAY": "PT5S",
+    "ORQESTRA_WORKER_SHUTDOWN_TIMEOUT": "PT5S"
+  }
+}

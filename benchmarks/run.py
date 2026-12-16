@@ -107,7 +107,7 @@ from decimal import Decimal
 from enum import StrEnum
 from functools import partial
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, cast
 
 import psycopg
 
@@ -164,15 +164,30 @@ from benchmarks.worker import DEFAULT_CALL_TIMEOUT, DEFAULT_CAP, parse_duration
 from orqestra.aggregation.budget import BudgetVerdict, read_job_call_budget
 from orqestra.aggregation.invoice import summarize_invoice_job
 from orqestra.aggregation.usage import UsageFinality
-from orqestra.domain.jobs import JobStatus, JsonValue
+from orqestra.domain.jobs import (
+    AttemptFailed,
+    AttemptOutcome,
+    AttemptSucceeded,
+    JobStatus,
+    JobSubmission,
+    JsonValue,
+    TaskSpec,
+)
+from orqestra.domain.leases import LeasePolicy
+from orqestra.domain.policy import FailureKind
+from orqestra.domain.retry import RetryPolicy
+from orqestra.domain.stages import plan_staged_job
 from orqestra.domain.states import TERMINAL_TASK_STATES, AttemptState, TaskState
-from orqestra.persistence.jobs import get_job_progress
+from orqestra.persistence.jobs import get_job_progress, submit_job
+from orqestra.persistence.lifecycle import complete_attempt, start_attempt
 from orqestra.persistence.migrate import migrate
+from orqestra.persistence.stages import _LOCK_BLOCKED, read_combine_inputs
 from orqestra.worker.builtin import ECHO, WAIT
 from orqestra.worker.fence import ExitCode
 from orqestra.worker.settings import WorkerSettings
 from orqestra.worker.usage import check_provider_call_budget, usage_handoff_bound
 from orqestra.workloads.invoice.handler import JOB_KIND
+from orqestra.workloads.supplier_totals.totals import JOB_KIND as SUPPLIER_TOTALS_KIND
 
 # Queued, blocked or running: a job is finished when none of its tasks is (DEC-078).
 UNFINISHED = tuple(state for state in TaskState if state not in TERMINAL_TASK_STATES)
@@ -247,6 +262,8 @@ class Profile(StrEnum):
     WAIT = "wait"
     INVOICE = "invoice"
     EXTRACT = "extract"
+    # A staged supplier_totals job: only drill d5 and ``staged-figures`` run it, never a cell.
+    STAGED = "supplier_totals"
 
 
 KIND_OF = {
@@ -254,8 +271,22 @@ KIND_OF = {
     Profile.WAIT: WAIT,
     Profile.INVOICE: JOB_KIND,
     Profile.EXTRACT: extract.JOB_KIND,
+    Profile.STAGED: SUPPLIER_TOTALS_KIND,
 }
 BATCHED = frozenset({Profile.INVOICE, Profile.EXTRACT})
+# The profiles whose Cell has a batch size: STAGED's is the stages form's batch_size. It
+# is not in BATCHED, so the OpenRouter gates, which accept only BATCHED, refuse it.
+WITH_BATCH = BATCHED | {Profile.STAGED}
+CELL_PROFILES = [profile for profile in Profile if profile is not Profile.STAGED]
+STAGED_REFUSAL = "the supplier_totals profile runs only through drill d5 and staged-figures"
+
+
+def refuse_staged(profile: Profile) -> None:
+    """Raise ``ValueError`` for STAGED: the generic cell path submits plain tasks."""
+    if profile is Profile.STAGED:
+        raise ValueError(STAGED_REFUSAL)
+
+
 # Each extraction call's timeout unless --call-timeout says otherwise.
 DEFAULT_EXTRACT_CALL_TIMEOUT = "PT30S"
 
@@ -277,8 +308,11 @@ class Cell:
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 msg = f"{name} must be a positive integer"
                 raise ValueError(msg)
-        if (self.profile in BATCHED) != (self.batch is not None):
-            msg = "only the invoice and extract profiles have a batch size, and they need one"
+        if (self.profile in WITH_BATCH) != (self.batch is not None):
+            msg = (
+                "only the invoice, extract and supplier_totals profiles have a batch size, "
+                "and they need one"
+            )
             raise ValueError(msg)
 
     @property
@@ -301,6 +335,7 @@ class Workload:
 
 
 def build_workload(cell: Cell, max_attempts: int = MAX_ATTEMPTS) -> Workload:
+    refuse_staged(cell.profile)
     if cell.profile is Profile.EXTRACT:
         assert cell.batch is not None
         documents = generate_documents(cell.size, cell.seed)
@@ -578,6 +613,65 @@ def submit(
     return uuid.UUID(output["job_id"]), figures
 
 
+@dataclass(frozen=True, slots=True)
+class StagedForm:
+    """A staged ``supplier_totals`` job as ``orqestra job submit`` takes it (the stages form).
+
+    ``max_combine_input_bytes`` is ``fan_in * max_result_bytes``, the least a submission
+    accepts, so a combine task's inputs are bounded only by the result bound.
+    """
+
+    items: list[JsonValue]
+    batch_size: int
+    fan_in: int
+    max_result_bytes: int
+    max_attempts: int = MAX_ATTEMPTS
+
+    def document(self) -> dict[str, JsonValue]:
+        return {
+            "items": self.items,
+            "batch_size": self.batch_size,
+            "fan_in": self.fan_in,
+            "params": None,
+            "max_result_bytes": self.max_result_bytes,
+            "max_combine_input_bytes": self.fan_in * self.max_result_bytes,
+        }
+
+
+def submit_staged(url: str, form: StagedForm, directory: Path) -> tuple[uuid.UUID, dict[str, Any]]:
+    """Submit ``form`` through ``orqestra job submit``; the job id and the submission figures."""
+    data = json.dumps(form.document(), separators=(",", ":")).encode()
+    path = directory / "staged.json"
+    path.write_bytes(data)
+    began = time.monotonic()
+    completed = subprocess.run(  # a fixed command
+        [
+            str(ORQESTRA),
+            "job",
+            "submit",
+            "--kind",
+            KIND_OF[Profile.STAGED],
+            "--max-attempts",
+            str(form.max_attempts),
+            str(path),
+        ],
+        cwd=directory,
+        env=process_environment(url, {}),
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=False,
+    )
+    seconds = time.monotonic() - began
+    (directory / "submit.log").write_text(completed.stderr)
+    output = json.loads(completed.stdout) if completed.stdout.strip() else {}
+    if completed.returncode != 0 or output.get("status") != "ok":
+        msg = f"orqestra job submit failed with exit {completed.returncode}: {output}"
+        raise RuntimeError(msg)
+    figures = {"seconds": seconds, "items": len(form.items), "file_bytes": len(data)}
+    return uuid.UUID(output["job_id"]), figures
+
+
 # --- the correctness gate ----------------------------------------------------------------
 
 
@@ -824,6 +918,8 @@ def run_gate(
         clean = attempts == tasks and not failed
         checks.append(summary_check(conn, job_id, profile, expected))
         checks.append(usage_check(conn, job_id, profile, expected, clean=clean, provider=provider))
+    elif profile is Profile.STAGED:
+        pass  # the answer and the stage counters are drill d5's own checks
     else:
         wrong = _count(conn, _RESULT_MISMATCH[profile], job_id)
         checks.append(_check("results_exact", wrong == 0, {"mismatches": wrong}))
@@ -1084,6 +1180,7 @@ def run_cell(
     the provider. ``rate_limit_per_s`` (extract only) is passed to every worker with
     the cell's limiter file. A worker that exits mid-cell is replaced (module docstring).
     """
+    refuse_staged(cell.profile)
     run = _CellRun(
         url=url,
         cell=cell,
@@ -1943,9 +2040,477 @@ def dry_run_summary(record: Mapping[str, Any], raw_dir: Path) -> list[str]:
     return [f"{DRY_RUN_LABEL}: {line}" for line in lines]
 
 
+# --- staged-figures: the staged job's measurements (P1-7) --------------------------------
+
+STAGED_FIGURES_KIND = "staged_figures"
+STAGED_DIR = "staged"
+STAGED_JOB_KIND = "bench.staged"  # the in-process jobs' kind: no worker ever claims it
+STAGED_FAN_IN = 10  # 10,000 parts make a stage 1 of 1,000, MAX_STAGE_WIDTH
+STAGED_PARTS = (100, 1_000, 10_000)
+STAGED_REPETITIONS = 3
+BARRIER_WIDTHS = (100, 500, 1_000)
+BARRIER_FAN_IN = 2  # the widest stage 0 for a stage 1 of a given width, as DEC-080 measured
+LOOKUP_PARTS = (1_000, 10_000)
+INPUT_SIZES = (1_024, 16_384, 262_144, 1_048_576)  # bytes of each input's result
+TIMED_REPETITIONS = 5
+MEASUREMENTS = ("throughput", "barrier", "lookup", "inputs")
+STAGED_LEASE = LeasePolicy(lease=timedelta(minutes=10), execution_timeout=timedelta(minutes=10))
+STAGED_RETRY = RetryPolicy(base_delay=timedelta(seconds=1), max_delay=timedelta(seconds=1))
+LOCK_RETRY = "LockNotAvailable"  # 55P03, as runtime logs a retried completion's exception
+_STAGE0_ATTEMPTS = (
+    "SELECT a.started_at, a.finished_at FROM attempts a JOIN tasks t ON t.id = a.task_id "
+    "WHERE t.job_id = %s AND t.stage IS NOT DISTINCT FROM %s AND a.state = 'succeeded'"
+)
+_STAGE0_DONE = "SELECT finished = task_count FROM job_stages WHERE job_id = %s AND stage = 0"
+_EXPLAIN_BLOCKED = f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {_LOCK_BLOCKED}"
+
+
+def _parts_plan(
+    parts: int, fan_in: int, max_attempts: int = 1, items: Sequence[JsonValue] | None = None
+) -> tuple[TaskSpec, ...]:
+    """A staged plan of ``parts`` one-item parts; the items are their index unless given."""
+    if items is None:
+        items = list(range(parts))
+    return plan_staged_job(
+        items, batch_size=1, fan_in=fan_in, max_attempts=max_attempts, params=None
+    )
+
+
+def lock_retries(log_dir: Path) -> int:
+    """Completions the workers retried after ``lock_timeout`` (55P03), from their logs.
+
+    The runtime logs each retried completion as ``completion_retry`` with the
+    exception's class name; a run whose workers retried none counts 0.
+    """
+    count = 0
+    for path in sorted(log_dir.glob("worker-*.log")):
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if "completion_retry" in line and LOCK_RETRY in line:
+                count += 1
+    return count
+
+
+def _attempt_figures(conn: metrics.Conn, job_id: uuid.UUID, stage: int | None) -> dict[str, Any]:
+    rows = conn.execute(_STAGE0_ATTEMPTS, (job_id, stage)).fetchall()
+    if not rows:
+        return {"completions": 0, "completions_per_s": None, "attempt_ms": None}
+    span = (max(r[1] for r in rows) - min(r[0] for r in rows)).total_seconds()
+    times = sorted((r[1] - r[0]).total_seconds() * 1000 for r in rows)
+    return {
+        "completions": len(rows),
+        "completions_per_s": len(rows) / span if span > 0 else None,
+        "attempt_ms": {"p50": times[len(times) // 2], "min": times[0], "max": times[-1]},
+    }
+
+
+def throughput_run(
+    url: str, job: str, parts: int, workers: int, raw_dir: Path, stop_after: float
+) -> dict[str, Any]:
+    """One run: a plain echo job of ``parts`` tasks, or a staged job of ``parts`` parts.
+
+    ``job`` is ``plain``, ``staged`` or ``staged+snapshot``; the last holds a REPEATABLE
+    READ snapshot open on another connection from before the first worker starts until
+    stage 0 has finished (N2). The figures are stage 0's: the parts, or the plain tasks.
+    """
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    staged = job != "plain"
+    profile = Profile.STAGED if staged else Profile.ECHO
+    items = throughput_items(parts)
+    plan = _parts_plan(parts, STAGED_FAN_IN, MAX_ATTEMPTS, items)
+    stage0 = [spec for spec in plan if spec.stage == 0]
+    if staged:
+        form = StagedForm(items, 1, STAGED_FAN_IN, THROUGHPUT_RESULT_BYTES)
+        job_id, _ = submit_staged(url, form, raw_dir)
+    else:
+        tasks = [
+            {"task_key": spec.task_key, "payload": spec.payload, "max_attempts": MAX_ATTEMPTS}
+            for spec in stage0
+        ]
+        job_id, _ = submit(url, KIND_OF[profile], tasks, raw_dir)
+    fleet = Fleet(profile, process_environment(url, BENCH_WORKER_SETTINGS), raw_dir)
+    settings = bench_settings(BENCH_WORKER_SETTINGS)
+    with psycopg.connect(url, autocommit=True) as conn:
+        snapshot = None
+        if job == "staged+snapshot":
+            snapshot = psycopg.connect(url)
+            snapshot.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            snapshot.execute("SELECT count(*) FROM job_stages").fetchone()  # the snapshot
+        held_s: float | None = None
+        began = time.monotonic()
+        finished = False
+        try:
+            for _ in range(workers):
+                fleet.start()
+            fleet.wait_started()
+            while time.monotonic() - began < stop_after:
+                if snapshot is not None:
+                    row = conn.execute(_STAGE0_DONE, (job_id,)).fetchone()
+                    if row is not None and row[0]:
+                        snapshot.commit()
+                        snapshot.close()
+                        snapshot, held_s = None, time.monotonic() - began
+                progress = get_job_progress(conn, job_id)
+                assert progress is not None
+                if sum(progress.task_counts[state] for state in UNFINISHED) == 0:
+                    finished = True
+                    break
+                time.sleep(POLL)
+        finally:
+            if snapshot is not None:
+                snapshot.close()
+            fleet.stop(timeout=settings.shutdown_timeout.total_seconds() + 10.0)
+        progress = get_job_progress(conn, job_id)
+        assert progress is not None
+        figures = _attempt_figures(conn, job_id, 0 if staged else None)
+    return {
+        "job": job,
+        "parts": parts,
+        "workers": workers,
+        "finished": finished,
+        "job_status": progress.status.value,
+        "seconds": time.monotonic() - began,
+        "snapshot_held_s": held_s,
+        "lock_timeout_retries": lock_retries(raw_dir),
+        **figures,
+    }
+
+
+THROUGHPUT_SUPPLIERS = 50
+THROUGHPUT_RESULT_BYTES = 100_000  # far above 50 suppliers' totals: never the bound
+
+
+def throughput_items(parts: int) -> list[JsonValue]:
+    """One supplier_totals item per part, over ``THROUGHPUT_SUPPLIERS`` suppliers.
+
+    The plain echo job gets the same part payloads, so both sides store payloads of the
+    same size; their results differ (echo returns the payload, a part its totals).
+    """
+    return [
+        {
+            "supplier": f"supplier-{index % THROUGHPUT_SUPPLIERS:02d}",
+            "currency": "EUR",
+            "total": "1.00",
+        }
+        for index in range(parts)
+    ]
+
+
+def _submit_plan(
+    conn: metrics.Conn, plan: tuple[TaskSpec, ...], fan_in: int, result_bytes: int
+) -> dict[int, list[uuid.UUID]]:
+    """Submit ``plan`` in-process; its task ids by stage, in task-key order."""
+    job = submit_job(
+        cast(psycopg.Connection[Any], conn),
+        JobSubmission(
+            STAGED_JOB_KIND,
+            plan,
+            idempotency_key=f"staged-{uuid.uuid4().hex}",
+            max_result_bytes=result_bytes,
+            max_combine_input_bytes=fan_in * result_bytes,
+        ),
+    ).job
+    stages: dict[int, list[uuid.UUID]] = {}
+    for task_id, stage in conn.execute(
+        "SELECT id, stage FROM tasks WHERE job_id = %s ORDER BY task_key", (job.id,)
+    ):
+        stages.setdefault(int(stage), []).append(task_id)
+    return stages
+
+
+def _finish(conn: metrics.Conn, task_id: uuid.UUID, outcome: AttemptOutcome) -> float:
+    """Start and complete ``task_id``'s attempt in-process; the completion's seconds."""
+    db = cast(psycopg.Connection[Any], conn)
+    attempt = start_attempt(db, task_id, "bench-staged", policy=STAGED_LEASE)
+    began = time.perf_counter()
+    complete_attempt(
+        db,
+        attempt.id,
+        generation=attempt.attempt_number,
+        outcome=outcome,
+        retry_policy=STAGED_RETRY,
+    )
+    return time.perf_counter() - began
+
+
+_PART_DONE = AttemptSucceeded({"n": 1})
+_PART_FAILED = AttemptFailed(FailureKind.PERMANENT, "bench.Failed", "a part failed for good")
+
+
+def barrier_timing(conn: metrics.Conn, width: int) -> dict[str, Any]:
+    """One release of a stage of ``width`` tasks, and one cascade over the same plan (R16).
+
+    The plan is ``2 * width`` one-item parts at fan_in 2, built by ``plan_staged_job``,
+    so a width of MAX_STAGE_WIDTH is the widest the planner accepts. The release is
+    the completion of the last part; the cascade, in a second job, the permanent
+    failure of the first part, which cancels every blocked task above it.
+    """
+    plan = _parts_plan(BARRIER_FAN_IN * width, BARRIER_FAN_IN)
+    stages = _submit_plan(conn, plan, BARRIER_FAN_IN, 100)
+    for task_id in stages[0][:-1]:
+        _finish(conn, task_id, _PART_DONE)
+    release = _finish(conn, stages[0][-1], _PART_DONE)
+    released = conn.execute(
+        "SELECT count(*) FROM tasks WHERE id = ANY(%s) AND state = 'queued'", (stages[1],)
+    ).fetchone()
+    assert released == (width,), released
+    failing = _submit_plan(conn, plan, BARRIER_FAN_IN, 100)
+    cascade = _finish(conn, failing[0][0], _PART_FAILED)
+    above = sum(len(ids) for stage, ids in failing.items() if stage > 0)
+    cancelled = conn.execute(
+        "SELECT count(*) FROM tasks WHERE id = ANY(%s) AND state = 'cancelled'",
+        ([task for stage, ids in failing.items() if stage > 0 for task in ids],),
+    ).fetchone()
+    assert cancelled == (above,), cancelled
+    return {
+        "width": width,
+        "fan_in": BARRIER_FAN_IN,
+        "job_tasks": len(plan),
+        "release_s": release,
+        "cascade_s": cascade,
+        "cancelled": above,
+    }
+
+
+def blocked_lookup(conn: metrics.Conn, parts: int) -> dict[str, Any]:
+    """The time to find a job's blocked tasks of stage 1, and the plan (N8).
+
+    The same statement the release runs (``_LOCK_BLOCKED``), on a just-submitted job, each
+    run in its own transaction, rolled back so the locks it takes are dropped.
+    """
+    plan = _parts_plan(parts, STAGED_FAN_IN)
+    stages = _submit_plan(conn, plan, STAGED_FAN_IN, 100)
+    job_id = conn.execute("SELECT job_id FROM tasks WHERE id = %s", (stages[0][0],)).fetchone()
+    assert job_id is not None
+    db = cast(psycopg.Connection[Any], conn)
+    timings = []
+    for _ in range(TIMED_REPETITIONS):
+        with db.transaction(force_rollback=True):
+            began = time.perf_counter()
+            found = conn.execute(_LOCK_BLOCKED, (job_id[0], 1)).fetchall()
+            timings.append(time.perf_counter() - began)
+        assert len(found) == len(stages[1])
+    with db.transaction(force_rollback=True):
+        explained = conn.execute(_EXPLAIN_BLOCKED, (job_id[0], 1)).fetchone()
+    assert explained is not None
+    top = explained[0][0]
+    return {
+        "parts": parts,
+        "job_tasks": len(plan),
+        "blocked": len(stages[1]),
+        "seconds": timings,
+        "plan_nodes": _plan_nodes(top["Plan"]),
+        "execution_ms": top.get("Execution Time"),
+        "shared_buffers": _buffers(top["Plan"]),
+    }
+
+
+def _plan_nodes(node: Mapping[str, Any]) -> list[str]:
+    name = str(node.get("Node Type"))
+    if "Index Name" in node:
+        name += f" ({node['Index Name']})"
+    return [name, *(n for child in node.get("Plans", []) for n in _plan_nodes(child))]
+
+
+def _buffers(node: Mapping[str, Any]) -> int:
+    return int(node.get("Shared Hit Blocks", 0)) + int(node.get("Shared Read Blocks", 0))
+
+
+def input_load(conn: metrics.Conn, size: int) -> dict[str, Any]:
+    """The time to load a combine task's ``STAGED_FAN_IN`` inputs of ``size`` bytes each."""
+    plan = _parts_plan(STAGED_FAN_IN, STAGED_FAN_IN)
+    stages = _submit_plan(conn, plan, STAGED_FAN_IN, size + 64)
+    for task_id in stages[0]:
+        _finish(conn, task_id, AttemptSucceeded({"pad": "x" * (size - 11)}))
+    keys = [
+        str(row[0])
+        for row in conn.execute(
+            "SELECT task_key FROM tasks WHERE id = ANY(%s) ORDER BY task_key", (stages[0],)
+        )
+    ]
+    job_id = conn.execute("SELECT job_id FROM tasks WHERE id = %s", (stages[0][0],)).fetchone()
+    assert job_id is not None
+    db = cast(psycopg.Connection[Any], conn)
+    timings, total = [], 0
+    for _ in range(TIMED_REPETITIONS):
+        began = time.perf_counter()
+        rows = read_combine_inputs(db, job_id[0], keys)
+        timings.append(time.perf_counter() - began)
+        total = sum(row.size or 0 for row in rows)
+    return {"inputs": len(keys), "input_bytes": total, "seconds": timings}
+
+
+def staged_figures(
+    url: str,
+    measurements: Sequence[str],
+    *,
+    run_id: str,
+    parts: Sequence[int] = STAGED_PARTS,
+    repetitions: int = STAGED_REPETITIONS,
+    workers: int = 4,
+    stop_after: float = 3600.0,
+    note: str = "",
+) -> dict[str, Any]:
+    """Every measurement asked for, each in fresh run schemas; the result record."""
+    record: dict[str, Any] = {
+        "format": 1,
+        "kind": STAGED_FIGURES_KIND,
+        "run_id": run_id,
+        "settings": {
+            "fan_in": STAGED_FAN_IN,
+            "barrier_fan_in": BARRIER_FAN_IN,
+            "workers": workers,
+            "worker_settings": dict(BENCH_WORKER_SETTINGS),
+        },
+        "throughput": [],
+        "barrier": [],
+        "lookup": [],
+        "inputs": [],
+    }
+    with connect_verified(url) as admin:
+        record["environment"] = environment(admin, note=note)
+        record["load_at_start"] = os.getloadavg()
+    runs: list[tuple[str, Callable[[str, Path], Any]]] = []
+    if "throughput" in measurements:
+        for repetition in range(1, repetitions + 1):
+            for size in parts:
+                for job in ("plain", "staged", "staged+snapshot"):
+                    runs.append(
+                        (
+                            "throughput",
+                            partial(_throughput_entry, job, size, workers, stop_after, repetition),
+                        )
+                    )
+    timed: list[tuple[str, Callable[[metrics.Conn, int], dict[str, Any]], Sequence[int]]] = [
+        ("barrier", barrier_timing, BARRIER_WIDTHS),
+        ("lookup", blocked_lookup, LOOKUP_PARTS),
+        ("inputs", input_load, INPUT_SIZES),
+    ]
+    for name, measure, values in timed:
+        if name not in measurements:
+            continue
+        for value in values:
+            reps = TIMED_REPETITIONS if name == "barrier" else 1
+            for _ in range(reps):
+                runs.append((name, partial(_in_process, measure, value)))
+    for number, (name, run) in enumerate(runs):
+        schema = run_schema_name(run_id, f"st{number}")
+        with connect_verified(url) as admin:
+            create_run_schema(admin, schema)
+            target = schema_url(admin, url, schema)
+        try:
+            migrate(target)
+            record[name].append(run(target, RAW_DIR / run_id / f"{name}-{number}"))
+        finally:
+            with connect_verified(url) as admin:
+                drop_run_schema(admin, schema)
+    record["load_at_end"] = os.getloadavg()
+    record["recorded_at"] = now()
+    validate_staged_figures(record)
+    return record
+
+
+def _throughput_entry(
+    job: str, size: int, workers: int, stop_after: float, repetition: int, url: str, raw: Path
+) -> dict[str, Any]:
+    return {"repetition": repetition, **throughput_run(url, job, size, workers, raw, stop_after)}
+
+
+def _in_process(
+    measure: Callable[[metrics.Conn, int], dict[str, Any]],
+    value: int,
+    url: str,
+    raw: Path,
+) -> dict[str, Any]:
+    with psycopg.connect(url, autocommit=True) as conn:
+        conn.execute("SET statement_timeout = 0")
+        return measure(conn, value)
+
+
+def validate_staged_figures(record: object) -> None:
+    """Raise ``ValueError`` unless ``record`` is a well-formed staged-figures result."""
+    if not isinstance(record, dict):
+        msg = "a result must be an object"
+        raise ValueError(msg)
+    if record.get("format") != 1 or record.get("kind") != STAGED_FIGURES_KIND:
+        msg = f"a result must have format 1 and kind {STAGED_FIGURES_KIND!r}"
+        raise ValueError(msg)
+    environment_ = record.get("environment")
+    if not isinstance(environment_, dict) or not {"git_sha", "git_dirty", "postgres"} <= set(
+        environment_
+    ):
+        msg = "the environment must name the commit, its state and the server"
+        raise ValueError(msg)
+    if not any(record.get(name) for name in MEASUREMENTS):
+        msg = "a result must hold at least one measurement"
+        raise ValueError(msg)
+    for entry in record.get("throughput", []):
+        retries = entry.get("lock_timeout_retries")
+        if entry.get("job") not in {"plain", "staged", "staged+snapshot"} or not (
+            isinstance(retries, int) and retries >= 0
+        ):
+            msg = "each throughput run must name its job and count its retries"
+            raise ValueError(msg)
+
+
+def write_staged_figures(
+    record: dict[str, Any], directory: Path, *, allow_dirty: bool = False
+) -> Path:
+    """Write ``record`` to a new file under ``directory``; refuse a dirty tree's unless allowed."""
+    if record["environment"]["git_dirty"]:
+        if not allow_dirty:
+            msg = "refusing to write a result from a working tree with uncommitted changes"
+            raise DirtyTreeError(msg)
+        record["environment"]["dirty_allowed"] = True
+    validate_staged_figures(record)
+    directory.mkdir(parents=True, exist_ok=True)
+    sha = str(record["environment"]["git_sha"])[:7]
+    path = directory / f"{record['recorded_at']}-{sha}-staged-figures.json"
+    with path.open("x", encoding="utf-8") as handle:  # never overwrites
+        handle.write(json.dumps(record, indent=2, sort_keys=True, default=str) + "\n")
+    return path
+
+
+def staged_main(argv: Sequence[str]) -> int:
+    """``python -m benchmarks.run staged-figures``: the staged measurements (P1-7)."""
+    parser = argparse.ArgumentParser(prog="python -m benchmarks.run staged-figures")
+    parser.add_argument(
+        "measurements", nargs="*", choices=MEASUREMENTS, help="default: every measurement"
+    )
+    parser.add_argument("--parts", type=int, nargs="+", default=list(STAGED_PARTS))
+    parser.add_argument("--repetitions", type=int, default=STAGED_REPETITIONS)
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--stop-after-minutes", type=float, default=60.0)
+    parser.add_argument("--out-dir", type=Path, default=RESULTS_DIR / STAGED_DIR)
+    parser.add_argument("--allow-dirty", action="store_true")
+    parser.add_argument("--note", default="")
+    args = parser.parse_args(argv)
+    try:
+        refuse_dirty(args.allow_dirty)
+        url = require_bench_database_url(os.environ)
+        record = staged_figures(
+            url,
+            args.measurements or MEASUREMENTS,
+            run_id=uuid.uuid4().hex[:12],
+            parts=args.parts,
+            repetitions=args.repetitions,
+            workers=args.workers,
+            stop_after=args.stop_after_minutes * 60,
+            note=args.note,
+        )
+        path = write_staged_figures(record, args.out_dir, allow_dirty=args.allow_dirty)
+    except (ValueError, DirtyTreeError, UnsafeBenchDatabaseError) as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 1
+    print(path)
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments[:1] == ["staged-figures"]:
+        return staged_main(arguments[1:])
     parser = argparse.ArgumentParser(prog="python -m benchmarks.run", description=__doc__)
-    parser.add_argument("--profile", type=Profile, choices=list(Profile), required=True)
+    parser.add_argument("--profile", type=Profile, choices=CELL_PROFILES, required=True)
     parser.add_argument("--size", type=int, required=True)
     parser.add_argument("--batch", type=int)
     parser.add_argument("--workers", type=int, required=True)
@@ -1954,7 +2519,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--stop-after-minutes", type=float, default=60.0)
     add_common_arguments(parser)
     add_provider_arguments(parser)
-    args = parser.parse_args(argv)
+    args = parser.parse_args(arguments)
     choice = ProviderChoice(
         name=args.provider,
         model=args.model,
