@@ -2100,6 +2100,19 @@ def test_a_failed_measure_writes_nothing_and_is_tried_again(harness: Harness) ->
     assert script.completed == [AttemptSucceeded({"ok": True})]
 
 
+def test_a_too_large_result_that_does_not_map_to_a_failure_is_a_defect(harness: Harness) -> None:
+    # An explicit check, not an assert, so it holds under python -O too.
+    running, _ = staged_finished(harness, [(101, 100)])
+    harness.monkeypatch.setattr(
+        runtime, "outcome_of_exception", lambda *a, **k: ControlPlaneSignal("x")
+    )
+    script = Script(harness, [], [])
+    with pytest.raises(Terminated) as info:
+        harness.worker._complete(running)
+    assert (info.value.code, info.value.event) == (ExitCode.DEFECT, "result_unmeasurable")
+    assert script.completed == []
+
+
 @pytest.mark.parametrize(
     "error", [errors.InvalidTextRepresentation(), errors.UndefinedTable(), None]
 )

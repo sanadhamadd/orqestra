@@ -9,6 +9,7 @@ no assertion depends on timing luck.
 
 import functools
 import itertools
+import json
 import threading
 import time
 import uuid
@@ -27,12 +28,21 @@ from orqestra.domain.jobs import AttemptSucceeded, JobSubmission, JsonValue, Tas
 from orqestra.domain.leases import LeasePolicy
 from orqestra.domain.retry import retry_delay
 from orqestra.domain.stages import plan_staged_job
+from orqestra.persistence import stages as stored
 from orqestra.persistence.jobs import list_tasks, submit_job
 from orqestra.persistence.lifecycle import (
     request_cancellation,
     revoke_next_expired,
     start_attempt,
 )
+from orqestra.persistence.provider_usage import (
+    AttemptCapture,
+    CaptureState,
+    CaptureTier,
+    ClosedBy,
+    capture_of,
+)
+from orqestra.worker import runtime
 from orqestra.worker.fence import ExitCode, Expiry, Guard, Watchdog
 from orqestra.worker.handlers import (
     HandlerCancelled,
@@ -43,6 +53,7 @@ from orqestra.worker.handlers import (
 )
 from orqestra.worker.runtime import Worker, connect_supervisor
 from orqestra.worker.settings import WorkerSettings
+from orqestra.worker.usage import UsageSink
 from tests.integration.pg_proxy import PgProxy
 from tests.integration.test_attempt_lifecycle import POLICY, RETRY, assert_invariants, complete
 
@@ -122,6 +133,7 @@ def running_worker(
     url: str,
     handlers: Mapping[str, Registered],
     settings: WorkerSettings = SETTINGS,
+    usage: UsageSink | None = None,
 ) -> Iterator[Probe]:
     expiries: list[Expiry] = []
     terminations: list[tuple[ExitCode, str]] = []
@@ -136,6 +148,7 @@ def running_worker(
         connect=functools.partial(connect_supervisor, url, settings),
         watchdog=Watchdog(terminate=expiries.append),
         terminate=terminate,
+        usage=usage,
     )
     failures: list[BaseException] = []
 
@@ -1666,6 +1679,161 @@ def test_r8_a_failed_input_load_holds_the_attempt_and_the_job_still_finishes(
     assert first[1] == "revoked"  # held unstarted until its lease ended
     assert second[1] == "succeeded"
     assert result_of(checked, combine) == {"keys": [t.task_key for t in stages[0]], "sum": 1}
+
+
+@dataclass
+class StagedReads:
+    """Counts the worker's input loads and result measures, each still run for real."""
+
+    loads: list[uuid.UUID] = field(default_factory=list)  # job ids
+    measures: list[JsonValue] = field(default_factory=list)  # results measured
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        load, measure = stored.read_combine_inputs, stored.measure_result
+
+        def counted_load(conn: Any, job_id: uuid.UUID, keys: Any) -> Any:
+            self.loads.append(job_id)
+            return load(conn, job_id, keys)
+
+        def counted_measure(conn: Any, job_id: uuid.UUID, result: JsonValue) -> Any:
+            self.measures.append(result)
+            return measure(conn, job_id, result)
+
+        monkeypatch.setattr(runtime, "read_combine_inputs", counted_load)
+        monkeypatch.setattr(runtime, "measure_result", counted_measure)
+
+
+def test_a_combine_attempt_cancelled_while_it_runs_ends_like_any_cancelled_attempt(
+    schema_url: str,
+    checked: Conn,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("INFO", logger="orqestra.worker")
+    stages = submit_staged(checked, "summing", items=4, batch_size=1)  # 4 parts, 2, then 1
+    target, sibling = stages[1]
+    (top,) = stages[2]
+    cooperative = Cooperative("cancel")
+
+    def combine(ctx: TaskContext, payload: JsonValue) -> JsonValue:
+        if ctx.task_id == target.id:
+            return cooperative.handler(ctx, payload)
+        return summing_combine(ctx, payload)
+
+    reads = StagedReads()
+    reads.install(monkeypatch)
+    with running_worker(schema_url, {"summing": StagedHandlers(summing_part, combine)}) as probe:
+        eventually(lambda: len(cooperative.runs) == 1, "the combine handler")
+        request_cancellation(checked, target.id, grace=GRACE)
+        assert cooperative.observed.wait(WAIT)  # told at the next heartbeat
+        eventually(
+            lambda: (
+                task_states(checked, [target, sibling, top])
+                == [("cancelled", 1), ("succeeded", 1), ("cancelled", 0)]
+            ),
+            "the cancellation and its cascade",
+        )
+    assert probe.terminations == []
+    assert probe.expiries == []
+    assert attempt_rows(checked, target) == [(1, "cancelled", None, None)]  # not revoked
+    assert len(cooperative.runs) == 1
+    # One load per combine attempt started, none after the request; the top never ran.
+    assert reads.loads == [target.job_id, target.job_id]
+    # Only successes are measured: the four parts and the sibling, never the cancellation.
+    assert len(reads.measures) == 5
+    assert "cancellation_requested" in events(caplog)
+
+
+@pytest.mark.parametrize(("pad", "outcome"), [(0, "succeeded"), (2000, "failed")])
+def test_a_combine_attempt_records_its_calls_and_closure_as_a_plain_attempt_does(
+    schema_url: str, checked: Conn, pad: int, outcome: str
+) -> None:
+    # Imported here: that module imports this one.
+    from tests.integration import test_worker_usage_pg as usage
+
+    kind = "summing_metered"
+    sink = UsageSink([kind], {usage.ROUTE: usage.PROVIDER}, prompt_version=usage.PROMPT)
+    metered = usage.Metered(schema_url, sink=sink)
+
+    def combine(ctx: TaskContext, payload: JsonValue) -> JsonValue:
+        made = metered.handler(ctx, {"calls": 2})
+        assert isinstance(made, dict)
+        return {"calls": made["calls"], "pad": "x" * pad}
+
+    stages = submit_staged(checked, kind, items=2, batch_size=1, max_result_bytes=1000)
+    (combine_task,) = stages[1]
+    with running_worker(
+        schema_url,
+        {kind: StagedHandlers(summing_part, combine)},
+        settings=usage.SETTINGS,
+        usage=sink,
+    ) as probe:
+        eventually(
+            lambda: task_states(checked, [combine_task]) == [(outcome, 1)], "the combine task"
+        )
+    assert probe.terminations == []
+    assert metered.made() == 2
+    if outcome == "failed":
+        ((_, state, kind_, error_type, _, _),) = attempts_of(checked, combine_task)
+        assert (state, kind_, error_type) == ("failed", "permanent", TOO_LARGE)
+    recorded = usage.usage_of(checked, combine_task)
+    assert [call.call.intent.call_seq for call in recorded.calls] == [0, 1]
+    assert all(call.result is not None for call in recorded.calls)
+    assert usage.closure(recorded) == (
+        CaptureState.COMPLETE,
+        2,
+        ClosedBy.WORKER,
+        CaptureTier.T3,
+    )
+    assert capture_of(recorded) is AttemptCapture.CLOSED
+    for part in stages[0]:  # the parts made no call and closed empty, as a plain attempt does
+        assert usage.closure(usage.usage_of(checked, part)) == (
+            CaptureState.COMPLETE,
+            0,
+            ClosedBy.WORKER,
+            CaptureTier.T3,
+        )
+
+
+def sized(octets: int) -> dict[str, JsonValue]:
+    """A result whose stored jsonb text is exactly ``octets`` bytes.
+
+    Its keys come out of order and it holds a two-byte character, so neither Python's
+    key order, its compact spacing nor a count of characters gives that size: jsonb
+    stores it as ``{"a": [1, 2], "zz": "é<x...>"}``, 25 bytes before the padding.
+    """
+    return {"zz": "é" + "x" * (octets - 25), "a": [1, 2]}
+
+
+def test_a_result_measured_by_postgresql_passes_at_the_bound_and_fails_one_byte_over(
+    schema_url: str, checked: Conn
+) -> None:
+    stages = submit_staged(checked, "bounded", items=2, batch_size=1, max_result_bytes=1000)
+    at_bound, over = stages[0]
+    assert stored.measure_result(checked, at_bound.job_id, sized(1000)) == (1000, 1000)
+    assert stored.measure_result(checked, at_bound.job_id, sized(1001)) == (1001, 1000)
+    # What Python would measure: compact spacing, or characters rather than bytes.
+    compact = json.dumps(sized(1000), separators=(",", ":"), ensure_ascii=False)
+    assert len(compact.encode()) == 996
+    assert len(json.dumps(sized(1000), ensure_ascii=False)) == 999
+
+    def part(ctx: TaskContext, payload: JsonValue) -> JsonValue:
+        return sized(1000 if ctx.task_id == at_bound.id else 1001)
+
+    with running_worker(schema_url, {"bounded": StagedHandlers(part, summing_combine)}) as probe:
+        eventually(
+            lambda: (
+                [state for state, _ in task_states(checked, [at_bound, over])]
+                == ["succeeded", "failed"]
+            ),
+            "both parts",
+        )
+    assert probe.terminations == []
+    assert rows(
+        checked, f"SELECT {stored.result_size('result')} FROM tasks WHERE id = %s", at_bound.id
+    ) == [(1000,)]
+    ((_, state, kind, error_type, _, _),) = attempts_of(checked, over)
+    assert (state, kind, error_type) == ("failed", "permanent", TOO_LARGE)
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

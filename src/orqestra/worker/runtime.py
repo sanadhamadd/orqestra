@@ -1310,7 +1310,13 @@ class Worker:
                 ),
                 cancellation_observed=False,
             )
-            assert isinstance(too_large, AttemptFailed)  # an Exception is never a signal
+            if not isinstance(too_large, AttemptFailed):  # an Exception is never a signal
+                self._terminate(
+                    ExitCode.DEFECT,
+                    "result_unmeasurable",
+                    "ResultTooLarge did not map to a failure",
+                    running.context,
+                )
             fixed = too_large
             self._event(
                 logging.WARNING, "result_too_large", f"bytes={size} bound={bound}", running.context
