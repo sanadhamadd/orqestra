@@ -295,7 +295,7 @@ def _built(delay: float) -> Worker:
 
 
 def _handler_name(worker: Worker) -> str:
-    return str(worker._registry[JOB_KIND].__qualname__)
+    return str(worker._registry.handler_for(JOB_KIND, None).__qualname__)
 
 
 @pytest.mark.usefixtures("bench_settings")

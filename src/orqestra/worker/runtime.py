@@ -86,7 +86,7 @@ from typing import Any, NoReturn
 import psycopg
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
-from orqestra.domain.jobs import Attempt, AttemptOutcome, JsonValue
+from orqestra.domain.jobs import Attempt, AttemptFailed, AttemptOutcome, AttemptSucceeded, JsonValue
 from orqestra.persistence._shared import owned_transaction
 from orqestra.persistence.jobs import get_job, get_task
 from orqestra.persistence.lifecycle import (
@@ -122,13 +122,23 @@ from orqestra.persistence.provider_usage import (
     record_call_intent,
     record_call_result,
 )
+from orqestra.persistence.stages import (
+    CombineInputsInvalid,
+    combine_input_keys,
+    combine_inputs,
+    measure_result,
+    read_combine_inputs,
+)
 from orqestra.worker.fence import ExitCode, Guard, Watchdog, end_process, local_deadline
 from orqestra.worker.handlers import (
     CancellationSignal,
     ControlPlaneSignal,
     HandlerOutcome,
     HandlerRegistry,
+    ResultTooLarge,
+    StagedHandlers,
     TaskContext,
+    outcome_of_exception,
     run_handler,
 )
 from orqestra.worker.settings import WorkerSettings, server_milliseconds
@@ -526,6 +536,12 @@ class _Running:
     # The latest confirmed exchange with the database: the local clock read before it
     # was sent and the database instant it answered with. None: the claim (DEC-075).
     reference: tuple[float, datetime] | None = None
+    # A staged task's stage and job; None for a plain task (DEC-083).
+    stage: int | None = None
+    job_id: uuid.UUID | None = None
+    # The outcome every completion write records, fixed once before the first of them:
+    # a staged success is measured first and may become ResultTooLarge (DEC-083, F3).
+    fixed: AttemptOutcome | None = None
 
     def local(self, instant: datetime) -> float:
         """A database instant of this attempt on the local clock, never later than it.
@@ -915,20 +931,60 @@ class Worker:
                 if task is None
                 else self._call("read_job", lambda conn: get_job(conn, task.job_id), context)
             )
+            if task is None or job is None or job.kind not in self._registry:
+                self._terminate(
+                    ExitCode.DEFECT,
+                    "claimed_task_unreadable",
+                    "a claimed task, its job or its handler is missing",
+                    context,
+                )
+            inputs = None
+            if self._loads_inputs(job.kind, task.stage):
+                # A third read in this phase, beside read_task and read_job (DEC-083, F2).
+                # Only a combine task whose kind is staged here loads; the refusing
+                # handler (a plain kind here) needs no inputs. As after read_job, _start
+                # looks for a stop before the handler starts.
+                inputs = self._load_inputs(task.job_id, task.payload, context)
         except (psycopg.Error, ConnectionUnavailable) as exc:
-            # Without its payload the handler cannot run.
+            # Without its payload or its inputs the handler cannot run.
             self._event(logging.ERROR, "claimed_task_not_started", type(exc).__name__, context)
             self._hold(attempt, returned)
             return
-        if task is None or job is None or job.kind not in self._registry:
-            self._terminate(
-                ExitCode.DEFECT,
-                "claimed_task_unreadable",
-                "a claimed task, its job or its handler is missing",
-                context,
-            )
-        if not self._start(attempt, anchor, context, task.payload, job.kind):
+        if not self._start(
+            attempt,
+            anchor,
+            context,
+            task.payload,
+            job.kind,
+            task.stage,
+            job_id=task.job_id,
+            inputs=inputs,
+        ):
             self._hold(attempt, returned)
+
+    def _loads_inputs(self, kind: str, stage: int | None) -> bool:
+        """Whether a claimed task of ``kind`` at ``stage`` is a combine task this worker runs."""
+        return stage is not None and stage > 0 and isinstance(self._registry[kind], StagedHandlers)
+
+    def _load_inputs(
+        self, job_id: uuid.UUID, payload: JsonValue, context: Mapping[str, str]
+    ) -> tuple[tuple[str, JsonValue], ...]:
+        """The combine task's inputs in its payload's order; a broken input is a defect.
+
+        Database errors propagate to ``_claim``, which holds the attempt; a call past
+        ``db_operation_timeout`` ends the process (exit 4) in ``_call``.
+        """
+        try:
+            keys = combine_input_keys(payload)
+        except CombineInputsInvalid as invalid:
+            self._terminate(ExitCode.DEFECT, "combine_inputs_invalid", str(invalid), context)
+        rows = self._call(
+            "read_inputs", lambda conn: read_combine_inputs(conn, job_id, keys), context
+        )
+        try:
+            return combine_inputs(keys, rows)
+        except CombineInputsInvalid as invalid:
+            self._terminate(ExitCode.DEFECT, "combine_inputs_invalid", str(invalid), context)
 
     def _settle_abandoned(self) -> None:
         """End an abandoned claim's server process, then hold claims for one lease.
@@ -1037,6 +1093,10 @@ class Worker:
         context: Mapping[str, str],
         payload: JsonValue,
         kind: str,
+        stage: int | None = None,
+        *,
+        job_id: uuid.UUID | None = None,
+        inputs: tuple[tuple[str, JsonValue], ...] | None = None,
     ) -> bool:
         """Start the handler under the ownership guard; False if it must not start.
 
@@ -1056,7 +1116,8 @@ class Worker:
             self._event(logging.ERROR, "claimed_task_not_started", "lease too short", context)
             return False
         token = self._watchdog.arm(Guard.OWNERSHIP, deadline, context)
-        handler = self._registry[kind]
+        # A stage this registry cannot serve runs the fixed refusing handler (DEC-043 note).
+        handler = self._registry.handler_for(kind, stage)
         cancel = threading.Event()  # this attempt's own, unset until a request is confirmed
         task_context = TaskContext(
             attempt.task_id,
@@ -1064,6 +1125,8 @@ class Worker:
             attempt.attempt_number,
             kind,
             CancellationSignal(cancel),
+            stage=stage,
+            inputs=inputs,
         )
         done = threading.Event()
         outcome: list[HandlerOutcome] = []
@@ -1110,6 +1173,8 @@ class Worker:
             cancel=cancel,
             heartbeat_due=anchor + self._settings.heartbeat_interval.total_seconds(),
             usage=usage,
+            stage=stage,
+            job_id=job_id,
         )
         thread.start()
         self._event(logging.INFO, "handler_started", f"kind={kind}", context)
@@ -1200,7 +1265,76 @@ class Worker:
                 f"the handler raised {outcome.signal_type}; nothing was recorded",
                 running.context,
             )
-        self._record(running, outcome)
+        fixed = self._fixed_outcome(running, outcome)
+        if fixed is not None:  # None: the measure failed and is tried again later
+            self._record(running, fixed)
+
+    def _fixed_outcome(self, running: _Running, outcome: AttemptOutcome) -> AttemptOutcome | None:
+        """The outcome every completion write of this attempt records, fixed once (DEC-083).
+
+        A staged task's success is first measured as it would be stored: over its job's
+        ``max_result_bytes`` it becomes a permanent ``ResultTooLarge`` failure. This
+        happens before the first completion write and never after one, so the write and
+        every rewrite after a lost answer carry the same outcome (DEC-047). A failed
+        measuring read wrote nothing and is tried again; a data error is a defect,
+        because ``run_handler`` already refused what ``jsonb`` cannot store.
+        """
+        if running.fixed is not None:
+            return running.fixed
+        job_id = running.job_id
+        if running.stage is None or job_id is None or not isinstance(outcome, AttemptSucceeded):
+            running.fixed = outcome
+            return outcome
+        result = outcome.result
+        try:
+            measured = self._call(
+                "measure_result",
+                lambda conn: measure_result(conn, job_id, result),
+                running.context,
+            )
+        except (psycopg.Error, ConnectionUnavailable) as exc:
+            if isinstance(exc, psycopg.Error) and (
+                (exc.sqlstate or "").startswith("22")
+                or classify_completion_error(exc, connection_closed=self._conn is None)
+                is CompletionError.REJECTED
+            ):
+                self._terminate(
+                    ExitCode.DEFECT,
+                    "result_unmeasurable",
+                    f"the database refused to measure the result ({exc.sqlstate})",
+                    running.context,
+                )
+            self._retry_later(running, "result_unmeasured", type(exc).__name__)
+            return None
+        if measured is None:
+            self._terminate(
+                ExitCode.DEFECT,
+                "result_unmeasurable",
+                "the staged task's job has no staged_jobs row",
+                running.context,
+            )
+        size, bound = measured
+        fixed: AttemptOutcome = outcome
+        if size > bound:
+            too_large = outcome_of_exception(
+                ResultTooLarge(
+                    f"the result is {size} bytes, over the job's max_result_bytes of {bound}"
+                ),
+                cancellation_observed=False,
+            )
+            if not isinstance(too_large, AttemptFailed):  # an Exception is never a signal
+                self._terminate(
+                    ExitCode.DEFECT,
+                    "result_unmeasurable",
+                    "ResultTooLarge did not map to a failure",
+                    running.context,
+                )
+            fixed = too_large
+            self._event(
+                logging.WARNING, "result_too_large", f"bytes={size} bound={bound}", running.context
+            )
+        running.fixed = fixed
+        return fixed
 
     def _record(self, running: _Running, outcome: AttemptOutcome) -> None:
         """Record the outcome; after a lost answer, reconcile it from the evidence first."""
