@@ -33,9 +33,12 @@ from orqestra.worker.handlers import (
     ControlPlaneSignal,
     HandlerCancelled,
     HandlerRegistry,
+    StagedHandlers,
+    StageHandlerMissing,
     TaskContext,
     outcome_of_exception,
     outcome_of_result,
+    refuse_missing_stage,
     run_handler,
     storable_text,
 )
@@ -76,6 +79,8 @@ def test_the_context_carries_no_database_connection_and_is_frozen() -> None:
         "attempt_number",
         "kind",
         "cancellation",
+        "stage",
+        "inputs",
     }
     with pytest.raises(dataclasses.FrozenInstanceError):
         ctx.kind = "other"  # type: ignore[misc]
@@ -758,6 +763,135 @@ def test_a_request_observed_while_the_handler_ran_counts() -> None:
         raise HandlerCancelled
 
     assert run_handler(handler, context(event=event), None) == AttemptCancelled()
+
+
+# --- staged kinds -------------------------------------------------------------------
+
+MISSING = "orqestra.worker.handlers.StageHandlerMissing"
+
+
+def part(ctx: TaskContext, payload: JsonValue) -> JsonValue:
+    return "part"
+
+
+def combine(ctx: TaskContext, payload: JsonValue) -> JsonValue:
+    return "combine"
+
+
+def staged_context(stage: int | None, kind: str = "totals") -> TaskContext:
+    return TaskContext(
+        uuid.uuid4(), uuid.uuid4(), 1, kind, CancellationSignal(threading.Event()), stage=stage
+    )
+
+
+def test_a_plain_context_has_no_stage_and_no_inputs() -> None:
+    ctx = context()
+    assert ctx.stage is None
+    assert ctx.inputs is None
+
+
+def test_a_combine_context_carries_its_inputs_in_order() -> None:
+    inputs: tuple[tuple[str, JsonValue], ...] = (("batch-1", {"n": 1}), ("batch-0", [2]))
+    ctx = TaskContext(
+        uuid.uuid4(),
+        uuid.uuid4(),
+        1,
+        "totals",
+        CancellationSignal(threading.Event()),
+        stage=1,
+        inputs=inputs,
+    )
+    assert ctx.inputs == inputs
+    assert [key for key, _ in ctx.inputs] == ["batch-1", "batch-0"]
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        ctx.inputs = ()  # type: ignore[misc]
+
+
+@pytest.mark.parametrize(
+    ("stage", "inputs", "error", "match"),
+    [
+        (-1, None, ValueError, "stage number"),
+        (True, None, ValueError, "stage number"),
+        ("1", None, ValueError, "stage number"),
+        (None, (("a", 1),), ValueError, "only for a combine task"),
+        (0, (("a", 1),), ValueError, "only for a combine task"),
+        (1, [("a", 1)], TypeError, "tuple of"),
+        (1, (["a", 1],), TypeError, "tuple of"),
+        (1, (("a",),), TypeError, "tuple of"),
+        (1, ((1, 1),), TypeError, "tuple of"),
+    ],
+)
+def test_a_context_refuses_a_bad_stage_or_inputs(
+    stage: Any, inputs: Any, error: type[Exception], match: str
+) -> None:
+    with pytest.raises(error, match=match):
+        TaskContext(
+            uuid.uuid4(),
+            uuid.uuid4(),
+            1,
+            "totals",
+            CancellationSignal(threading.Event()),
+            stage=stage,
+            inputs=inputs,
+        )
+
+
+def test_staged_handlers_need_both_synchronous_handlers() -> None:
+    async def coroutine(ctx: TaskContext, payload: JsonValue) -> JsonValue:
+        return None
+
+    def generator(ctx: TaskContext, payload: JsonValue) -> Iterator[JsonValue]:
+        yield None
+
+    with pytest.raises(TypeError):
+        StagedHandlers(part)  # type: ignore[call-arg]
+    with pytest.raises(TypeError, match="handler for part must be callable"):
+        StagedHandlers(None, combine)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="handler for combine must be callable"):
+        StagedHandlers(part, None)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="handler for part must be a synchronous"):
+        StagedHandlers(coroutine, combine)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="handler for combine must be a synchronous"):
+        StagedHandlers(part, generator)  # type: ignore[arg-type]
+
+
+def test_a_registry_picks_the_handler_for_each_stage() -> None:
+    staged = StagedHandlers(part, combine)
+    registry = HandlerRegistry({"totals": staged, "invoice": echo})
+    assert registry.kinds == ("invoice", "totals")
+    assert registry["totals"] is staged
+    assert registry.handler_for("totals", 0) is part
+    for stage in (1, 2, 15):
+        assert registry.handler_for("totals", stage) is combine
+    assert registry.handler_for("invoice", None) is echo
+    with pytest.raises(KeyError):
+        registry.handler_for("other", None)
+
+
+def test_a_stage_the_registry_cannot_serve_gets_the_refusing_handler() -> None:
+    registry = HandlerRegistry({"totals": StagedHandlers(part, combine), "invoice": echo})
+    assert registry.handler_for("totals", None) is refuse_missing_stage
+    for stage in (0, 1, 15):
+        assert registry.handler_for("invoice", stage) is refuse_missing_stage
+
+
+@pytest.mark.parametrize(
+    ("stage", "reason"),
+    [
+        (None, "registered as staged here; this task is plain"),
+        (0, "registered as plain here; this task is of stage 0"),
+        (3, "registered as plain here; this task is of stage 3"),
+    ],
+)
+def test_the_refusing_handler_fails_the_task_permanently(stage: int | None, reason: str) -> None:
+    outcome = run_handler(refuse_missing_stage, staged_context(stage), {"inputs": []})
+    assert isinstance(outcome, AttemptFailed)
+    assert outcome.kind is FailureKind.PERMANENT
+    assert outcome.error_type == MISSING
+    assert outcome.error_message is not None
+    assert reason in outcome.error_message
+    assert "'totals'" in outcome.error_message
+    assert issubclass(StageHandlerMissing, PermanentError)
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

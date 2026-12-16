@@ -23,6 +23,13 @@ It turns what the handler did into exactly one ``HandlerOutcome``:
 
 Nothing here catches or reclassifies database errors: they happen when the
 worker records the outcome, after this boundary.
+
+A staged job's kind is registered as ``StagedHandlers``: one handler for its parts
+(stage 0) and one combine handler for every stage above. ``HandlerRegistry.handler_for``
+picks the handler for a claimed task's stage. A worker whose registry cannot serve that
+stage (a plain handler for a staged task, or ``StagedHandlers`` for a plain one) runs
+``refuse_missing_stage``, which fails the task permanently through the normal completion
+path, and keeps running.
 """
 
 import inspect
@@ -35,6 +42,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import NoReturn, cast
 
+from orqestra.domain.errors import PermanentError
 from orqestra.domain.jobs import (
     AttemptCancelled,
     AttemptFailed,
@@ -96,6 +104,11 @@ class TaskContext:
 
     ``cancellation`` must be a ``CancellationSignal``, never the worker's event
     itself, so a handler cannot set it.
+
+    ``stage`` is ``None`` for a plain task. ``inputs`` is set only for a combine task
+    (stage 1 or more): its inputs' ``(task_key, result)`` pairs, in the order its
+    payload lists them. The pairs are a tuple, but the results are not deep-frozen,
+    so a handler must treat them as read-only, as it does its payload.
     """
 
     task_id: uuid.UUID
@@ -103,9 +116,28 @@ class TaskContext:
     attempt_number: int
     kind: str
     cancellation: CancellationSignal
+    stage: int | None = None
+    inputs: tuple[tuple[str, JsonValue], ...] | None = None
 
     def __post_init__(self) -> None:
         _require_signal(self.cancellation)
+        _check_stage_and_inputs(self.stage, self.inputs)
+
+
+def _check_stage_and_inputs(stage: object, inputs: object) -> None:
+    if stage is not None and (type(stage) is not int or stage < 0):
+        msg = f"TaskContext.stage must be None or a stage number of 0 or more, got {stage!r}"
+        raise ValueError(msg)
+    if inputs is None:
+        return
+    if stage is None or stage == 0:
+        msg = "TaskContext.inputs are set only for a combine task (stage 1 or more)"
+        raise ValueError(msg)
+    if type(inputs) is not tuple or not all(
+        type(pair) is tuple and len(pair) == 2 and type(pair[0]) is str for pair in inputs
+    ):
+        msg = "TaskContext.inputs must be a tuple of (task_key, result) pairs"
+        raise TypeError(msg)
 
 
 def _require_signal(cancellation: object) -> None:
@@ -118,6 +150,49 @@ def _require_signal(cancellation: object) -> None:
 
 
 type Handler = Callable[[TaskContext, JsonValue], JsonValue]
+
+
+@dataclass(frozen=True, slots=True)
+class StagedHandlers:
+    """The handlers of a staged job kind: ``part`` runs stage 0, ``combine`` every stage above.
+
+    One combine handler serves every stage, so it receives part results at stage 1 and
+    its own results above: a part and a combine step return the same type, and the
+    merge must be associative. Its inputs arrive in the payload's order, so it need not
+    be commutative. Both handlers are required, and each is checked as a plain handler is.
+    """
+
+    part: Handler
+    combine: Handler
+
+    def __post_init__(self) -> None:
+        _check_handler("part", self.part)
+        _check_handler("combine", self.combine)
+
+
+class StageHandlerMissing(PermanentError):  # noqa: N818 - the name is the stored error_type
+    """The worker's registry cannot serve the claimed task's stage; the task fails."""
+
+
+class ResultTooLarge(PermanentError):  # noqa: N818 - the name is the stored error_type
+    """A staged task's result is larger than its job's ``max_result_bytes``."""
+
+
+def refuse_missing_stage(context: TaskContext, payload: JsonValue) -> JsonValue:
+    """The fixed handler for a task whose stage the worker's registry cannot serve.
+
+    A job kind is either staged or plain across a fleet. A worker registered the other
+    way fails the task permanently, through the normal completion path, and keeps
+    running.
+    """
+    if context.stage is None:
+        reason = f"kind {context.kind!r} is registered as staged here; this task is plain"
+    else:
+        reason = (
+            f"kind {context.kind!r} is registered as plain here; this task is of stage "
+            f"{context.stage}"
+        )
+    raise StageHandlerMissing(reason)
 
 
 class HandlerCancelled(Exception):  # noqa: N818 - it reports a stop, not an error
@@ -148,18 +223,22 @@ class ControlPlaneSignal:
 type HandlerOutcome = AttemptOutcome | ControlPlaneSignal
 
 
-class HandlerRegistry(Mapping[str, Handler]):
+type Registered = Handler | StagedHandlers
+
+
+class HandlerRegistry(Mapping[str, Registered]):
     """An immutable map from exact job kinds to the handlers that run them.
 
     It needs at least one kind. Kinds follow the claim's rule (``check_job_kinds``)
-    and match exactly. Each handler must be a synchronous callable: coroutine,
-    generator and async-generator functions are refused. ``kinds`` is what a
-    worker passes to ``claim_next_attempt``; there is no fallback handler.
+    and match exactly. A kind maps to a handler (a plain kind) or to
+    ``StagedHandlers`` (a staged kind). Each handler must be a synchronous callable:
+    coroutine, generator and async-generator functions are refused. ``kinds`` is what
+    a worker passes to ``claim_next_attempt``; there is no fallback handler.
     """
 
     __slots__ = ("_handlers",)
 
-    def __init__(self, handlers: Mapping[str, Handler]) -> None:
+    def __init__(self, handlers: Mapping[str, Registered]) -> None:
         self._handlers = MappingProxyType(_checked_handlers(handlers))
 
     @property
@@ -167,7 +246,21 @@ class HandlerRegistry(Mapping[str, Handler]):
         """The supported job kinds, sorted, for ``claim_next_attempt(..., kinds=...)``."""
         return tuple(self._handlers)
 
-    def __getitem__(self, kind: str) -> Handler:
+    def handler_for(self, kind: str, stage: int | None) -> Handler:
+        """The handler that runs a task of ``kind`` at ``stage`` (``None``: a plain task).
+
+        ``part`` runs stage 0 and ``combine`` every stage above. A stage this registry
+        cannot serve gets ``refuse_missing_stage``. A kind it does not hold raises
+        ``KeyError``, as indexing does.
+        """
+        registered = self._handlers[kind]
+        if isinstance(registered, StagedHandlers):
+            if stage is None:
+                return refuse_missing_stage
+            return registered.part if stage == 0 else registered.combine
+        return registered if stage is None else refuse_missing_stage
+
+    def __getitem__(self, kind: str) -> Registered:
         return self._handlers[kind]
 
     def __iter__(self) -> Iterator[str]:
@@ -180,29 +273,31 @@ class HandlerRegistry(Mapping[str, Handler]):
         return f"HandlerRegistry(kinds={list(self._handlers)!r})"
 
 
-def _checked_handlers(handlers: object) -> dict[str, Handler]:
-    """The handlers by kind, in kind order, checked; raise for anything else."""
+def _checked_handlers(handlers: object) -> dict[str, Registered]:
+    """The handlers by kind, in kind order, checked; raise for anything else.
+
+    A ``StagedHandlers`` value checked its two handlers when it was built.
+    """
     if not isinstance(handlers, Mapping):
         msg = f"handlers must map job kinds to handlers, got {type(handlers).__name__}"
         raise TypeError(msg)
     kinds = check_job_kinds(handlers.keys())
     for kind in kinds:
-        _check_handler(kind, handlers[kind])
-    return {kind: cast(Handler, handlers[kind]) for kind in kinds}
+        if not isinstance(handlers[kind], StagedHandlers):
+            _check_handler(f"kind {kind!r}", handlers[kind])
+    return {kind: cast(Registered, handlers[kind]) for kind in kinds}
 
 
-def _check_handler(kind: str, handler: object) -> None:
+def _check_handler(name: str, handler: object) -> None:
     if not callable(handler):
-        msg = f"the handler for kind {kind!r} must be callable, got {type(handler).__name__}"
+        msg = f"the handler for {name} must be callable, got {type(handler).__name__}"
         raise TypeError(msg)
     if (
         inspect.iscoroutinefunction(handler)
         or inspect.isasyncgenfunction(handler)
         or inspect.isgeneratorfunction(handler)
     ):
-        msg = (
-            f"the handler for kind {kind!r} must be a synchronous function that returns its result"
-        )
+        msg = f"the handler for {name} must be a synchronous function that returns its result"
         raise TypeError(msg)
 
 

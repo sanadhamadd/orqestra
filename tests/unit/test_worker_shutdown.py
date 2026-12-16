@@ -28,9 +28,10 @@ from psycopg import errors
 
 from orqestra.domain.jobs import AttemptSucceeded, JsonValue
 from orqestra.persistence.lifecycle import CompletionEvidence
+from orqestra.persistence.stages import CombineInputRow
 from orqestra.worker import runtime, shutdown
 from orqestra.worker.fence import ExitCode, Expiry, Guard, Watchdog
-from orqestra.worker.handlers import HandlerRegistry
+from orqestra.worker.handlers import HandlerRegistry, StagedHandlers
 from orqestra.worker.runtime import UncontrolledExitError, Worker
 from orqestra.worker.shutdown import run_until_signalled, stop_on_signal
 from tests.unit.test_worker_runtime import (
@@ -62,6 +63,7 @@ def h(monkeypatch: pytest.MonkeyPatch) -> Iterator[Harness]:
 class Task:
     payload: JsonValue = None
     job_id = uuid.UUID(int=3)
+    stage: int | None = None
 
 
 class Job:
@@ -220,6 +222,34 @@ def test_settling_while_draining_disarms_the_drain_guard_at_once(h: Harness) -> 
     assert h.worker._timing().drain_due is None
 
 
+def test_a_staged_success_completed_while_draining_is_measured_written_and_stops(
+    h: Harness,
+) -> None:
+    # B-C2: the measure and the write both fit in shutdown_timeout, so the drain records the
+    # outcome as fixed by the measure, settles and stops cleanly.
+    measured: list[Any] = []
+
+    def measure(conn: Any, job_id: uuid.UUID, result: Any) -> Any:
+        measured.append(result)
+        assert h.worker._stopping_at is not None  # measured after the latch
+        return (5, 100)
+
+    h.monkeypatch.setattr(runtime, "measure_result", measure)
+    complete = completed(h)
+    h.monkeypatch.setattr(runtime, "complete_attempt", complete)
+    running = h.start()
+    running.stage, running.job_id = 0, Task.job_id
+    h.worker.request_stop()
+    h.worker._observe_stop()
+    h.finish_handler(running)
+    h.worker._complete(running)
+    assert measured == [{"ok": True}]
+    assert complete.calls == [AttemptSucceeded({"ok": True})]  # type: ignore[attr-defined]
+    assert h.watchdog.deadline(Guard.DRAIN) is None
+    h.worker.run()  # nothing left to drain: it stops without claiming
+    assert h.worker.finished
+
+
 def test_a_drain_deadline_that_passes_abandons_the_task(h: Harness) -> None:
     with_settings(h, shutdown_timeout=timedelta(seconds=10))
     h.start()
@@ -307,6 +337,32 @@ def test_a_stop_while_the_claimed_task_is_read_leaves_it_unstarted(
         return Job
 
     h.monkeypatch.setattr(runtime, "get_job", read_job_then_stop)
+    h.worker.run()
+    assert h.contexts == []
+    assert "stopped_with_unstarted_claim" in events(caplog)
+
+
+def test_a_stop_while_a_combine_task_s_inputs_are_read_leaves_it_unstarted(
+    h: Harness, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    claims(h, attempt)
+
+    class Combine(Task):
+        stage = 1
+
+    Combine.payload = {"inputs": ["a"]}
+
+    h.monkeypatch.setattr(runtime, "get_task", lambda *a, **k: Combine)
+    h.worker._registry = HandlerRegistry(
+        {"k": StagedHandlers(raising(AssertionError("part")), raising(AssertionError("combine")))}
+    )
+
+    def read_inputs_then_stop(*args: Any, **kwargs: Any) -> Any:
+        h.worker.request_stop()
+        return (CombineInputRow(100, "a", "succeeded", 1, 1),)
+
+    h.monkeypatch.setattr(runtime, "read_combine_inputs", read_inputs_then_stop)
     h.worker.run()
     assert h.contexts == []
     assert "stopped_with_unstarted_claim" in events(caplog)
