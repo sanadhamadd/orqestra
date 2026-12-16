@@ -17,6 +17,7 @@ from orqestra.aggregation.fleet import (
     FleetThresholds,
     KindQueue,
     KindRunning,
+    RevokedCount,
     Severity,
     assess,
 )
@@ -26,7 +27,12 @@ T = FleetThresholds()
 
 
 def snap(**kwargs: object) -> FleetSnapshot:
-    base: dict[str, object] = {"read_at": NOW, "window_s": 900.0, "deadline_margin_s": 60.0}
+    base: dict[str, object] = {
+        "read_at": NOW,
+        "window_s": 900.0,
+        "claim_lookback_s": 900.0,
+        "deadline_margin_share": 0.1,
+    }
     base.update(kwargs)
     return FleetSnapshot(**base)  # type: ignore[arg-type]
 
@@ -41,7 +47,16 @@ FORBIDDEN = {"payload", "result", "results", "data", "shared_data", "error_messa
 
 
 @pytest.mark.parametrize(
-    "cls", [FleetSnapshot, KindQueue, KindRunning, FinishedCount, FailedCount, FleetThresholds]
+    "cls",
+    [
+        FleetSnapshot,
+        KindQueue,
+        KindRunning,
+        FinishedCount,
+        FailedCount,
+        RevokedCount,
+        FleetThresholds,
+    ],
 )
 def test_no_type_has_a_field_for_private_data(cls: type) -> None:
     names = {f.name for f in dataclasses.fields(cls)}
@@ -173,6 +188,20 @@ def test_a_slow_kind_that_is_claimed_is_queue_aging_never_kind_unclaimed() -> No
     assert health.healthy, "a warning alone leaves the fleet healthy"
 
 
+def test_a_kind_busy_with_long_tasks_is_never_unclaimed() -> None:
+    busy = KindRunning("k", running=1)
+    assert codes(assess(snap(queues=(queue("k", 1000.0),), running=(busy,)))) == []
+    aging = assess(snap(queues=(queue("k", 1800.5),), running=(busy,)))
+    assert codes(aging) == [("queue_aging", "k")]
+
+
+def test_a_claim_look_back_shorter_than_unclaimed_after_is_refused() -> None:
+    short = snap(window_s=300.0, claim_lookback_s=300.0)
+    with pytest.raises(ValueError, match="claim_lookback_s"):
+        assess(short)
+    assess(short, FleetThresholds(unclaimed_after_s=300))
+
+
 def test_an_unclaimed_kind_is_reported_once_not_also_as_aging() -> None:
     assert codes(assess(snap(queues=(queue("k", 5000.0),)))) == [("kind_unclaimed", "k")]
 
@@ -214,7 +243,8 @@ def finished(failed: int, succeeded: int) -> FleetSnapshot:
         finished=(
             FinishedCount("k", "failed", failed),
             FinishedCount("k", "succeeded", succeeded),
-        )
+        ),
+        failed=(FailedCount("k", "ProviderError", "permanent", failed),),
     )
 
 
@@ -225,9 +255,66 @@ def test_failures_rising_is_a_share_at_least_the_threshold_over_enough_attempts(
     assert codes(assess(finished(1, 8))) == [], "under failure_min attempts"
 
 
-def test_failed_counts_by_error_type_do_not_change_the_failure_share() -> None:
-    s = dataclasses.replace(finished(1, 9), failed=(FailedCount("k", "TimeoutError", 50),))
-    assert codes(assess(s)) == []
+def classed(permanent: int, transient: int, unclassified: int, succeeded: int) -> FleetSnapshot:
+    failed = permanent + transient + unclassified
+    return snap(
+        finished=(
+            FinishedCount("k", "failed", failed),
+            FinishedCount("k", "succeeded", succeeded),
+        ),
+        failed=(
+            FailedCount("k", "ProviderError", "permanent", permanent),
+            FailedCount("k", "ProviderError", "transient", transient),
+            FailedCount("k", "TypeError", "unclassified", unclassified),
+        ),
+    )
+
+
+def test_failures_rising_counts_permanent_and_unclassified_failures_only() -> None:
+    assert codes(assess(classed(0, 9, 0, 1))) == [], "transient failures are retried"
+    assert codes(assess(classed(2, 9, 2, 7))) == [("failures_rising", "k")]  # 4 of 20
+    assert codes(assess(classed(1, 9, 2, 8))) == []  # 3 of 20
+
+
+def test_the_failure_split_must_add_up_to_the_failed_count() -> None:
+    with pytest.raises(ValueError, match="add up"):
+        snap(
+            finished=(FinishedCount("k", "failed", 2),),
+            failed=(FailedCount("k", "TimeoutError", "permanent", 50),),
+        )
+    with pytest.raises(ValueError, match="add up"):
+        snap(failed=(FailedCount("k", "TimeoutError", "permanent", 1),))
+    with pytest.raises(ValueError, match="add up"):
+        snap(finished=(FinishedCount("k", "revoked", 1),))
+
+
+def test_failure_kinds_and_revocation_reasons_are_closed_sets() -> None:
+    with pytest.raises(ValueError, match="failure_kind"):
+        FailedCount("k", "E", "fatal", 1)
+    with pytest.raises(ValueError, match="reason"):
+        RevokedCount("k", "worker_died", 1)
+
+
+def revoked(lease: int, deadline: int, grace: int, succeeded: int) -> FleetSnapshot:
+    return snap(
+        finished=(
+            FinishedCount("k", "revoked", lease + deadline + grace),
+            FinishedCount("k", "succeeded", succeeded),
+        ),
+        revoked=(
+            RevokedCount("k", "lease_expired", lease),
+            RevokedCount("k", "deadline_exceeded", deadline),
+            RevokedCount("k", "cancellation_grace_expired", grace),
+        ),
+    )
+
+
+def test_revocations_rising_counts_ended_leases_and_deadlines_not_cancellations() -> None:
+    assert codes(assess(revoked(0, 0, 9, 1))) == [], "a requested cancellation's grace"
+    assert codes(assess(revoked(1, 0, 0, 9))) == [("revocations_rising", "k")]
+    assert codes(assess(revoked(0, 1, 0, 9))) == [("revocations_rising", "k")]
+    assert codes(assess(revoked(0, 1, 0, 10))) == [], "under the share"
+    assert codes(assess(revoked(1, 0, 0, 8))) == [], "under failure_min attempts"
 
 
 def test_findings_sort_errors_first_then_code_then_kind() -> None:
@@ -260,8 +347,13 @@ def test_as_dict_is_json_and_holds_every_figure() -> None:
         queues=(KindQueue("k", queued=3, eligible=1, oldest_eligible_age_s=2.5, blocked=4),),
         running=(KindRunning("k", running=2, expired_unrevoked=1, cancel_requested=1),),
         recovery_lag_s=1.0,
-        finished=(FinishedCount("k", "succeeded", 7),),
-        failed=(FailedCount("k", "ValueError", 2),),
+        finished=(
+            FinishedCount("k", "succeeded", 7),
+            FinishedCount("k", "failed", 2),
+            FinishedCount("k", "revoked", 1),
+        ),
+        failed=(FailedCount("k", "ValueError", "permanent", 2),),
+        revoked=(RevokedCount("k", "deadline_exceeded", 1),),
         claimed_kinds=frozenset({"k"}),
         workers_seen=3,
         read_seconds=0.02,
@@ -281,7 +373,11 @@ def test_as_dict_is_json_and_holds_every_figure() -> None:
         }
     ]
     assert view["running"][0]["expired_unrevoked"] == 1
-    assert view["failed_in_window"] == [{"kind": "k", "error_type": "ValueError", "count": 2}]
+    assert view["failed_in_window"] == [
+        {"kind": "k", "error_type": "ValueError", "failure_kind": "permanent", "count": 2}
+    ]
+    assert view["revoked_in_window"] == [{"kind": "k", "reason": "deadline_exceeded", "count": 1}]
+    assert (view["claim_lookback_seconds"], view["deadline_margin_share"]) == (900.0, 0.1)
     assert view["workers_seen_in_window"] == 3
 
 
@@ -293,6 +389,8 @@ def random_snapshot(rng: random.Random) -> FleetSnapshot:
     queues = []
     running = []
     finished = []
+    failed = []
+    revoked = []
     for kind in kinds:
         queued = rng.randint(0, 50)
         eligible = rng.randint(0, queued)
@@ -304,14 +402,21 @@ def random_snapshot(rng: random.Random) -> FleetSnapshot:
         running.append(
             KindRunning(kind, n, rng.randint(0, n), rng.randint(0, n), rng.randint(0, n))
         )
-        for state in ("succeeded", "failed", "cancelled"):
-            if rng.random() < 0.7:
-                finished.append(FinishedCount(kind, state, rng.randint(0, 30)))
+        if rng.random() < 0.7:
+            finished.append(FinishedCount(kind, "succeeded", rng.randint(0, 30)))
+        split = {fk: rng.randint(0, 6) for fk in ("permanent", "transient", "unclassified")}
+        failed += [FailedCount(kind, "E", fk, n) for fk, n in split.items()]
+        finished.append(FinishedCount(kind, "failed", sum(split.values())))
+        reasons = {r: rng.randint(0, 4) for r in ("lease_expired", "cancellation_grace_expired")}
+        revoked += [RevokedCount(kind, r, n) for r, n in reasons.items()]
+        finished.append(FinishedCount(kind, "revoked", sum(reasons.values())))
     expired_any = any(r.expired_unrevoked for r in running)
     return snap(
         queues=tuple(queues),
         running=tuple(running),
         finished=tuple(finished),
+        failed=tuple(failed),
+        revoked=tuple(revoked),
         recovery_lag_s=rng.choice([0.0, 300.0, 301.0, 5000.0]) if expired_any else None,
         claimed_kinds=frozenset(k for k in kinds if rng.random() < 0.5),
         workers_seen=rng.randint(0, 9),
@@ -332,6 +437,7 @@ def test_assess_is_total_deterministic_and_sorted_over_generated_snapshots() -> 
             assert f.code in FindingCode
             if f.code is FindingCode.KIND_UNCLAIMED:
                 assert f.kind not in s.claimed_kinds
+                assert all(r.running == 0 for r in s.running if r.kind == f.kind)
         json.dumps(first.as_dict())
 
 

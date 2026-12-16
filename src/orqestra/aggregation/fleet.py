@@ -15,9 +15,15 @@ What it says, and what it does not:
   own instant (``read_at``), in the database, never from a local clock.
   ``assess`` takes no clock, so the same snapshot always gives the same
   findings.
-- **Claims, not workers.** The database records which kinds were *claimed* in
-  the window, not which kinds a worker supports. ``kind_unclaimed`` therefore
-  means "no claim seen", and an idle worker is invisible.
+- **Claims, not workers.** The database records which kinds were *claimed*,
+  not which kinds a worker supports. ``kind_unclaimed`` therefore means "no
+  claim seen and nothing running", and an idle worker is invisible. The claim
+  look-back must reach at least ``unclaimed_after_s``, or ``assess`` refuses.
+- **Failures by class, revocations by reason.** A failure is ``transient``,
+  ``permanent`` or ``unclassified``; only the last two count towards
+  ``failures_rising``. A revocation for an ended lease or deadline is the sign
+  of a dead or stuck worker and counts towards ``revocations_rising``; one at
+  the end of a requested cancellation's grace does not.
 - **Windowed figures are snapshots.** Nothing is kept between reads, so no
   figure is a monotonic counter.
 
@@ -43,6 +49,7 @@ class FindingCode(StrEnum):
     QUEUE_AGING = "queue_aging"
     DEADLINE_PRESSURE = "deadline_pressure"
     FAILURES_RISING = "failures_rising"
+    REVOCATIONS_RISING = "revocations_rising"
 
 
 class Severity(StrEnum):
@@ -64,10 +71,19 @@ _SEVERITY_OF = {
     FindingCode.QUEUE_AGING: Severity.WARNING,
     FindingCode.DEADLINE_PRESSURE: Severity.WARNING,
     FindingCode.FAILURES_RISING: Severity.WARNING,
+    FindingCode.REVOCATIONS_RISING: Severity.WARNING,
 }
 
 FAILED_STATE = "failed"
-"""The attempt state counted as a failure by ``failures_rising``."""
+REVOKED_STATE = "revoked"
+FAILURE_KINDS = frozenset({"transient", "permanent", "unclassified"})
+"""Migration 0001's closed set of ``attempts.failure_kind``."""
+COUNTED_FAILURE_KINDS = frozenset({"permanent", "unclassified"})
+"""The failures ``failures_rising`` counts: a transient one is retried."""
+REVOKED_REASONS = frozenset({"lease_expired", "deadline_exceeded", "cancellation_grace_expired"})
+"""Migration 0003's closed set of ``attempts.revoked_reason``."""
+COUNTED_REVOKED_REASONS = frozenset({"lease_expired", "deadline_exceeded"})
+"""The revocations ``revocations_rising`` counts: a dead or stuck worker's."""
 
 
 def _count(name: str, value: int) -> None:
@@ -94,9 +110,10 @@ class KindQueue:
     """Live tasks of one kind that no attempt is running.
 
     ``queued`` counts every queued task; ``eligible`` those whose retry delay
-    has passed; ``oldest_eligible_age_s`` is the age of the oldest eligible one
-    (``None`` when none is eligible); ``blocked`` counts staged tasks waiting
-    for their stage's barrier.
+    has passed; ``oldest_eligible_age_s`` is how long the oldest eligible one has
+    been eligible, measured from ``greatest(updated_at, available_at)`` so that a
+    requeued task does not read as old (``None`` when none is eligible);
+    ``blocked`` counts staged tasks waiting for their stage's barrier.
     """
 
     kind: str
@@ -127,8 +144,9 @@ class KindRunning:
     """Running attempts of one kind.
 
     ``expired_unrevoked`` counts attempts whose lease has ended but that no
-    sweep has revoked yet; ``near_deadline`` those whose deadline falls within
-    the read's margin; ``cancel_requested`` those whose task has a pending
+    sweep has revoked yet; ``near_deadline`` those whose remaining time is within
+    the read's ``deadline_margin_share`` of their own span (``deadline_at -
+    started_at``); ``cancel_requested`` those whose task has a pending
     cancellation request.
     """
 
@@ -164,16 +182,34 @@ class FinishedCount:
 
 @dataclass(frozen=True, slots=True)
 class FailedCount:
-    """Failed attempts of one kind in the window with one ``error_type``."""
+    """Failed attempts of one kind in the window, by ``error_type`` and ``failure_kind``."""
 
     kind: str
     error_type: str
+    failure_kind: str
     count: int
 
     def __post_init__(self) -> None:
         _kind(self.kind)
         if type(self.error_type) is not str or not self.error_type.strip():
             raise ValueError("error_type must be a non-blank string")
+        if self.failure_kind not in FAILURE_KINDS:
+            raise ValueError(f"failure_kind must be one of {sorted(FAILURE_KINDS)}")
+        _count("count", self.count)
+
+
+@dataclass(frozen=True, slots=True)
+class RevokedCount:
+    """Attempts of one kind revoked in the window with one ``revoked_reason``."""
+
+    kind: str
+    reason: str
+    count: int
+
+    def __post_init__(self) -> None:
+        _kind(self.kind)
+        if self.reason not in REVOKED_REASONS:
+            raise ValueError(f"reason must be one of {sorted(REVOKED_REASONS)}")
         _count("count", self.count)
 
 
@@ -185,25 +221,50 @@ def _unique(name: str, keys: Iterable[tuple[str, ...]]) -> None:
         seen.add(key)
 
 
+def _share(name: str, value: float) -> None:
+    if type(value) not in (int, float) or not 0 < value <= 1:
+        raise ValueError(f"{name} must be within (0, 1]")
+
+
+def _adds_up(
+    finished: Iterable[FinishedCount],
+    state: str,
+    parts: Iterable[FailedCount] | Iterable[RevokedCount],
+) -> None:
+    totals = {f.kind: f.count for f in finished if f.state == state}
+    split: dict[str, int] = {}
+    for part in parts:
+        split[part.kind] = split.get(part.kind, 0) + part.count
+    for kind in set(totals) | set(split):
+        if totals.get(kind, 0) != split.get(kind, 0):
+            raise ValueError(f"the {state} attempts of {kind!r} do not add up to their split")
+
+
 @dataclass(frozen=True, slots=True)
 class FleetSnapshot:
     """What one consistent read says about the fleet.
 
-    ``read_at`` is the database's instant for the read, in UTC.
-    ``recovery_lag_s`` is how long ago the oldest unrevoked lease ended
+    ``read_at`` is the database's one instant for the read, in UTC: every age is
+    measured against it. ``window_s`` bounds the finished, failed and revoked
+    counts. ``recovery_lag_s`` is how long ago the oldest unrevoked lease ended
     (``None`` when no lease has ended unrevoked). ``claimed_kinds`` are the
-    kinds of which some attempt started in the window. ``read_seconds`` is how
-    long the read took, when measured.
+    kinds of which some attempt started within ``claim_lookback_s``.
+    ``read_seconds`` is how long the read took, when measured.
+
+    The failed and revoked counts of a kind add up to its ``failed`` and
+    ``revoked`` finished counts.
     """
 
     read_at: datetime
     window_s: float
-    deadline_margin_s: float
+    claim_lookback_s: float
+    deadline_margin_share: float
     queues: tuple[KindQueue, ...] = ()
     running: tuple[KindRunning, ...] = ()
     recovery_lag_s: float | None = None
     finished: tuple[FinishedCount, ...] = ()
     failed: tuple[FailedCount, ...] = ()
+    revoked: tuple[RevokedCount, ...] = ()
     claimed_kinds: frozenset[str] = frozenset()
     workers_seen: int = 0
     read_seconds: float | None = None
@@ -212,10 +273,11 @@ class FleetSnapshot:
         if not isinstance(self.read_at, datetime) or self.read_at.utcoffset() is None:
             raise ValueError("read_at must be an aware datetime")
         object.__setattr__(self, "read_at", self.read_at.astimezone(UTC))
-        _seconds("window_s", self.window_s, optional=False)
-        _seconds("deadline_margin_s", self.deadline_margin_s, optional=False)
-        if self.window_s <= 0:
-            raise ValueError("window_s must be positive")
+        for name in ("window_s", "claim_lookback_s"):
+            _seconds(name, getattr(self, name), optional=False)
+            if getattr(self, name) <= 0:
+                raise ValueError(f"{name} must be positive")
+        _share("deadline_margin_share", self.deadline_margin_share)
         _seconds("recovery_lag_s", self.recovery_lag_s)
         _seconds("read_seconds", self.read_seconds)
         _count("workers_seen", self.workers_seen)
@@ -224,6 +286,7 @@ class FleetSnapshot:
             ("running", KindRunning),
             ("finished", FinishedCount),
             ("failed", FailedCount),
+            ("revoked", RevokedCount),
         ):
             items = tuple(getattr(self, name))
             if not all(type(item) is cls for item in items):
@@ -236,7 +299,10 @@ class FleetSnapshot:
         _unique("queues", ((q.kind,) for q in self.queues))
         _unique("running", ((r.kind,) for r in self.running))
         _unique("finished", ((f.kind, f.state) for f in self.finished))
-        _unique("failed", ((f.kind, f.error_type) for f in self.failed))
+        _unique("failed", ((f.kind, f.error_type, f.failure_kind) for f in self.failed))
+        _unique("revoked", ((r.kind, r.reason) for r in self.revoked))
+        _adds_up(self.finished, FAILED_STATE, self.failed)
+        _adds_up(self.finished, REVOKED_STATE, self.revoked)
         expired = sum(r.expired_unrevoked for r in self.running)
         if (expired == 0) != (self.recovery_lag_s is None):
             raise ValueError("recovery_lag_s is given exactly when a lease ended unrevoked")
@@ -251,6 +317,7 @@ class FleetThresholds:
     queue_age_s: float = 30 * 60
     deadline_share: float = 0.5
     failure_share: float = 0.2
+    revocation_share: float = 0.1
     failure_min: int = 10
 
     def __post_init__(self) -> None:
@@ -259,10 +326,8 @@ class FleetThresholds:
             _seconds(name, value, optional=False)
             if value <= 0:
                 raise ValueError(f"{name} must be positive")
-        for name in ("deadline_share", "failure_share"):
-            value = getattr(self, name)
-            if type(value) not in (int, float) or not 0 < value <= 1:
-                raise ValueError(f"{name} must be within (0, 1]")
+        for name in ("deadline_share", "failure_share", "revocation_share"):
+            _share(name, getattr(self, name))
         if type(self.failure_min) is not int or self.failure_min < 1:
             raise ValueError("failure_min must be a positive int")
 
@@ -321,7 +386,8 @@ class FleetHealth:
             "healthy": self.healthy,
             "read_at": s.read_at.isoformat(),
             "window_seconds": s.window_s,
-            "deadline_margin_seconds": s.deadline_margin_s,
+            "claim_lookback_seconds": s.claim_lookback_s,
+            "deadline_margin_share": s.deadline_margin_share,
             "findings": [f.as_dict() for f in self.findings],
             "queues": [
                 {
@@ -351,32 +417,59 @@ class FleetHealth:
                 for f in sorted(s.finished, key=lambda f: (f.kind, f.state))
             ],
             "failed_in_window": [
-                {"kind": f.kind, "error_type": f.error_type, "count": f.count}
-                for f in sorted(s.failed, key=lambda f: (f.kind, f.error_type))
+                {
+                    "kind": f.kind,
+                    "error_type": f.error_type,
+                    "failure_kind": f.failure_kind,
+                    "count": f.count,
+                }
+                for f in sorted(s.failed, key=lambda f: (f.kind, f.error_type, f.failure_kind))
+            ],
+            "revoked_in_window": [
+                {"kind": r.kind, "reason": r.reason, "count": r.count}
+                for r in sorted(s.revoked, key=lambda r: (r.kind, r.reason))
             ],
             "workers_seen_in_window": s.workers_seen,
             "read_seconds": s.read_seconds,
         }
 
 
-def _finished_by_kind(finished: Iterable[FinishedCount]) -> Mapping[str, tuple[int, int]]:
-    totals: dict[str, tuple[int, int]] = {}
-    for f in finished:
-        total, failed = totals.get(f.kind, (0, 0))
-        totals[f.kind] = (total + f.count, failed + (f.count if f.state == FAILED_STATE else 0))
-    return totals
+def _by_kind(snapshot: FleetSnapshot) -> Mapping[str, tuple[int, int, int]]:
+    """Per kind: attempts finished in the window, counted failures, counted revocations."""
+    totals: dict[str, list[int]] = {}
+    for f in snapshot.finished:
+        totals.setdefault(f.kind, [0, 0, 0])[0] += f.count
+    for failed in snapshot.failed:
+        if failed.failure_kind in COUNTED_FAILURE_KINDS:
+            totals.setdefault(failed.kind, [0, 0, 0])[1] += failed.count
+    for revoked in snapshot.revoked:
+        if revoked.reason in COUNTED_REVOKED_REASONS:
+            totals.setdefault(revoked.kind, [0, 0, 0])[2] += revoked.count
+    return {kind: (t[0], t[1], t[2]) for kind, t in totals.items()}
 
 
 def assess(snapshot: FleetSnapshot, thresholds: FleetThresholds | None = None) -> FleetHealth:
-    """Judge ``snapshot`` against ``thresholds`` (the defaults when ``None``)."""
+    """Judge ``snapshot`` against ``thresholds`` (the defaults when ``None``).
+
+    Refuses a snapshot whose claim look-back is shorter than ``unclaimed_after_s``:
+    it could not tell an unclaimed kind from one claimed just before it began.
+    """
     t = thresholds if thresholds is not None else FleetThresholds()
+    if snapshot.claim_lookback_s < t.unclaimed_after_s:
+        msg = "the snapshot's claim_lookback_s is shorter than unclaimed_after_s"
+        raise ValueError(msg)
     findings: list[Finding] = []
+    working = {r.kind for r in snapshot.running if r.running > 0}
 
     for q in snapshot.queues:
         age = q.oldest_eligible_age_s
         if age is None:
             continue
-        unclaimed = q.kind not in snapshot.claimed_kinds and age > t.unclaimed_after_s
+        unclaimed = (
+            q.kind not in snapshot.claimed_kinds
+            and q.kind not in working
+            and age > t.unclaimed_after_s
+        )
         if unclaimed:
             findings.append(
                 Finding(FindingCode.KIND_UNCLAIMED, q.kind, float(age), float(t.unclaimed_after_s))
@@ -401,13 +494,21 @@ def assess(snapshot: FleetSnapshot, thresholds: FleetThresholds | None = None) -
                 Finding(FindingCode.DEADLINE_PRESSURE, r.kind, share, float(t.deadline_share))
             )
 
-    for kind, (total, failed) in _finished_by_kind(snapshot.finished).items():
+    for kind, (total, failed, revoked) in _by_kind(snapshot).items():
         if total < t.failure_min:
             continue
-        share = failed / total
-        if share >= t.failure_share:
+        if failed / total >= t.failure_share:
             findings.append(
-                Finding(FindingCode.FAILURES_RISING, kind, share, float(t.failure_share))
+                Finding(FindingCode.FAILURES_RISING, kind, failed / total, float(t.failure_share))
+            )
+        if revoked / total >= t.revocation_share:
+            findings.append(
+                Finding(
+                    FindingCode.REVOCATIONS_RISING,
+                    kind,
+                    revoked / total,
+                    float(t.revocation_share),
+                )
             )
 
     findings.sort(key=Finding.sort_key)

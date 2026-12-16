@@ -91,7 +91,9 @@ def _families(health: FleetHealth) -> list[_Family]:
         ),
         _Family(
             "orqestra_attempts_near_deadline",
-            f"Running attempts whose deadline is within {_number(s.deadline_margin_s)} s.",
+            "Running attempts with at most "
+            f"{_number(s.deadline_margin_share * 100)}% of their own span left "
+            "before their deadline.",
             _sorted(((("kind", r.kind),), r.near_deadline) for r in s.running),
         ),
         _Family(
@@ -101,8 +103,23 @@ def _families(health: FleetHealth) -> list[_Family]:
         ),
         _Family(
             "orqestra_attempts_failed_window",
-            "Failed attempts by job kind and error type" + window + ".",
-            _sorted(((("kind", f.kind), ("error_type", f.error_type)), f.count) for f in s.failed),
+            "Failed attempts by job kind, error type and failure kind" + window + ".",
+            _sorted(
+                (
+                    (
+                        ("kind", f.kind),
+                        ("error_type", f.error_type),
+                        ("failure_kind", f.failure_kind),
+                    ),
+                    f.count,
+                )
+                for f in s.failed
+            ),
+        ),
+        _Family(
+            "orqestra_attempts_revoked_window",
+            "Revoked attempts by job kind and reason" + window + ".",
+            _sorted(((("kind", r.kind), ("reason", r.reason)), r.count) for r in s.revoked),
         ),
         _Family(
             "orqestra_workers_seen_window",

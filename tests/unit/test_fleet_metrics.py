@@ -13,6 +13,7 @@ from orqestra.aggregation.fleet import (
     FleetSnapshot,
     KindQueue,
     KindRunning,
+    RevokedCount,
     assess,
 )
 from orqestra.aggregation.fleet_metrics import escape_label_value, render_openmetrics
@@ -70,7 +71,12 @@ def parse(text: str) -> dict[str, list[tuple[dict[str, str], float]]]:
 
 
 def snap(**kwargs: object) -> FleetSnapshot:
-    base: dict[str, object] = {"read_at": NOW, "window_s": 900.0, "deadline_margin_s": 60.0}
+    base: dict[str, object] = {
+        "read_at": NOW,
+        "window_s": 900.0,
+        "claim_lookback_s": 900.0,
+        "deadline_margin_share": 0.1,
+    }
     base.update(kwargs)
     return FleetSnapshot(**base)  # type: ignore[arg-type]
 
@@ -92,8 +98,13 @@ def test_every_figure_is_rendered_with_its_labels() -> None:
         ),
         running=(KindRunning("k", running=2, expired_unrevoked=1, near_deadline=2),),
         recovery_lag_s=400.0,
-        finished=(FinishedCount("k", "succeeded", 7),),
-        failed=(FailedCount("k", "ValueError", 2),),
+        finished=(
+            FinishedCount("k", "succeeded", 7),
+            FinishedCount("k", "failed", 2),
+            FinishedCount("k", "revoked", 1),
+        ),
+        failed=(FailedCount("k", "ValueError", "transient", 2),),
+        revoked=(RevokedCount("k", "lease_expired", 1),),
         workers_seen=3,
         read_seconds=0.125,
     )
@@ -108,19 +119,23 @@ def test_every_figure_is_rendered_with_its_labels() -> None:
     assert f["orqestra_queue_oldest_age_seconds"] == [({"kind": "k"}, 2000.5)]
     assert f["orqestra_attempts_expired_unrevoked"] == [({"kind": "k"}, 1)]
     assert f["orqestra_recovery_lag_seconds"] == [({}, 400.0)]
-    assert f["orqestra_attempts_failed_window"] == [({"kind": "k", "error_type": "ValueError"}, 2)]
+    assert f["orqestra_attempts_failed_window"] == [
+        ({"kind": "k", "error_type": "ValueError", "failure_kind": "transient"}, 2)
+    ]
+    assert f["orqestra_attempts_revoked_window"] == [({"kind": "k", "reason": "lease_expired"}, 1)]
     assert f["orqestra_fleet_read_seconds"] == [({}, 0.125)]
     assert f["orqestra_fleet_healthy"] == [({}, 0.0)]
     assert sorted((d["code"], d["kind"], d["severity"]) for d, _ in f["orqestra_finding"]) == [
         ("deadline_pressure", "k", "warning"),
-        ("kind_unclaimed", "k", "error"),
-        ("recovery_lagging", "", "error"),
+        ("queue_aging", "k", "warning"),  # k is running, so never unclaimed
+        ("recovery_lagging", "", "error"),  # a fleet-wide finding has an empty kind
+        ("revocations_rising", "k", "warning"),
     ]
 
 
 def test_windowed_figures_say_they_are_not_counters() -> None:
     text = render_openmetrics(assess(snap()))
-    for name in ("finished_window", "failed_window", "workers_seen_window"):
+    for name in ("finished_window", "failed_window", "revoked_window", "workers_seen_window"):
         help_line = next(
             line
             for line in text.splitlines()
