@@ -62,6 +62,7 @@ from tests.integration.test_worker_runtime import (
     row_locked,
     rows,
     submit,
+    submit_staged,
     task_states,
 )
 from tests.integration.worker_process import HANDLER_RUNS, PROVIDER_INVOCATIONS
@@ -1076,6 +1077,28 @@ def test_a_killed_worker_mid_batch_leaves_no_call_without_its_row(
     assert_t3_recovery_closure(usage)
     assert no_call_without_its_row(usage_db)
     assert no_failure_recorded(usage_db, task)
+
+
+# --- a staged job across processes (DEC-083) -------------------------------------------------
+
+
+def test_two_workers_run_a_staged_job_of_three_stages_to_its_top(
+    handler_db: Conn, start: Any
+) -> None:
+    stages = submit_staged(handler_db, "summing")  # 4 parts, then 2 combine tasks, then 1
+    assert sorted(stages) == [0, 1, 2]
+    tasks = [task for stage in sorted(stages) for task in stages[stage]]
+    workers = [start() for _ in range(2)]
+    eventually(
+        lambda: all(state == "succeeded" for state, _ in task_states(handler_db, tasks)),
+        "the whole job",
+    )
+    (top,) = stages[2]
+    ((result,),) = rows(handler_db, "SELECT result FROM tasks WHERE id = %s", top.id)
+    assert result == {"first": stages[1][0].task_key, "sum": 28}
+    for worker in workers:
+        lines = stop(worker)
+        assert not any(line.get("event") == "combine_inputs_invalid" for line in lines)
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

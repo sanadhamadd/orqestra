@@ -57,6 +57,10 @@ READS_OUTSIDE_OWNED = frozenset(
         ("snapshots", "JobBatchSnapshot.usage_totals"),
         ("snapshots", "JobBatchSnapshot.max_attempts_total"),
         ("snapshots", "job_batch_snapshot"),
+        # A combine task's inputs and a result's size (DEC-083): sizes, states and
+        # results, no instants, so no lease, deadline or retry arithmetic.
+        ("stages", "measure_result"),
+        ("stages", "read_combine_inputs"),
     }
 )
 CURSOR_MAKERS = frozenset(

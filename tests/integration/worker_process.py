@@ -20,7 +20,9 @@ test through their own connection to ``ORQESTRA_TEST_HANDLER_URL``:
   attempt, ``payload["calls"]`` in any later one. Its billable provider double
   first records, in ``provider_invocations``, whether the call's intent row had
   committed (read on its own connection); with ``payload["gate"]`` it then waits
-  for that advisory lock, so the call stays in flight.
+  for that advisory lock, so the call stays in flight;
+- ``summing``: a staged kind (DEC-083). Each part sums its items' ``n``; each
+  combine task sums its inputs' sums and names its first input.
 """
 
 import functools
@@ -41,7 +43,13 @@ from orqestra.calls.recording import MAX_CALL_SEQ
 from orqestra.domain.errors import TransientError
 from orqestra.domain.jobs import JsonValue
 from orqestra.logging import configure_logging
-from orqestra.worker.handlers import Handler, HandlerCancelled, HandlerRegistry, TaskContext
+from orqestra.worker.handlers import (
+    Handler,
+    HandlerCancelled,
+    HandlerRegistry,
+    StagedHandlers,
+    TaskContext,
+)
 from orqestra.worker.runtime import Worker, connect_supervisor
 from orqestra.worker.settings import WorkerSettings
 from orqestra.worker.shutdown import run_until_signalled
@@ -145,6 +153,31 @@ def metered(sink: UsageSink) -> Handler:
     return handle
 
 
+def _sum_of(values: list[JsonValue], key: str) -> int:
+    total = 0
+    for value in values:
+        assert isinstance(value, dict)
+        number = value[key]
+        assert isinstance(number, int)
+        total += number
+    return total
+
+
+def summing_part(context: TaskContext, payload: JsonValue) -> JsonValue:
+    assert isinstance(payload, dict)
+    items = payload["items"]
+    assert isinstance(items, list)
+    return {"sum": _sum_of(items, "n")}
+
+
+def summing_combine(context: TaskContext, payload: JsonValue) -> JsonValue:
+    assert context.inputs is not None
+    return {
+        "first": context.inputs[0][0],
+        "sum": _sum_of([result for _, result in context.inputs], "sum"),
+    }
+
+
 def main() -> None:
     configure_logging("INFO")
     settings = WorkerSettings(_env_file=None)
@@ -156,6 +189,7 @@ def main() -> None:
             "cooperative": cooperative,
             "flaky": flaky,
             "metered": metered(sink),
+            "summing": StagedHandlers(summing_part, summing_combine),
         }
     )
     url = os.environ["ORQESTRA_TEST_WORKER_URL"]

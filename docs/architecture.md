@@ -133,6 +133,13 @@ stage's `job_stages` row:
 - **Cascade.** A failure or cancellation cancels the `blocked` tasks of every stage above.
   The task's siblings in its own stage still run.
 
+A worker runs a staged kind with one handler per stage (DEC-083): the part handler for stage 0
+and the combine handler above it. Before a combine task's handler starts, the supervisor reads
+its inputs in one bounded statement and passes them in the payload's order; a broken input ends
+the worker as a defect. Before a staged success is first written, the supervisor measures it
+against `max_result_bytes`, and that outcome, or `ResultTooLarge`, is the one every write and
+rewrite records.
+
 `succeeded`, `failed` and `cancelled` are final. A job has no stored state: its status is derived
 from its tasks (DEC-022, DEC-031).
 

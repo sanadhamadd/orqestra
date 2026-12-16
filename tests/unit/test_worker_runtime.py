@@ -35,12 +35,19 @@ from orqestra.persistence.lifecycle import (
     NotFoundError,
     StaleAttemptError,
 )
+from orqestra.persistence.stages import (
+    CombineInputRow,
+    CombineInputsInvalid,
+    combine_input_keys,
+    combine_inputs,
+)
 from orqestra.worker import runtime
 from orqestra.worker.fence import ExitCode, Expiry, Guard, Watchdog
 from orqestra.worker.handlers import (
     ControlPlaneSignal,
     HandlerCancelled,
     HandlerRegistry,
+    StagedHandlers,
     TaskContext,
 )
 from orqestra.worker.runtime import (
@@ -672,7 +679,9 @@ def test_a_renewed_fence_no_longer_carries_the_claims_latency(harness: Harness) 
     harness.worker._settings = tight
     # The claim was sent at local 100.0 and reached the database 1 s later: its
     # instant T0 is really local 101.0, but the claim's fence is mapped from 100.0.
-    harness.worker._start(attempt(lease_seconds=10.5), 100.0, {"worker_id": "worker-1"}, {}, "k")
+    harness.worker._start(
+        attempt(lease_seconds=10.5), 100.0, {"worker_id": "worker-1"}, {}, "k", None
+    )
     running = running_of(harness.worker)
     assert harness.deadline() == 100.0 + 10.5 - 3.0
     assert running.heartbeat_due == 105.0  # same clock read as the fence: the latency cancels
@@ -939,6 +948,45 @@ def test_handler_failures_are_classified_as_before(monkeypatch: pytest.MonkeyPat
     assert failure.kind is FailureKind.TRANSIENT
 
 
+@pytest.mark.parametrize(
+    ("registered", "stage", "seen"),
+    [("plain", 2, None), ("staged", None, None), ("staged", 0, "part"), ("staged", 3, "combine")],
+)
+def test_the_handler_is_chosen_by_the_claimed_task_s_stage(
+    monkeypatch: pytest.MonkeyPatch, registered: str, stage: int | None, seen: str | None
+) -> None:
+    harness = Harness(monkeypatch)
+    worker = harness.worker
+    stages: list[int | None] = []
+
+    def handler(name: str) -> Callable[[TaskContext, JsonValue], JsonValue]:
+        def run(ctx: TaskContext, payload: JsonValue) -> JsonValue:
+            stages.append(ctx.stage)
+            return name
+
+        return run
+
+    worker._registry = HandlerRegistry(
+        {"k": handler("plain")}
+        if registered == "plain"
+        else {"k": StagedHandlers(handler("part"), handler("combine"))}
+    )
+    worker._start(attempt(), 100.0, {}, {}, "k", stage)
+    running = running_of(worker)
+    assert running.done.wait(10)
+    (outcome,) = running.outcome
+    if seen is None:
+        # The registry cannot serve this stage: the task fails permanently, and the
+        # worker's own handlers never run.
+        assert isinstance(outcome, AttemptFailed)
+        assert outcome.kind is FailureKind.PERMANENT
+        assert outcome.error_type == "orqestra.worker.handlers.StageHandlerMissing"
+        assert stages == []
+    else:
+        assert outcome == AttemptSucceeded(seen)
+        assert stages == [stage]
+
+
 # --- claims, sweeps and a failing supervisor --------------------------------------------
 
 
@@ -984,6 +1032,7 @@ def test_a_claim_whose_task_cannot_be_read_is_held_until_its_lease_ends(harness:
 class ClaimedTask:
     payload: JsonValue = None
     job_id = uuid.UUID(int=3)
+    stage: int | None = None
 
 
 class ClaimedJob:
@@ -1055,6 +1104,7 @@ def test_a_claimed_lease_too_short_to_run_is_held_until_it_ends(harness: Harness
     class Task:
         payload: JsonValue = None
         job_id = uuid.UUID(int=3)
+        stage: int | None = None
 
     class Job:
         kind = "k"
@@ -1864,6 +1914,271 @@ def test_a_sent_claim_abandoned_with_no_known_backend_takes_the_lost_claim_hold(
     assert held.until == harness.worker._schedule.claim_due  # no claim for one lease
     assert held.until >= harness.clock.now + 30.0 - 0.001
     assert "claim_uncertain" in logged(caplog)
+
+
+# --- staged tasks: the combine inputs and the outcome fixed before the first write ------
+
+TOO_LARGE = "orqestra.worker.handlers.ResultTooLarge"
+STAGED_JOB = uuid.UUID(int=3)
+
+
+def input_row(key: str | None, state: str | None = "succeeded", size: int | None = 10) -> Any:
+    result: JsonValue = None if key is None else {"secret": key}
+    return CombineInputRow(100, key, state, result, size)
+
+
+def staged_claim(harness: Harness, payload: JsonValue, stage: int = 1) -> list[Any]:
+    """A claim of a staged task of kind "k", which this worker runs as StagedHandlers."""
+    reads: list[Any] = []
+
+    class Task:
+        job_id = STAGED_JOB
+
+    Task.payload = payload  # type: ignore[attr-defined]
+    Task.stage = stage  # type: ignore[attr-defined]
+
+    def part(ctx: TaskContext, payload: JsonValue) -> JsonValue:
+        harness.contexts.append(ctx)
+        return 0
+
+    def combine(ctx: TaskContext, payload: JsonValue) -> JsonValue:
+        harness.contexts.append(ctx)
+        return 1
+
+    harness.worker._registry = HandlerRegistry({"k": StagedHandlers(part, combine)})
+    harness.monkeypatch.setattr(runtime, "claim_next_attempt", lambda *a, **k: attempt())
+    harness.monkeypatch.setattr(runtime, "get_task", lambda *a, **k: Task)
+    harness.monkeypatch.setattr(runtime, "get_job", lambda *a, **k: ClaimedJob)
+    return reads
+
+
+def test_a_combine_task_gets_its_inputs_in_the_payload_s_order(harness: Harness) -> None:
+    reads = staged_claim(harness, {"inputs": ["b", "a", "c"]})
+
+    def read(conn: Any, job_id: uuid.UUID, keys: Any) -> Any:
+        reads.append((job_id, list(keys)))
+        return (input_row("a"), input_row("c"), input_row("b"))  # rows come in no order
+
+    harness.monkeypatch.setattr(runtime, "read_combine_inputs", read)
+    harness.worker._claim()
+    running = running_of(harness.worker)
+    assert running.done.wait(10)
+    assert reads == [(STAGED_JOB, ["b", "a", "c"])]
+    (ctx,) = harness.contexts
+    assert ctx.stage == 1
+    assert ctx.inputs == (("b", {"secret": "b"}), ("a", {"secret": "a"}), ("c", {"secret": "c"}))
+    assert (running.stage, running.job_id) == (1, STAGED_JOB)
+
+
+def test_a_part_loads_no_inputs(harness: Harness) -> None:
+    staged_claim(harness, {"offset": 0, "items": []}, stage=0)
+    harness.monkeypatch.setattr(runtime, "read_combine_inputs", raising(AssertionError("read")))
+    harness.worker._claim()
+    assert running_of(harness.worker).done.wait(10)
+    (ctx,) = harness.contexts
+    assert (ctx.stage, ctx.inputs) == (0, None)
+
+
+def test_the_refusing_handler_loads_no_inputs(harness: Harness) -> None:
+    staged_claim(harness, {"inputs": ["a"]})
+    harness.worker._registry = HandlerRegistry({"k": lambda ctx, payload: payload})  # plain here
+    harness.monkeypatch.setattr(runtime, "read_combine_inputs", raising(AssertionError("read")))
+    harness.worker._claim()
+    running = running_of(harness.worker)
+    assert running.done.wait(10)
+    (outcome,) = running.outcome
+    assert isinstance(outcome, AttemptFailed)
+    assert outcome.error_type == "orqestra.worker.handlers.StageHandlerMissing"
+
+
+@pytest.mark.parametrize(
+    ("rows", "detail"),
+    [
+        ((input_row("a"),), "'b' is missing"),
+        ((input_row(None),), "'a' is missing"),
+        ((input_row("a"), input_row("b", state="failed", size=None)), "'b' is failed"),
+        ((input_row("a", size=60), input_row("b", size=41)), "101 bytes, over"),
+        ((), "no staged_jobs row"),
+    ],
+)
+def test_a_broken_input_ends_the_worker_as_a_defect_before_the_handler(
+    harness: Harness, rows: Any, detail: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    staged_claim(harness, {"inputs": ["a", "b"]})
+    harness.monkeypatch.setattr(runtime, "read_combine_inputs", lambda *a, **k: rows)
+    messages: list[str] = []
+
+    def record(code: ExitCode, event: str, message: str, context: Any) -> NoReturn:
+        messages.append(message)
+        raise Terminated(code, event)
+
+    harness.worker._terminate = record
+    with pytest.raises(Terminated) as info:
+        harness.worker._claim()
+    assert (info.value.code, info.value.event) == (ExitCode.DEFECT, "combine_inputs_invalid")
+    (message,) = messages
+    assert detail in message
+    assert "secret" not in message  # names keys and states, never results
+    assert harness.contexts == []
+    assert harness.worker._schedule.running is None
+
+
+@pytest.mark.parametrize("payload", [None, {"inputs": []}, {"inputs": "a"}, {"inputs": [1]}])
+def test_a_combine_payload_without_input_keys_is_a_defect(
+    harness: Harness, payload: JsonValue
+) -> None:
+    staged_claim(harness, payload)
+    harness.monkeypatch.setattr(runtime, "read_combine_inputs", raising(AssertionError("read")))
+    with pytest.raises(Terminated) as info:
+        harness.worker._claim()
+    assert info.value.code is ExitCode.DEFECT
+
+
+def test_a_failed_input_load_holds_the_attempt_until_its_lease_ends(harness: Harness) -> None:
+    staged_claim(harness, {"inputs": ["a"]})
+    harness.monkeypatch.setattr(
+        runtime, "read_combine_inputs", raising(psycopg.OperationalError("lost"))
+    )
+    harness.worker._claim()
+    assert harness.worker._schedule.running is None
+    assert harness.contexts == []
+    assert harness.worker._schedule.claim_due == 100.0 + 30.0
+
+
+def staged_finished(harness: Harness, measures: list[Any]) -> tuple[runtime._Running, list[Any]]:
+    """A finished staged success, its result measured by playing ``measures`` in order."""
+    running = finished(harness)
+    running.stage, running.job_id = 0, STAGED_JOB
+    calls: list[Any] = []
+
+    def measure(conn: Any, job_id: uuid.UUID, result: Any) -> Any:
+        calls.append((job_id, result))
+        answer = measures.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    harness.monkeypatch.setattr(runtime, "measure_result", measure)
+    return running, calls
+
+
+def test_a_result_within_its_bound_is_recorded_as_it_is(harness: Harness) -> None:
+    running, calls = staged_finished(harness, [(100, 100)])  # exactly the bound passes
+    script = Script(harness, ["done"], [])
+    harness.worker._complete(running)
+    assert calls == [(STAGED_JOB, {"ok": True})]
+    assert script.completed == [AttemptSucceeded({"ok": True})]
+
+
+def test_an_oversized_result_is_fixed_once_as_result_too_large_across_a_lost_answer(
+    harness: Harness,
+) -> None:
+    running, calls = staged_finished(harness, [(101, 100)])
+    script = Script(harness, ["lost", "done"], [CompletionEvidence.RUNNING])
+    harness.worker._complete(running)  # measured, then the first write's answer is lost
+    assert running.uncertain
+    steps(harness, running, 3)
+    assert current(harness.worker) is None
+    assert len(calls) == 1  # never measured again, so never changed after a write
+    first, second = script.completed
+    assert first == second == running.fixed
+    assert isinstance(first, AttemptFailed)
+    assert (first.kind, first.error_type) == (FailureKind.PERMANENT, TOO_LARGE)
+    assert first.error_message == "the result is 101 bytes, over the job's max_result_bytes of 100"
+    assert script.read == [first]  # the evidence is read against the fixed outcome
+
+
+def test_a_failed_measure_writes_nothing_and_is_tried_again(harness: Harness) -> None:
+    running, calls = staged_finished(harness, [errors.DeadlockDetected(), (5, 100)])
+    script = Script(harness, ["done"], [])
+    harness.worker._complete(running)
+    assert script.completed == []
+    assert running.fixed is None
+    assert running.completion_due == 122.0
+    steps(harness, running, 1)
+    assert len(calls) == 2
+    assert script.completed == [AttemptSucceeded({"ok": True})]
+
+
+def test_a_too_large_result_that_does_not_map_to_a_failure_is_a_defect(harness: Harness) -> None:
+    # An explicit check, not an assert, so it holds under python -O too.
+    running, _ = staged_finished(harness, [(101, 100)])
+    harness.monkeypatch.setattr(
+        runtime, "outcome_of_exception", lambda *a, **k: ControlPlaneSignal("x")
+    )
+    script = Script(harness, [], [])
+    with pytest.raises(Terminated) as info:
+        harness.worker._complete(running)
+    assert (info.value.code, info.value.event) == (ExitCode.DEFECT, "result_unmeasurable")
+    assert script.completed == []
+
+
+@pytest.mark.parametrize(
+    "error", [errors.InvalidTextRepresentation(), errors.UndefinedTable(), None]
+)
+def test_a_measure_the_database_refuses_is_a_defect(
+    harness: Harness, error: BaseException | None
+) -> None:
+    # A class-22 data error, a rejection, or a job without its staged_jobs row.
+    running, _ = staged_finished(harness, [error])
+    script = Script(harness, [], [])
+    with pytest.raises(Terminated) as info:
+        harness.worker._complete(running)
+    assert (info.value.code, info.value.event) == (ExitCode.DEFECT, "result_unmeasurable")
+    assert script.completed == []
+
+
+@pytest.mark.parametrize("stage", [None, 0])
+def test_only_a_staged_success_is_measured(harness: Harness, stage: int | None) -> None:
+    def failing(ctx: TaskContext, payload: JsonValue) -> JsonValue:
+        raise TransientError("later")
+
+    if stage is not None:
+        harness.worker._registry = HandlerRegistry({"k": StagedHandlers(failing, failing)})
+    else:
+        harness.worker._registry = HandlerRegistry({"k": failing})
+    harness.monkeypatch.setattr(runtime, "measure_result", raising(AssertionError("measured")))
+    harness.worker._start(attempt(), 100.0, {}, {}, "k", stage, job_id=STAGED_JOB)
+    running = running_of(harness.worker)
+    assert running.done.wait(10)
+    harness.clock.now = 120.0
+    script = Script(harness, ["done"], [])
+    harness.worker._complete(running)
+    (outcome,) = script.completed
+    assert isinstance(outcome, AttemptFailed)
+    assert outcome.kind is FailureKind.TRANSIENT
+
+
+def test_an_aborted_staged_handler_is_never_measured(harness: Harness) -> None:
+    def abort(ctx: TaskContext, payload: JsonValue) -> JsonValue:
+        raise KeyboardInterrupt
+
+    harness.worker._registry = HandlerRegistry({"k": StagedHandlers(abort, abort)})
+    harness.monkeypatch.setattr(runtime, "measure_result", raising(AssertionError("measured")))
+    harness.worker._start(attempt(), 100.0, {}, {}, "k", 0, job_id=STAGED_JOB)
+    running = running_of(harness.worker)
+    assert running.done.wait(10)
+    with pytest.raises(Terminated) as info:
+        harness.worker._complete(running)
+    assert info.value.code is ExitCode.HANDLER_ABORTED
+
+
+def test_inputs_summing_to_exactly_the_bound_are_accepted() -> None:
+    rows = (input_row("a", size=60), input_row("b", size=40))
+    assert combine_inputs(["b", "a"], rows) == (("b", {"secret": "b"}), ("a", {"secret": "a"}))
+
+
+def test_a_succeeded_input_without_a_measured_size_is_refused() -> None:
+    with pytest.raises(CombineInputsInvalid, match="'a' succeeded without a result"):
+        combine_inputs(["a"], (input_row("a", size=None),))
+
+
+def test_combine_input_keys_keeps_the_payload_s_order() -> None:
+    assert combine_input_keys({"inputs": ["s0-2", "s0-0", "s0-1"], "x": 1}) == (
+        "s0-2",
+        "s0-0",
+        "s0-1",
+    )
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

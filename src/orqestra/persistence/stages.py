@@ -29,10 +29,14 @@ retries (DEC-050), so nothing is counted twice.
 
 import logging
 import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass
 
-from orqestra.domain.jobs import Task
+from psycopg.types.json import Jsonb
+
+from orqestra.domain.jobs import JsonValue, Task
 from orqestra.domain.states import TERMINAL_TASK_STATES, TaskState
-from orqestra.persistence._shared import Cursor
+from orqestra.persistence._shared import Conn, Cursor, tuple_cursor
 
 logger = logging.getLogger(__name__)
 
@@ -165,6 +169,114 @@ def _cancel(cur: Cursor, job_id: uuid.UUID, stage: int, blocked: list[uuid.UUID]
         "stage cancelled",
         extra={"job_id": str(job_id), "stage": stage, "tasks": cancelled},
     )
+
+
+# --- what a worker reads for a staged task (DEC-083) ----------------------------------
+
+# One statement: the job's input bound, and each named input of the job with its state,
+# its result and that result's size. The state is not filtered, so a caller can tell a
+# missing input from one that has not succeeded.
+_COMBINE_INPUTS = (
+    "SELECT s.max_combine_input_bytes, t.task_key, t.state, t.result, "
+    f"{result_size('t.result')} "
+    "FROM staged_jobs s LEFT JOIN tasks t ON t.job_id = s.job_id AND t.task_key = ANY(%s) "
+    "WHERE s.job_id = %s"
+)
+# A result's size as it would be stored, and the job's bound: the same measure as the
+# backstop in complete_attempt, so the worker and the database cannot disagree.
+_MEASURE_RESULT = f"SELECT {result_size('%s')}, max_result_bytes FROM staged_jobs WHERE job_id = %s"
+
+
+class CombineInputsInvalid(ValueError):  # noqa: N818 - it names a broken invariant
+    """A combine task's inputs break the barrier's guarantee; the worker ends as a defect."""
+
+
+@dataclass(frozen=True, slots=True)
+class CombineInputRow:
+    """One row of the input read: ``task_key`` is ``None`` when no input matched."""
+
+    max_combine_input_bytes: int
+    task_key: str | None
+    state: str | None
+    result: JsonValue
+    size: int | None
+
+
+def read_combine_inputs(
+    conn: Conn, job_id: uuid.UUID, keys: Sequence[str]
+) -> tuple[CombineInputRow, ...]:
+    """Read a combine task's inputs, unordered, in one read-only statement.
+
+    No row at all means the job has no ``staged_jobs`` row. ``combine_inputs`` checks
+    the rows and puts them in the payload's order.
+    """
+    with tuple_cursor(conn) as cur:
+        rows = cur.execute(_COMBINE_INPUTS, (list(keys), job_id)).fetchall()
+    return tuple(CombineInputRow(*row) for row in rows)
+
+
+def combine_inputs(
+    keys: Sequence[str], rows: Sequence[CombineInputRow]
+) -> tuple[tuple[str, JsonValue], ...]:
+    """The inputs as ``(task_key, result)`` pairs in ``keys``' order; raise if any is broken.
+
+    Every input must exist and have succeeded, and their sizes must sum to at most the
+    job's ``max_combine_input_bytes``. The barrier releases a combine task only once
+    all its inputs succeeded, and each result is within ``max_result_bytes``, so a
+    failure here is a broken invariant: ``CombineInputsInvalid``, naming keys and
+    states, never results.
+    """
+    if not rows:
+        msg = "the job has no staged_jobs row"
+        raise CombineInputsInvalid(msg)
+    bound = rows[0].max_combine_input_bytes
+    found = {row.task_key: row for row in rows if row.task_key is not None}
+    pairs: list[tuple[str, JsonValue]] = []
+    total = 0
+    for key in keys:
+        row = found.get(key)
+        if row is None:
+            msg = f"input {key!r} is missing from the job"
+            raise CombineInputsInvalid(msg)
+        if row.state != TaskState.SUCCEEDED.value:
+            msg = f"input {key!r} is {row.state}, not succeeded"
+            raise CombineInputsInvalid(msg)
+        if row.size is None:
+            msg = f"input {key!r} succeeded without a result"
+            raise CombineInputsInvalid(msg)
+        total += row.size
+        pairs.append((key, row.result))
+    if total > bound:
+        msg = f"the inputs are {total} bytes, over the job's max_combine_input_bytes of {bound}"
+        raise CombineInputsInvalid(msg)
+    return tuple(pairs)
+
+
+def combine_input_keys(payload: JsonValue) -> tuple[str, ...]:
+    """A combine task's input keys, in order, from its payload; raise if it is not one.
+
+    Submission checked the payload (DEC-079), so anything else is a broken invariant.
+    """
+    inputs = payload.get("inputs") if isinstance(payload, dict) else None
+    if (
+        not isinstance(inputs, list)
+        or not inputs
+        or not all(isinstance(key, str) for key in inputs)
+    ):
+        msg = "the combine task's payload has no list of input keys"
+        raise CombineInputsInvalid(msg)
+    return tuple(key for key in inputs if isinstance(key, str))
+
+
+def measure_result(conn: Conn, job_id: uuid.UUID, result: JsonValue) -> tuple[int, int] | None:
+    """``(size, max_result_bytes)`` of ``result`` as it would be stored for ``job_id``.
+
+    ``None`` when the job has no ``staged_jobs`` row. One read-only statement; the
+    result is sent as ``jsonb``, so PostgreSQL normalises it as it does when storing it.
+    """
+    with tuple_cursor(conn) as cur:
+        row = cur.execute(_MEASURE_RESULT, (Jsonb(result), job_id)).fetchone()
+    return None if row is None else (int(row[0]), int(row[1]))
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.
