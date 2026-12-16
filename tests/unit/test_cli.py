@@ -30,9 +30,15 @@ from orqestra.aggregation.usage import (
 from orqestra.calls.recording import MAX_CALL_SEQ
 from orqestra.cli import main
 from orqestra.config import Settings
-from orqestra.domain.jobs import Job, JobProgress, JobStatus, JobSubmission
+from orqestra.domain.jobs import Job, JobProgress, JobStatus, JobSubmission, JsonValue
+from orqestra.domain.stages import plan_staged_job
 from orqestra.domain.states import AttemptState, TaskState
-from orqestra.persistence.jobs import IdempotencyConflictError, SubmissionResult
+from orqestra.persistence.jobs import (
+    IdempotencyConflictError,
+    JobRead,
+    StageProgress,
+    SubmissionResult,
+)
 from orqestra.persistence.migrate import MigrationError
 from orqestra.worker.runtime import connect_supervisor
 from orqestra.workloads.invoice.summary import Anomaly, AnomalyCode, InvoiceJobSummary
@@ -494,11 +500,13 @@ class Database:
         self.verified = 0
         self.result = SubmissionResult(Job(JOB_ID, "invoice_verification", "k-1", CREATED_AT), True)
         self.progress: JobProgress | None = None
+        self.stages: tuple[StageProgress, ...] = ()
+        self.top_result: JsonValue | None = None
         monkeypatch.setattr(psycopg, "connect", self._connect)
         monkeypatch.setattr(cli, "verify_current", self._verify)
         monkeypatch.setattr(cli, "submit_job", self._submit)
-        monkeypatch.setattr(cli, "get_job", self._get_job)
-        monkeypatch.setattr(cli, "get_job_progress", lambda conn, job_id: self.progress)
+        monkeypatch.setattr(cli, "get_job_stages", self._get_job_stages)
+        monkeypatch.setattr(cli, "get_job_result", self._get_job_result)
 
     def _connect(self, dsn: str, *, autocommit: bool) -> "Database":
         assert self.allowed, "the database was reached after a refusal"
@@ -519,9 +527,17 @@ class Database:
         self.submissions.append(submission)
         return self.result
 
-    def _get_job(self, conn: object, job_id: uuid.UUID) -> Job | None:
+    def _get_job_stages(self, conn: object, job_id: uuid.UUID) -> JobRead | None:
         assert self.verified == 1, "read before the schema check"
-        return self.result.job if self.progress is not None else None
+        if self.progress is None:
+            return None
+        return JobRead(self.result.job, CREATED_AT, self.progress, self.stages)
+
+    def _get_job_result(self, conn: object, job_id: uuid.UUID) -> JobRead | None:
+        read = self._get_job_stages(conn, job_id)
+        if read is None or not read.stages or read.progress.status is not JobStatus.SUCCEEDED:
+            return read
+        return dataclasses.replace(read, result=self.top_result)
 
 
 @pytest.fixture
@@ -673,7 +689,8 @@ def test_job_submit_reads_standard_input_for_a_dash(
             "TASKS_FILE is not valid JSON: an object repeats a key",
         ),
         ("[" * 100_000 + "]" * 100_000, "TASKS_FILE is nested too deeply"),
-        ({"tasks": TASKS}, "TASKS_FILE must hold a JSON array of tasks"),
+        ({"tasks": TASKS}, "the staged job has unknown fields ['tasks']"),
+        (7, "TASKS_FILE must hold a JSON array of tasks, or a staged job's JSON object"),
         ([], "a job submission needs at least one task"),
         (["a"], "task 0 must be a JSON object"),
         (
@@ -996,7 +1013,7 @@ def test_job_status_refuses_a_job_without_tasks(
         msg = "a job has at least one task"  # as derive_job_status raises it
         raise ValueError(msg)
 
-    job_env.setattr(cli, "get_job_progress", no_tasks)
+    job_env.setattr(cli, "get_job_stages", no_tasks)
     assert main(["job", "status", str(JOB_ID)]) == 1
     captured = capsys.readouterr()
     assert captured.err == ""
@@ -1409,6 +1426,146 @@ def test_summary_and_usage_print_observed_at_in_utc_whatever_the_session_zone() 
     summary = cli.summary_document(dataclasses.replace(SUMMARY, observed_at=paris))
     usage = cli.usage_document(dataclasses.replace(REPORT, observed_at=paris))
     assert summary["observed_at"] == usage["observed_at"] == "2026-11-07T09:30:00+00:00"
+
+
+# --- staged jobs: submit's stages form, status per stage, job result (P1-6) -------------
+
+STAGED: dict[str, Any] = {
+    "items": [{"supplier": "Acme", "currency": "EUR", "total": str(n)} for n in range(5)],
+    "batch_size": 2,
+    "fan_in": 2,
+    "params": {},
+    "max_result_bytes": 4096,
+    "max_combine_input_bytes": 8192,
+}
+
+
+def test_a_staged_form_is_planned_with_plan_staged_job(
+    job_env: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = Database(job_env)
+    argv = ["job", "submit", "--kind", "supplier_totals", "--max-attempts", "2"]
+    job_output(capsys, [*argv, tasks_file(tmp_path, STAGED)], 0)
+    [submission] = db.submissions
+    expected = plan_staged_job(STAGED["items"], batch_size=2, fan_in=2, max_attempts=2, params={})
+    assert submission.tasks == expected
+    assert (submission.max_result_bytes, submission.max_combine_input_bytes) == (4096, 8192)
+    # Three parts, then combine stages of two and one: every task has a stage.
+    assert [task.stage for task in submission.tasks] == [0, 0, 0, 1, 1, 2]
+
+
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        ({"fan_in": None}, "the staged job is missing ['fan_in']"),
+        ({"extra": 1}, "the staged job has unknown fields ['extra']"),
+        ({"items": {"a": 1}}, "items must be a JSON array"),
+        ({"batch_size": True}, "batch_size must be an integer"),
+        ({"fan_in": 2.0}, "fan_in must be an integer"),
+        ({"max_result_bytes": "4096"}, "max_result_bytes must be an integer"),
+        ({"fan_in": 1}, "fan_in"),
+        ({"max_combine_input_bytes": 4095}, "max_combine_input_bytes"),
+    ],
+)
+def test_a_bad_staged_form_is_refused_before_reaching_the_database(
+    job_env: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    change: dict[str, Any],
+    error: str,
+) -> None:
+    Database(job_env, allowed=False)
+    document = {k: v for k, v in (STAGED | change).items() if v is not None}
+    found = submit_refused(capsys, tasks_file(tmp_path, document), "--max-attempts", "1")
+    assert error in found
+    assert "Acme" not in found
+
+
+def test_a_staged_form_needs_max_attempts(
+    job_env: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    Database(job_env, allowed=False)
+    error = submit_refused(capsys, tasks_file(tmp_path, STAGED))
+    assert error == "a staged job needs --max-attempts, the retry limit of each of its tasks"
+
+
+def staged_db(job_env: pytest.MonkeyPatch, status: JobStatus) -> Database:
+    db = Database(job_env)
+    counts = dict.fromkeys(TaskState, 0) | {TaskState.SUCCEEDED: 3, TaskState.BLOCKED: 3}
+    db.progress = JobProgress(JOB_ID, status, MappingProxyType(counts))
+    db.stages = (
+        StageProgress(0, 3, 3, 3, None),
+        StageProgress(1, 2, 0, 0, CREATED_AT),
+        StageProgress(2, 1, 0, 0, None),
+    )
+    return db
+
+
+STAGE_LINES = [
+    {"stage": 0, "tasks": 3, "succeeded": 3, "finished": 3, "released": True},
+    {"stage": 1, "tasks": 2, "succeeded": 0, "finished": 0, "released": True},
+    {"stage": 2, "tasks": 1, "succeeded": 0, "finished": 0, "released": False},
+]
+
+
+def test_job_status_prints_one_line_per_stage_for_a_staged_job(
+    job_env: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    staged_db(job_env, JobStatus.RUNNING)
+    output = job_output(capsys, ["job", "status", str(JOB_ID)], 0)
+    assert output["stages"] == STAGE_LINES
+    assert output["job_status"] == "running"
+
+
+def test_job_status_of_a_plain_job_has_no_stages(
+    job_env: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = Database(job_env)
+    db.progress = JobProgress(
+        JOB_ID, JobStatus.QUEUED, MappingProxyType(dict.fromkeys(TaskState, 0))
+    )
+    assert "stages" not in job_output(capsys, ["job", "status", str(JOB_ID)], 0)
+
+
+def test_job_result_prints_the_top_tasks_result_once_the_job_has_succeeded(
+    job_env: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = staged_db(job_env, JobStatus.SUCCEEDED)
+    db.top_result = {"totals": {"Acme": {"EUR": {"invoices": 5, "total": "10"}}}}
+    output = job_output(capsys, ["job", "result", str(JOB_ID)], 0)
+    assert output["result"] == db.top_result
+    assert (output["job_status"], output["stages"]) == ("succeeded", STAGE_LINES)
+
+
+@pytest.mark.parametrize("status", [JobStatus.RUNNING, JobStatus.FAILED, JobStatus.CANCELLED])
+def test_job_result_exits_1_and_prints_the_status_until_the_job_has_succeeded(
+    job_env: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], status: JobStatus
+) -> None:
+    staged_db(job_env, status)
+    output = job_output(capsys, ["job", "result", str(JOB_ID)], 1)
+    assert output["error"] == f"job {JOB_ID} has not succeeded"
+    assert (output["job_status"], output["stages"]) == (status.value, STAGE_LINES)
+    assert "result" not in output
+
+
+def test_job_result_refuses_a_plain_job(
+    job_env: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = Database(job_env)
+    db.progress = JobProgress(
+        JOB_ID, JobStatus.SUCCEEDED, MappingProxyType(dict.fromkeys(TaskState, 0))
+    )
+    output = job_output(capsys, ["job", "result", str(JOB_ID)], 1)
+    assert output["error"].startswith(f"job {JOB_ID} is not a staged job")
+    assert "result" not in output
+
+
+def test_job_result_refuses_an_unknown_job(
+    job_env: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    Database(job_env)
+    output = job_output(capsys, ["job", "result", str(JOB_ID)], 1)
+    assert output == {"status": "error", "error": f"job {JOB_ID} not found"}
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

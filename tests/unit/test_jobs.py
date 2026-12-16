@@ -25,6 +25,7 @@ from orqestra.domain.leases import LeasePolicy, RevocationReason
 from orqestra.domain.policy import FailureKind
 from orqestra.domain.stages import plan_staged_job
 from orqestra.domain.states import TERMINAL_TASK_STATES, AttemptState, TaskState
+from orqestra.persistence import jobs as persistence_jobs
 from orqestra.persistence.jobs import IdempotencyConflictError, SubmissionResult
 from orqestra.persistence.lifecycle import (
     AttemptCompletion,
@@ -186,6 +187,39 @@ def test_a_broken_staged_plan_cannot_be_built(
 ) -> None:
     with pytest.raises(ValueError, match=refusal):
         staged(tasks, **bounds)
+
+
+NOT_INT4 = [
+    pytest.param(1.5, TypeError, "must be an integer, not float", id="a-float"),
+    pytest.param(True, TypeError, "must be an integer, not bool", id="a-bool"),
+    pytest.param("10", TypeError, "must be an integer, not str", id="a-string"),
+    pytest.param(2**40, ValueError, "must be from 0 to 2147483647", id="past-int4"),
+    pytest.param(-1, ValueError, "must be from 0 to 2147483647", id="negative"),
+]
+
+
+@pytest.mark.parametrize("bound", ["max_result_bytes", "max_combine_input_bytes"])
+@pytest.mark.parametrize(("value", "error", "refusal"), NOT_INT4)
+def test_a_size_bound_must_be_an_int4_integer(
+    bound: str, value: object, error: type[Exception], refusal: str
+) -> None:
+    with pytest.raises(error, match=f"^{bound} {refusal}") as raised:
+        staged(**{bound: value})  # type: ignore[arg-type]
+    assert repr(value) not in str(raised.value).replace("2147483647", "")
+
+
+@pytest.mark.parametrize(("value", "error", "refusal"), NOT_INT4)
+def test_a_task_stage_must_be_an_int4_integer(
+    value: object, error: type[Exception], refusal: str
+) -> None:
+    with pytest.raises(error, match=f"^task 'combine-01-0'.s stage {refusal}"):
+        replaced(PLAN, "combine-01-0", stage=value)
+
+
+def test_a_true_stage_is_not_taken_for_stage_1() -> None:
+    # bool is an int subclass and True == 1, so a bool would pass the plan's own rules.
+    with pytest.raises(TypeError, match="must be an integer, not bool"):
+        TaskSpec("t", {}, 1, stage=True)
 
 
 def test_records_are_frozen_and_slotted() -> None:
@@ -351,6 +385,17 @@ def test_job_status_examples_with_missing_states_counted_as_zero(
 def test_a_job_without_tasks_has_no_status(counts: dict[TaskState, int], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         derive_job_status(counts)
+
+
+def test_a_plain_replay_names_nothing_from_migration_0007() -> None:
+    """It must run on a schema from before 0007; the stage is read only through to_jsonb(t)."""
+    plain = persistence_jobs._FIND_PLAIN_BY_KEY
+    assert "staged_jobs" not in plain
+    assert "job_stages" not in plain
+    assert "t.stage" not in plain
+    assert "%(stages)s" not in plain
+    assert "to_jsonb(t) -> 'stage'" in plain
+    assert "staged_jobs" in persistence_jobs._FIND_BY_KEY
 
 
 def test_negative_counts_are_rejected() -> None:
