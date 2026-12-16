@@ -58,6 +58,8 @@ READS_OUTSIDE_OWNED = frozenset(
         ("lifecycle", "read_completion_evidence"),
         ("provider_usage", "read_attempt_usage"),
         ("routing_policies", "read_routing_policy"),
+        ("shared_data", "read_job_for_attempt"),
+        ("shared_data", "read_shared_text"),
         ("snapshots", "JobBatchSnapshot.usage_totals"),
         ("snapshots", "JobBatchSnapshot.max_attempts_total"),
         ("snapshots", "JobBatchSnapshot.route_usage"),

@@ -532,6 +532,8 @@ def test_provider_calls_is_the_only_reference_to_an_engine_table(checked: Conn) 
         ("job_stages", "job_stages_job_fk", "staged_jobs"),
         # The stored routing policy (0008), also the engine's.
         ("job_routing_policies", "job_routing_policies_job_fk", "jobs"),
+        # A job's shared data (0009), also the engine's.
+        ("job_shared_data", "job_shared_data_job_fk", "jobs"),
     }
 
 
