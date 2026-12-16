@@ -2312,7 +2312,7 @@ These entries record P2's decisions: routing policy, caps and reporting, approve
   - **The scope.** A job may be submitted with a routing policy (DEC-086). It caps each route's calls inside the attempt cap (DEC-088), and the job's usage and call budget are reported by route (DEC-089). `choose_route` still picks the cheapest eligible route, and a route that is used up never sends an invoice to another one.
   - **Stored with its job.** `JobSubmission.routing_policy` is an optional, already checked `RoutingPolicy`. `submit_job` writes it with `insert_routing_policy` on the job's own cursor, after the job's tasks (and a staged job's rows), in one transaction. So a job never exists without the policy it was submitted with, and a failure after the policy's insert leaves neither.
   - **A job without a policy is stored exactly as before.** `submit_job` sends the same statements it sent before 0008, and none names `job_routing_policies` (AUDIT-P1b R3, the P1-3 lesson). `--max-provider-calls-per-attempt` and `cap_source = "operator"` stay for such jobs.
-  - **Replay (DEC-025).** Once today's content comparison finds the content equal, `same_stored_policy` compares the policies by `jsonb` equality on the same cursor. A different policy, or a policy on one side only, is `IdempotencyConflictError`, and nothing is stored. The SHA-256 is a label and never the comparison (FINAL-AUDIT-P2 H2). The comparison runs only when the key is already taken, and it reads `job_routing_policies`, so a replay needs the 0008 schema.
+  - **Replay (DEC-025).** Once today's content comparison finds the content equal, `same_stored_policy` compares the policies by `jsonb` equality on the same cursor. A different policy, or a policy on one side only, is `IdempotencyConflictError`, and nothing is stored. The SHA-256 is a label and never the comparison (FINAL-AUDIT-P2 H2). The comparison runs only when the key is already taken. A replay with a policy needs the 0008 schema. A replay without one first asks whether `job_routing_policies` exists (`to_regclass`): a schema from before 0008 can hold no stored policy, so a plain replay still works there, as the old-schema migration tests require (`test_a_plain_job_replays_and_conflicts_on_a_0006_schema`).
   - **Independent of stages.** A staged job (DEC-079) may carry a policy. Its plan, bounds and stage rows are stored as they would be without one.
   - *Amends DEC-057:* a policy's route caps bind inside the per-attempt cap (DEC-088).
   - *Amends DEC-059:* the sink may record a prompt version per route.
@@ -2325,7 +2325,7 @@ These entries record P2's decisions: routing policy, caps and reporting, approve
 - **WHY NOT:** the owner ruled it out on 15 Dec (G1, option 1). It changes routing decisions that DEC-055 fixes, it needs paid calls to justify, and failover would make every route's bound the attempt cap (DEC-088).
 - **TRADE-OFFS:**
   - An older worker that ignores the policy can run a policy job with its own cap. Only the ledger shows it (`over_bound`, DEC-089), so migration 0008 needs the stop-migrate-start order.
-  - Even a plain replay reads `job_routing_policies`, so an old schema can create plain jobs through `submit_job` but cannot replay one. Nothing replays on an old schema today.
+  - A replay without a policy sends one more statement than before (the `to_regclass` check, then the comparison where the table exists). Only a first submission's statements are unchanged.
 - **VERIFICATION:**
   - `tests/integration/test_routing_policies_pg.py`:
     - a submission stores its policy;
@@ -2334,7 +2334,7 @@ These entries record P2's decisions: routing policy, caps and reporting, approve
     - another policy, a stored-only policy and a sent-only policy each conflict with nothing stored;
     - a fault injected after the policy insert leaves no job, task or policy;
     - a staged job with a policy has the same stage rows, bounds and tasks as one without.
-  - `tests/integration/test_job_submission.py` captures the statements `submit_job` sends. A plain job and a staged job send exactly their statements from before 0008, each checked against its SHA-256 at `6cca7a4`. A replay adds only the policy comparison.
+  - `tests/integration/test_job_submission.py` captures the statements `submit_job` sends. A plain job and a staged job send exactly their statements from before 0008, each checked against its SHA-256 at `6cca7a4`. A replay adds only the table check and the policy comparison, and a replay with a policy only the comparison.
   - `tests/unit/test_jobs.py` covers the field and its refusals, which never quote a value.
   - The old-schema migration tests run unchanged.
 

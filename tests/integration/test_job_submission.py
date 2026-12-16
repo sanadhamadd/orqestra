@@ -29,6 +29,7 @@ from orqestra.domain.partitioning import partition
 from orqestra.domain.stages import plan_staged_job
 from orqestra.domain.states import TaskState
 from orqestra.persistence import jobs
+from orqestra.persistence import routing_policies as policies
 from orqestra.persistence.jobs import (
     IdempotencyConflictError,
     SubmissionResult,
@@ -1119,18 +1120,25 @@ def test_a_staged_replay_adds_only_the_policy_comparison(db: Conn, sent: list[st
     sent.clear()
     assert not submit_job(db, staged).created
     assert sent[:2] == [jobs._INSERT_JOB, jobs._FIND_BY_KEY]
-    assert len(sent) == 3
-    assert "job_routing_policies" in sent[2]
+    assert sent[2:] == [jobs._HAS_POLICY_TABLE, policies._SAME]
+
+
+def test_a_replay_with_a_policy_compares_it_at_once(db: Conn, sent: list[str]) -> None:
+    request = dataclasses.replace(submission("a", key="policy-again"), routing_policy=READER)
+    submit_job(db, request)
+    sent.clear()
+    assert not submit_job(db, request).created
+    assert sent[:2] == named("_INSERT_JOB", "_FIND_PLAIN_BY_KEY")
+    assert sent[2:] == [policies._SAME]
 
 
 def test_a_replay_adds_only_the_policy_comparison(db: Conn, sent: list[str]) -> None:
-    """The one new statement is the replay's: it needs the 0008 schema."""
+    """A replay without a policy asks whether the 0008 table exists before reading it."""
     submit_job(db, submission("a", key="again"))
     sent.clear()
     assert not submit_job(db, submission("a", key="again")).created
     assert sent[:2] == named("_INSERT_JOB", "_FIND_PLAIN_BY_KEY")
-    assert len(sent) == 3
-    assert "job_routing_policies" in sent[2]
+    assert sent[2:] == [jobs._HAS_POLICY_TABLE, policies._SAME]
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.
