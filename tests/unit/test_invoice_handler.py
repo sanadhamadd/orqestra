@@ -397,6 +397,27 @@ def test_the_handler_keeps_its_own_copy_of_the_providers() -> None:
     assert isinstance(outcome, AttemptSucceeded)
 
 
+def test_a_one_route_cap_gives_the_same_results_and_records_as_the_single_cap() -> None:
+    items = (ambiguous_quantity_and_unit(), ambiguous_unit(), known(), ambiguous_unit())
+    runs = []
+    for route_caps in (None, {"r1": 3}):
+        recorder = InMemoryCallRecorder()
+        mock = MockProvider(["2", "5", "5", "5"])
+        handler = handler_for(
+            mock, max_provider_calls_per_attempt=3, recorder=recorder, route_caps=route_caps
+        )
+        outcome = run_handler(handler, context(), batch(0, *items))
+        runs.append(
+            (
+                json.dumps(results_of(outcome), sort_keys=True),
+                recorder.intents,
+                recorder.results,
+                mock.requests,
+            )
+        )
+    assert runs[0] == runs[1]
+
+
 def test_the_factory_refuses_bad_wiring_at_once() -> None:
     mock = MockProvider()
     wired: dict[str, Any] = {
@@ -691,6 +712,92 @@ def test_an_item_index_beyond_the_recordable_range_fails_the_task_before_any_cal
     assert (outcome.kind, outcome.error_type) == (FailureKind.UNCLASSIFIED, "builtins.ValueError")
     assert mock.requests == ()
     assert recorder.events == ()
+
+
+# --- per-route caps (P2-3) ----------------------------------------------------------------------
+
+
+def test_a_one_route_policy_gives_todays_results_and_records_byte_for_byte() -> None:
+    """Route caps equal to the attempt cap change nothing, against the golden double."""
+    runs = []
+    for route_caps in (None, {"r1": CAP}):
+        recorder = InMemoryCallRecorder()
+        handler = handler_for(MockProvider(["5", "oops"]), recorder=recorder, route_caps=route_caps)
+        outcome = run_handler(handler, context(), golden_batch())
+        assert isinstance(outcome, AttemptSucceeded)
+        runs.append((json.dumps(outcome.result, sort_keys=True), recorder.events))
+    assert runs[0] == runs[1]
+    assert json.loads(runs[0][0]) == GOLDEN
+
+
+def test_a_route_cap_below_the_attempt_cap_sends_later_invoices_to_review() -> None:
+    recorder = InMemoryCallRecorder()
+    mock = MockProvider(["2", "5", "5"])
+    handler = handler_for(mock, recorder=recorder, route_caps={"r1": 2})
+    items = (ambiguous_quantity_and_unit(), ambiguous_unit(), known())
+    results = results_of(run_handler(handler, context(), batch(0, *items)))
+    assert [(r["status"], r["reason"]) for r in results] == [
+        ("verified", None),
+        ("needs_review", "provider_call_cap_reached"),
+        ("verified", None),
+    ]
+    assert len(mock.requests) == 2
+    assert [i.call_seq for i in recorder.intents] == [0, 1]
+
+
+def test_each_attempt_gets_fresh_route_counts() -> None:
+    mock = MockProvider(["5", "5"])
+    handler = handler_for(mock, route_caps={"r1": 1})
+    for attempt in (ATTEMPT, uuid.UUID(int=9)):
+        outcome = run_handler(handler, context(attempt_id=attempt), batch(0, ambiguous_unit()))
+        assert [r["status"] for r in results_of(outcome)] == ["verified"]
+
+
+def test_h4_with_the_cheap_routes_cap_used_up_the_dear_route_is_never_called() -> None:
+    cheap, dear = MockProvider(["5"]), MockProvider(["5", "5"])
+    routes = [
+        RouteOption("cheap", frozenset({REQUIRED_CAPABILITY}), 1),
+        RouteOption("dear", frozenset({REQUIRED_CAPABILITY}), 9),
+    ]
+    handler = invoice_verification_handler(
+        {"cheap": cheap, "dear": dear},
+        routes,
+        TIMEOUT,
+        max_provider_calls_per_attempt=CAP,
+        recorder=InMemoryCallRecorder(),
+        route_caps={"cheap": 1},
+    )
+    results = results_of(
+        run_handler(handler, context(), batch(0, ambiguous_unit(), ambiguous_unit()))
+    )
+    assert [(r["status"], r["reason"], r["routing"]) for r in results] == [
+        ("verified", None, {"route_id": "cheap"}),
+        ("needs_review", "provider_call_cap_reached", {"route_id": "cheap"}),
+    ]
+    assert dear.requests == ()
+
+
+@pytest.mark.parametrize(
+    ("route_caps", "error", "match"),
+    [
+        ({"r1": CAP + 1}, ValueError, "above the attempt's cap"),
+        ({"r1": -1}, ValueError, "route_caps"),
+        ({"r1": True}, TypeError, "route_caps"),
+        ({"r2": 1}, ValueError, "route_caps names a route"),
+        ([("r1", 1)], TypeError, "route_caps"),
+    ],
+)
+def test_the_factory_refuses_bad_route_caps(
+    route_caps: object, error: type[Exception], match: str
+) -> None:
+    with pytest.raises(error, match=match):
+        handler_for(MockProvider(), route_caps=route_caps)
+
+
+def test_route_caps_are_checked_against_the_attempt_cap_given() -> None:
+    handler_for(MockProvider(), max_provider_calls_per_attempt=2, route_caps={"r1": 2})
+    with pytest.raises(ValueError, match="above the attempt's cap"):
+        handler_for(MockProvider(), max_provider_calls_per_attempt=2, route_caps={"r1": 3})
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

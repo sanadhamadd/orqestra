@@ -1,3 +1,4 @@
+import random
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from datetime import timedelta
@@ -867,6 +868,192 @@ def test_verify_invoice_refuses_wrong_calls_or_item_index() -> None:
         run(known(), MockProvider(), item_index=-1)
     with pytest.raises(TypeError, match="item_index"):
         run(known(), MockProvider(), item_index=True)
+
+
+# --- per-route caps (P2-3) ----------------------------------------------------------------------
+
+
+def route_calls(
+    route_caps: Any, cap: int = CAP, recorder: ProviderCallRecorder | None = None
+) -> ProviderCalls:
+    return ProviderCalls(attempt_id=ATTEMPT, cap=cap, recorder=recorder, route_caps=route_caps)
+
+
+def ask(calls: ProviderCalls, route_id: str, provider: Provider | None = None) -> None:
+    request = make_request(
+        capability=REQUIRED_CAPABILITY,
+        route_id=route_id,
+        field_kind=FieldKind.TOTAL,
+        raw="thirteen",
+        timeout=TIMEOUT,
+    )
+    calls.call(provider or MockProvider(["13"]), request, item_index=0, estimated_cost_units=1)
+
+
+def test_without_route_caps_every_route_shares_the_attempt_cap_as_today() -> None:
+    calls = fresh_calls(cap=3)
+    assert calls.remaining_for("r1") == calls.remaining_for("anything") == 3
+    ask(calls, "r1")
+    ask(calls, "r2")
+    assert calls.remaining_for("r1") == calls.remaining_for("r2") == calls.remaining == 1
+    assert calls.made_on("r1") == calls.made_on("r2") == 1
+
+
+def test_a_route_cap_binds_its_route_and_the_attempt_cap_binds_them_all() -> None:
+    calls = route_calls({"r1": 2}, cap=3)
+    assert calls.remaining_for("r1") == 2
+    assert calls.remaining_for("r2") == 3  # no cap of its own: only the attempt's
+    ask(calls, "r1")
+    ask(calls, "r1")
+    assert calls.remaining_for("r1") == 0
+    assert calls.remaining_for("r2") == 1
+    with pytest.raises(RuntimeError, match="route"):
+        ask(calls, "r1")
+    assert calls.made == 2
+    ask(calls, "r2")
+    assert calls.remaining_for("r2") == calls.remaining == 0
+
+
+def test_the_attempt_cap_binds_a_route_with_room_left() -> None:
+    calls = route_calls({"r1": 3, "r2": 3}, cap=3)
+    ask(calls, "r2")
+    ask(calls, "r2")
+    assert calls.remaining_for("r1") == 1
+    ask(calls, "r1")
+    with pytest.raises(RuntimeError):
+        ask(calls, "r1")
+
+
+def test_a_call_refused_by_its_route_cap_records_nothing() -> None:
+    recorder = InMemoryCallRecorder()
+    calls = route_calls({"r1": 0}, recorder=recorder)
+    mock = MockProvider(["13"])
+    with pytest.raises(RuntimeError):
+        ask(calls, "r1", mock)
+    assert recorder.events == ()
+    assert mock.requests == ()
+    assert calls.made == 0
+
+
+@pytest.mark.parametrize(
+    ("route_caps", "error"),
+    [
+        ([("r1", 1)], TypeError),
+        ({"r1": True}, TypeError),
+        ({"r1": 1.0}, TypeError),
+        ({"r1": -1}, ValueError),
+        ({"r1": CAP + 1}, ValueError),
+        ({1: 1}, TypeError),
+        ({"": 1}, ValueError),
+    ],
+)
+def test_provider_calls_refuses_bad_route_caps(route_caps: object, error: type[Exception]) -> None:
+    with pytest.raises(error) as caught:
+        route_calls(route_caps)
+    assert "r1" not in str(caught.value)
+
+
+def test_route_caps_are_copied() -> None:
+    caps = {"r1": 1}
+    calls = route_calls(caps)
+    caps["r1"] = 5
+    assert calls.remaining_for("r1") == 1
+
+
+def test_an_invoice_that_needs_more_than_its_route_has_left_is_capped_without_a_call() -> None:
+    mock = MockProvider(["2", "5"])
+    calls = route_calls({"r1": 1})
+    outcome = run(ambiguous_quantity_and_unit(), mock, calls=calls)
+    assert outcome.status is Status.NEEDS_REVIEW
+    assert outcome.reason is Reason.PROVIDER_CALL_CAP_REACHED
+    assert outcome.routing == RoutingAudit("r1", 3, 0)
+    assert mock.requests == ()
+    assert calls.made == 0
+
+
+def test_a_route_cap_of_zero_sends_the_invoice_to_review_without_a_call() -> None:
+    """A cap of 0 is accepted here (P2-1 refuses it in a policy) and allows no call."""
+    mock = MockProvider(["2", "5"])
+    calls = route_calls({"r1": 0})
+    outcome = run(ambiguous_quantity_and_unit(), mock, calls=calls)
+    assert outcome.status is Status.NEEDS_REVIEW
+    assert outcome.reason is Reason.PROVIDER_CALL_CAP_REACHED
+    assert mock.requests == ()
+    assert calls.made == 0
+
+
+def test_a_route_cap_that_exactly_covers_the_invoice_is_enough() -> None:
+    mock = MockProvider(["2", "5"])
+    calls = route_calls({"r1": 2})
+    assert run(ambiguous_quantity_and_unit(), mock, calls=calls).status is Status.VERIFIED
+    assert calls.remaining_for("r1") == 0
+
+
+CHEAP = RouteOption("cheap", frozenset({REQUIRED_CAPABILITY}), 1)
+DEAR = RouteOption("dear", frozenset({REQUIRED_CAPABILITY}), 9)
+
+
+def test_a_one_route_cap_equal_to_the_attempt_cap_behaves_as_the_single_cap() -> None:
+    """The same outcomes, requests and count as with no route caps at all."""
+    invoices = [ambiguous_unit(), ambiguous_quantity_and_unit(), known(), ambiguous_unit()]
+    for cap in range(6):
+        results = []
+        for route_caps in (None, {"r1": cap}):
+            provider = MockProvider(["5", "2", "5", "5"])
+            calls = route_calls(route_caps, cap=cap)
+            outcomes = [run(raw, provider, calls=calls) for raw in invoices]
+            results.append((outcomes, provider.requests, calls.made))
+        assert results[0] == results[1]
+
+
+def test_property_no_route_and_no_attempt_passes_its_cap() -> None:
+    rng = random.Random(1215)
+    for _ in range(300):
+        cap = rng.randrange(0, 12)
+        route_caps = {r: rng.randrange(0, cap + 1) for r in ("a", "b") if rng.random() < 0.7}
+        calls = route_calls(route_caps, cap=cap)
+        for _ in range(rng.randrange(0, 30)):
+            route_id = rng.choice(("a", "b", "c"))
+            if calls.remaining_for(route_id) > 0:
+                ask(calls, route_id)
+            else:
+                with pytest.raises(RuntimeError):
+                    ask(calls, route_id)
+            assert calls.made <= cap
+            for capped, route_cap in route_caps.items():
+                assert calls.made_on(capped) <= route_cap
+            assert sum(calls.made_on(r) for r in ("a", "b", "c")) == calls.made
+
+
+def test_h4_an_exhausted_cheap_route_never_moves_the_invoice_to_another_route(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With the cheap route's cap used up, the invoice needs review: no failover."""
+    import orqestra.workloads.invoice.verify as verify_module
+    from orqestra.calls.routing import choose_route as real
+
+    chosen: list[str | None] = []
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        decision = real(*args, **kwargs)
+        chosen.append(None if decision.chosen is None else decision.chosen.route_id)
+        return decision
+
+    monkeypatch.setattr(verify_module, "choose_route", spy)
+    cheap, dear = MockProvider(["5"]), MockProvider(["5"])
+    providers: dict[str, Provider] = {"cheap": cheap, "dear": dear}
+    calls = route_calls({"cheap": 1, "dear": 10})
+    first = run(ambiguous_unit(), cheap, routes=[CHEAP, DEAR], providers=providers, calls=calls)
+    assert first.status is Status.VERIFIED
+    second = run(ambiguous_unit(), cheap, routes=[CHEAP, DEAR], providers=providers, calls=calls)
+    assert second.status is Status.NEEDS_REVIEW
+    assert second.reason is Reason.PROVIDER_CALL_CAP_REACHED
+    assert second.routing == RoutingAudit("cheap", 1, 0)
+    assert dear.requests == ()
+    assert len(cheap.requests) == 1
+    assert chosen == ["cheap", "cheap"]  # one choice per invoice, never a second one
+    assert calls.remaining_for("dear") == 10
+    assert calls.made_on("dear") == 0
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

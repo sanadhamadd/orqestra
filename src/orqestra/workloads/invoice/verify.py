@@ -9,10 +9,12 @@ The decision order is fixed:
 3. Otherwise some amount is an ambiguous raw string. Choose one route for the
    invoice (``choose_route``). With none eligible the status is ``needs_review``
    (``no_eligible_route``) and the provider is not called.
-4. If the invoice needs more calls than the attempt has left under its cap
-   (``ProviderCalls.remaining``), the status is ``needs_review``
-   (``provider_call_cap_reached``) and the provider is not called. The check is per
-   invoice: a later invoice that needs fewer calls may still be called.
+4. If the invoice needs more calls than the attempt has left for the chosen route
+   (``ProviderCalls.remaining_for``: under the attempt's cap and, with route caps,
+   under the route's own), the status is ``needs_review``
+   (``provider_call_cap_reached``) and the provider is not called. No other route
+   is tried: an exhausted route is never a reason to fail over (DEC-055). The check
+   is per invoice: a later invoice that needs fewer calls may still be called.
 5. Call the chosen route's provider once per ambiguous amount, in document order,
    asking only to interpret that string. A reply must be a canonical digit string
    (``[0-9]{1,64}``) and a valid ``reported_cost_units``; the first invalid reply
@@ -44,11 +46,13 @@ into an outcome or a record. ``VerificationOutcome.routing`` and
 ``reported_cost_units`` stay in memory; the handler decides what is stored.
 """
 
+import re
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from enum import StrEnum
+from types import MappingProxyType
 from typing import cast
 
 from orqestra.calls.provider import (
@@ -155,6 +159,39 @@ def check_call_cap(name: str, value: object) -> int:
     return value
 
 
+# The ledger's identifier rule, as calls/routing.py has it.
+# TODO(P2): import one exported name once calls/routing.py exports one (outside P2-3's paths).
+_ROUTE_ID = re.compile(r"[A-Za-z0-9._-]{1,64}", re.ASCII)
+
+
+def check_route_caps(name: str, value: object, attempt_cap: int) -> Mapping[str, int] | None:
+    """A read-only copy of ``value``, route id to cap, each from 0 to ``attempt_cap``.
+
+    ``None`` stays ``None``: no route has a cap of its own. A route id must fit the
+    ledger's identifier rule. ``TypeError`` or ``ValueError`` otherwise; no message
+    quotes a route id or a cap.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        msg = f"{name} must map route ids to caps, got {type(value).__name__}"
+        raise TypeError(msg)
+    caps: dict[str, int] = {}
+    for route_id, cap in value.items():
+        if not isinstance(route_id, str):
+            msg = f"{name} must have str route ids"
+            raise TypeError(msg)
+        if _ROUTE_ID.fullmatch(route_id) is None:
+            msg = f"{name} has a route id that is not 1 to 64 letters, digits, '.', '_' or '-'"
+            raise ValueError(msg)
+        checked = check_call_cap(name, cap)
+        if checked > attempt_cap:
+            msg = f"{name} has a cap above the attempt's cap"
+            raise ValueError(msg)
+        caps[route_id] = checked
+    return MappingProxyType(caps)
+
+
 def check_recorder(value: object) -> ProviderCallRecorder | None:
     """Return ``value`` if it is ``None`` or a ``ProviderCallRecorder``; else ``TypeError``."""
     if value is None or isinstance(value, ProviderCallRecorder):
@@ -173,20 +210,31 @@ def _check_instance[T](name: str, value: object, kind: type[T]) -> T:
 class ProviderCalls:
     """One attempt's provider calls: the only source of its ``call_seq`` and its cap.
 
-    ``cap`` is the most calls the attempt may make, 0 to ``MAX_CALL_SEQ``. With a
-    ``recorder``, every call is recorded; with ``None``, calls are only numbered
-    and counted. ``made`` counts the calls whose intent was recorded (or, without
-    a recorder, that were made), so a call whose intent could not be recorded is
-    not counted and was not made. It takes no lock: an attempt has a single writer.
+    ``cap`` is the most calls the attempt may make, 0 to ``MAX_CALL_SEQ``.
+    ``route_caps``, if given, maps a route id to the most calls the attempt may
+    make on that route, each at most ``cap``; a route it does not name is bounded
+    by ``cap`` alone. Without ``route_caps`` every route shares ``cap``, as before
+    per-route caps existed. With a ``recorder``, every call is recorded; with
+    ``None``, calls are only numbered and counted. ``made`` (and ``made_on``, per
+    route) counts the calls whose intent was recorded (or, without a recorder,
+    that were made), so a call whose intent could not be recorded is not counted
+    and was not made. It takes no lock: an attempt has a single writer.
     """
 
     def __init__(
-        self, *, attempt_id: uuid.UUID, cap: int, recorder: ProviderCallRecorder | None
+        self,
+        *,
+        attempt_id: uuid.UUID,
+        cap: int,
+        recorder: ProviderCallRecorder | None,
+        route_caps: Mapping[str, int] | None = None,
     ) -> None:
         self._attempt_id = _check_instance("attempt_id", attempt_id, uuid.UUID)
         self._cap = check_call_cap("cap", cap)
+        self._route_caps = check_route_caps("route_caps", route_caps, self._cap)
         self._recorder = check_recorder(recorder)
         self._made = 0
+        self._made_on: dict[str, int] = {}
 
     @property
     def made(self) -> int:
@@ -194,7 +242,18 @@ class ProviderCalls:
 
     @property
     def remaining(self) -> int:
+        """Calls left under the attempt's cap, on every route together."""
         return self._cap - self._made
+
+    def made_on(self, route_id: str) -> int:
+        """Calls made on ``route_id`` in this attempt."""
+        return self._made_on.get(route_id, 0)
+
+    def remaining_for(self, route_id: str) -> int:
+        """Calls left for ``route_id``: under the attempt's cap and the route's own, if any."""
+        if self._route_caps is None or route_id not in self._route_caps:
+            return self.remaining
+        return min(self.remaining, self._route_caps[route_id] - self.made_on(route_id))
 
     def call(
         self,
@@ -206,14 +265,15 @@ class ProviderCalls:
     ) -> ProviderResponse:
         """Record the intent, make the call, record how it ended; return the reply.
 
-        Raises ``RuntimeError`` if the cap leaves no call. A provider error is
-        raised again as a fresh error with the same code, and anything else the
-        provider does wrong as ``PermanentError("provider_protocol_violation")``.
-        Whatever the recorder raises propagates unchanged, and an intent outside
-        the recordable range raises ``ValueError``; in both cases before the call.
+        Raises ``RuntimeError`` if the caps leave no call on the request's route. A
+        provider error is raised again as a fresh error with the same code, and
+        anything else the provider does wrong as
+        ``PermanentError("provider_protocol_violation")``. Whatever the recorder
+        raises propagates unchanged, and an intent outside the recordable range
+        raises ``ValueError``; in both cases before the call.
         """
-        if self.remaining <= 0:
-            msg = "the attempt has no provider call left under its cap"
+        if self.remaining_for(request.route_id) <= 0:
+            msg = "the attempt has no provider call left on this route under its caps"
             raise RuntimeError(msg)
         call_seq = self._made
         if self._recorder is not None:
@@ -229,6 +289,7 @@ class ProviderCalls:
                 )
             )
         self._made += 1
+        self._made_on[request.route_id] = self.made_on(request.route_id) + 1
         reply = _ask(provider, request)  # a BaseException passes through: no result
         if isinstance(reply, ProviderResponse):
             self._record_result(call_seq, CallOutcome.ANSWERED, None, reply.usage)
@@ -307,7 +368,7 @@ def verify_invoice(
         )
     estimate = cast(int, route.estimated_cost_units)  # an eligible route has an estimate
     fields = ambiguous_fields(invoice)
-    if calls.remaining < len(fields):
+    if calls.remaining_for(route.route_id) < len(fields):
         # Spending part of the cap would still leave the invoice undecided.
         audit = RoutingAudit(route.route_id, estimate, 0)
         return VerificationOutcome(

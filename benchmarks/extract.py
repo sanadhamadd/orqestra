@@ -78,7 +78,12 @@ from orqestra.providers.openrouter import (
 from orqestra.worker.handlers import Handler, HandlerCancelled, TaskContext
 from orqestra.workloads.invoice.checks import Verdict, run_checks
 from orqestra.workloads.invoice.model import Invoice, normalize_invoice
-from orqestra.workloads.invoice.verify import Status, check_call_cap, check_recorder
+from orqestra.workloads.invoice.verify import (
+    Status,
+    check_call_cap,
+    check_recorder,
+    check_route_caps,
+)
 
 JOB_KIND = "invoice_extraction"
 # The extraction prompt's version, as the usage ledger records it.
@@ -556,6 +561,7 @@ def extraction_handler(
     pace: Pace | None = None,
     attempt_time: AttemptTime | None = None,
     clock: Callable[[], float] = time.monotonic,
+    route_caps: Mapping[str, int] | None = None,
 ) -> Handler:
     """The handler for ``JOB_KIND``: one call per document, every call recorded.
 
@@ -584,8 +590,18 @@ def extraction_handler(
     ``pace``, every try first reserves a slot (``Pace.reserve``) and waits for it; no
     slot within the wait is a 429 for that document, with no intent and no call.
     Every wait ends at once on cancellation (``HandlerCancelled``).
+
+    ``route_caps``, if given, may name only ``route_id``, with a cap from 0 to
+    ``max_provider_calls_per_attempt``. Every call, retries included, then draws
+    from that cap as well as the attempt's: the smaller of the two is the cap above.
     """
-    cap = check_call_cap("max_provider_calls_per_attempt", max_provider_calls_per_attempt)
+    attempt_cap = check_call_cap("max_provider_calls_per_attempt", max_provider_calls_per_attempt)
+    caps = check_route_caps("route_caps", route_caps, attempt_cap)
+    if caps is not None and not set(caps) <= {route_id}:
+        msg = "route_caps names a route that is not the handler's route"
+        raise ValueError(msg)
+    # One route: its calls are the attempt's calls, so the smaller cap is the only one.
+    cap = attempt_cap if caps is None else min(attempt_cap, caps.get(route_id, attempt_cap))
     checked = check_recorder(recorder)
     if checked is None:
         msg = "the extraction handler needs a recorder: every call is billable"

@@ -3,6 +3,7 @@
 import json
 import threading
 import uuid
+from collections.abc import Mapping
 from datetime import timedelta
 from decimal import Decimal
 from typing import Any
@@ -434,6 +435,7 @@ def run_batch(
     cancel_on_wait: bool = False,
     recorder: InMemoryCallRecorder | None = None,
     event: Waits | None = None,
+    route_caps: Mapping[str, int] | None = None,
 ) -> tuple[Any, InMemoryCallRecorder, Waits]:
     """Run one batch of the first ``count`` documents; the result (or the exception raised)."""
     event = event or Waits(Clock(), cancel_on_wait)
@@ -449,6 +451,7 @@ def run_batch(
         pace=pace,
         attempt_time=attempt_time,
         clock=clock,
+        route_caps=route_caps,
     )
     context = TaskContext(uuid.UUID(int=1), ATTEMPT, 1, JOB_KIND, CancellationSignal(event))
     payload: JsonValue = {"offset": 0, "items": [d.text for d in DOCUMENTS[:count]]}
@@ -777,6 +780,85 @@ def test_the_gate_accepts_retried_throttles_and_nothing_else() -> None:
     ):
         check = gate_of([call("succeeded", "answered"), other, call("succeeded", "answered")])
         assert not check["passed"]
+
+
+# --- per-route caps (P2-3) ----------------------------------------------------------------------
+
+
+def test_retries_draw_from_the_routes_cap_as_from_the_attempts() -> None:
+    # The attempt's cap has room; the route's cap of 4 leaves one spare slot, as
+    # test_a_retry_never_takes_the_slot_a_later_document_needs does with cap 4.
+    extractor = Scripted(THROTTLED, THROTTLED, "perfect")
+    outcome, recorder, _ = run_batch(
+        extractor, 3, cap=10, retry=DocumentRetry(), route_caps={ROUTE: 4}
+    )
+    assert isinstance(outcome, ProviderTransientError)
+    assert len(recorder.intents) == 2
+
+
+def test_a_route_cap_equal_to_the_attempt_cap_changes_nothing() -> None:
+    script = (THROTTLED, "perfect", "perfect", "perfect")
+    plain, plain_recorder, plain_event = run_batch(
+        Scripted(*script), 3, cap=5, retry=DocumentRetry()
+    )
+    capped, capped_recorder, capped_event = run_batch(
+        Scripted(*script), 3, cap=5, retry=DocumentRetry(), route_caps={ROUTE: 5}
+    )
+    assert capped == plain
+    assert capped_recorder.intents == plain_recorder.intents
+    assert capped_event.waits == plain_event.waits
+
+
+def test_a_batch_beyond_the_routes_cap_ends_as_under_that_attempt_cap() -> None:
+    script = ("perfect", "perfect", "perfect")
+    by_route, route_recorder, _ = run_batch(Scripted(*script), 3, cap=10, route_caps={ROUTE: 2})
+    by_attempt, attempt_recorder, _ = run_batch(Scripted(*script), 3, cap=2)
+    assert by_route == by_attempt
+    assert route_recorder.intents == attempt_recorder.intents
+
+
+def test_a_document_beyond_the_routes_cap_needs_review_without_a_call() -> None:
+    extractor = Scripted("perfect", "perfect")
+    result, recorder, _ = run_batch(extractor, 3, cap=10, route_caps={ROUTE: 2})
+    assert [(item["status"], item["reason"]) for item in result["results"]][2] == (
+        "needs_review",
+        "provider_call_cap_reached",
+    )
+    assert len(recorder.intents) == 2
+    assert len(extractor.requests) == 2
+
+
+def test_a_route_cap_at_the_attempt_cap_changes_nothing() -> None:
+    runs = []
+    for route_caps in (None, {ROUTE: 5}):
+        extractor = Scripted("perfect", THROTTLED, THROTTLED, "perfect", "perfect")
+        result, recorder, event = run_batch(
+            extractor, 3, cap=5, retry=DocumentRetry(), route_caps=route_caps
+        )
+        runs.append((result, recorder.events, event.waits))
+    assert runs[0] == runs[1]
+
+
+@pytest.mark.parametrize(
+    ("route_caps", "error", "match"),
+    [
+        ({ROUTE: 6}, ValueError, "above the attempt's cap"),
+        ({"another-route": 1}, ValueError, "route_caps names a route"),
+        ({ROUTE: True}, TypeError, "route_caps"),
+    ],
+)
+def test_the_extraction_handler_refuses_bad_route_caps(
+    route_caps: object, error: type[Exception], match: str
+) -> None:
+    with pytest.raises(error, match=match):
+        extraction_handler(
+            Scripted(),
+            ROUTE,
+            CALL_TIMEOUT,
+            max_provider_calls_per_attempt=5,
+            recorder=InMemoryCallRecorder(),
+            route_caps=route_caps,  # type: ignore[arg-type]
+        )
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.
