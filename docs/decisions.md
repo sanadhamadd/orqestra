@@ -2176,8 +2176,72 @@ entries; until then a staged plan cannot be submitted.
   - **Two rules beyond the plan's list.** One top task at stage 1 or higher, because the job's answer is its single highest-stage task (DEC-077); and no repeated input, which "an input of exactly one task" implies. P1-1's planner already guarantees both; a hand-built plan must too.
   - **Stage in the replay comparison.** For a valid plan the stages follow from the payloads, so this is defence in depth: a plain job and a staged plan with the same keys and payloads already differ in their bounds.
 - **TRADE-OFFS:** A staged job is one transaction, however large (limitations). Nothing finishes a staged task until the stage barrier lands: the guard (DEC-078) refuses every terminal write.
+- **Note (2026-12-15):** the stage barrier has landed (DEC-080): every terminal write of a staged task now passes the guard through it.
 - **PROOF:**
   - **`tests/unit/test_jobs.py`:** a planned three-stage job is valid and a 15-stage chain is the deepest accepted; 21 broken plans, one per rule, are each refused with their message, including the size bound one byte short.
   - **`tests/integration/test_job_submission.py`** (real PostgreSQL, a plan of 20 items in batches of 2 with `fan_in` 4: 10, 3 and 1 tasks): the stored states, stages, `staged_jobs` and `job_stages` rows, with unrelated rows untouched; a plain job writes no stage row; the same plan replays, and another `fan_in`, batch size, either bound, or the same tasks without stages each conflict with nothing stored, both ways round; four unchecked submissions are refused by the schema with nothing stored.
+
+### DEC-080 — The stage barrier runs in every terminal write of a staged task, under one lock order
+- **Status:** Proposed · implemented locally (`persistence/stages.py`, `complete_attempt`, `revoke_next_expired`, `request_cancellation`) · amends DEC-021 and DEC-028 · builds on DEC-078 and DEC-079
+- **WHAT:**
+  - **Where.** The three terminal writes of a task (`complete_attempt`, `revoke_next_expired` and `request_cancellation`) call `open_barrier` just before the task's own write when the task has a stage and its new state is terminal, and `finish_in_stage` last in the same transaction. A plain task and every requeue run exactly the statements they ran before.
+  - **One barrier function, in two calls.** The batch asks for one barrier function that sets the guard's variable with `SET LOCAL`. `open_barrier` (that `SET LOCAL`, alone) and `finish_in_stage` together meet that item, and `finish_in_stage` is the only code that counts, releases or cascades.
+  - **Counting.** `finish_in_stage` adds 1 to its stage's `finished`, and to `succeeded` on success. A task reaches a terminal state once (DEC-008), and a refused completion changes nothing (DEC-029), so each task is counted exactly once.
+  - **Release, or cancel.** When a success completes its stage with every task succeeded, the next stage's blocked tasks are locked by `task_key`, then its counter. If that counter shows no finished task, they become `queued` with `available_at = statement_timestamp()`, and `released_at` is set. Otherwise a task of that stage was already cancelled, so it can never complete: its blocked tasks are cancelled and counted, and the stages above are cancelled as below.
+  - **Cascade.** When a staged task fails or is cancelled, the blocked tasks of every stage above are cancelled, stage by stage in increasing order, up to the top stage, even past a stage with nothing left blocked. Each stage is counted by the cancelling statement's own row count. Its siblings in its own stage are left to finish.
+  - **The size backstop.** `complete_attempt` refuses a staged task's succeeded result longer than the job's `max_result_bytes` with `ValueError`, changing nothing; the attempt is still running, its lease unchanged. The size is `stages.result_size`, `octet_length((value)::jsonb::text)`: one expression, which the worker's own check before completing uses too, so the two can't disagree.
+  - **The lock order (amends DEC-021 and DEC-028).** A job's rows rank by stage; within a stage, task rows by `task_key` come first and the stage's counter last. Attempt and usage rows rank with their task. Every transaction locks in increasing rank: the finishing task and its attempt, then its counter, then the next stage's blocked tasks and counter, and so on up. The claim and the heartbeat lock what they did before.
+- **WHY:**
+  - **In the finishing transaction.** The counter moves exactly when the task's state does, so a lost answer (DEC-047) leaves either both or neither, and a release can't be missed or doubled: the second of two last completions waits for the first one's counter row, then reads it incremented.
+  - **Tasks before the counter.** A direct cancellation of blocked task k holds k and then wants its stage's counter. A release of that stage, holding the counter first, would wait for k and close a cycle. With the counter last, the release waits for k, the cancellation commits, and the release skips k (re-checked after the wait), sees a finished task and cancels the rest.
+  - **The counter last in the transaction.** It's taken after the attempt update and the usage closure, so the hot row is held for as short a time as the order allows.
+  - **Two calls.** The guard (DEC-078) checks the task's own write, so the variable has to be set before it, while the counter is taken after the closure.
+- **RUNNER-UP:** One call before the task's write, which would also set the variable. **WHY NOT:** it takes the counter before the attempt update and the closure, holding the hot row longer.
+- **TRADE-OFFS:**
+  - **The counter is one hot row per stage.** Completions of one stage serialise on it for the length of their commit.
+  - **A release or cascade is one transaction** over up to `MAX_STAGE_WIDTH` rows per stage. A cascade touches fewer than `MAX_STAGE_WIDTH × fan_in / (fan_in − 1)` rows.
+  - **Finding blocked tasks.** They're found through `tasks_job_task_key_unique`, so a release reads the job's tasks, parts included.
+  - **Measured once** (`tests/integration/test_stage_barrier_performance.py`, at `f778a40`, on an Apple M3 with 8 GB and local PostgreSQL 16.13, 1-minute load about 3). Each figure has the largest stage 0 allowed at its `fan_in`; one run each, recorded, not asserted:
+
+    | `fan_in` | Tasks in the job | The completion releasing 1,000 tasks | The failure cancelling over 15 stages |
+    | --- | --- | --- | --- |
+    | 2 | 4,001 / 4,005 | 19 ms | 43 ms (2,005 tasks) |
+    | 8 | 9,144 / 9,154 | 19 ms | 40 ms (1,154 tasks) |
+
+    That is two orders of magnitude inside a `db_operation_timeout` of seconds, on an idle machine. P1-7 measures under load.
+- **PROOF:** `tests/integration/test_stage_barrier.py`, on real PostgreSQL:
+  - counting once, and never on a requeue;
+  - a release, and a job run to its top;
+  - the last parts completing at once, 200 runs, one release each;
+  - a lost completion answer;
+  - late and stale completions;
+  - failures by completion and by revocation;
+  - a blocked task cancelled by request, and release-or-cancel;
+  - three lock races, each forced in a known order (a test-only trigger pauses one transaction holding its row) and then run free, with no deadlock;
+  - a completion paused while holding its stage's counter, with a sibling's completion waiting for it, losing no count;
+  - free-running races: 20 runs for the last parts and 40 for each lock race in every suite, and 200 and 500 in the performance lane;
+  - code from before 0007 still refused;
+  - a held counter, with its siblings retrying;
+  - the size backstop at the bound and one byte over;
+  - a plain task never entering the barrier.
+
+  `tests/integration/test_attempt_lifecycle.py`'s invariants add:
+  - a blocked task waits on a queued or running task in a lower stage;
+  - every counter equals its stage's terminal and succeeded counts;
+  - only a later stage with no blocked task is released.
+
+### DEC-081 — A completion waiting for a stage's counter past `lock_timeout` is retried whole
+- **Status:** Proposed · builds on DEC-050 and DEC-080
+- **WHAT:** A completion, revocation or cancellation of a staged task waits for its stage's counter row. Past the session's `lock_timeout` it fails with `55P03`, and the whole transaction rolls back. Every supervisor path already treats that as unconfirmed and retries it (DEC-050). No code changes: this records that the barrier's lock wait is covered.
+- **WHY:** The counter is a hot row, and a frozen worker can hold it until `idle_in_transaction_session_timeout` ends its session (DEC-050). Nothing commits before the rollback, so a retry counts nothing twice and loses nothing.
+- **RUNNER-UP:** A longer `lock_timeout` for staged writes. **WHY NOT:** a longer wait would eat the operation guard's bound, which ends the process (exit 4) instead.
+- **PROOF:** `test_r15_a_held_counter_makes_siblings_retry_and_nothing_is_lost`. A second session holds the counter: a sibling completion and a revocation get `LockNotAvailable` with nothing changed; retried after it lets go, both commit, and the stage is released once.
+
+### DEC-082 — The engine itself requests a cascade's cancellations
+- **Status:** Proposed · amends the meaning of `tasks.cancel_requested_at` (DEC-040) · builds on DEC-080
+- **WHAT:** A task cancelled by the stage barrier's cascade, or by release-or-cancel, gets exactly the columns a direct cancellation writes, `cancel_requested_at` included. So `cancel_requested_at` now means "cancellation was requested", by a caller or by the engine, not "a caller asked".
+- **WHY:** The schema requires a cancelled task to have a request (`tasks_cancelled_was_requested`). Writing the direct path's columns keeps the cascade from drifting from it, with no new constraint.
+- **RUNNER-UP:** A separate column naming who asked. **WHY NOT:** it needs a migration after 0007, and the task's job already shows why: a lower stage failed or was cancelled.
+- **PROOF:** `cancelled_like_a_request` in `tests/integration/test_stage_barrier.py` checks those columns on every cascaded task.
 
 <!-- Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE. -->

@@ -124,6 +124,15 @@ A staged job's later stages are created `blocked`: they wait for the stage below
 `queued`, or are cancelled, and are never started directly (DEC-078). A plain job never has a
 `blocked` task.
 
+The stage barrier (DEC-080) moves them. In the same transaction as each terminal write of a
+staged task (a completion, a revocation, a direct cancellation), the task is counted in its
+stage's `job_stages` row:
+- **Release.** A success that completes its stage, all succeeded, releases the next stage's
+  `blocked` tasks to `queued`, unless one of them was already cancelled. Then that stage is
+  cancelled instead, since it can never complete.
+- **Cascade.** A failure or cancellation cancels the `blocked` tasks of every stage above.
+  The task's siblings in its own stage still run.
+
 `succeeded`, `failed` and `cancelled` are final. A job has no stored state: its status is derived
 from its tasks (DEC-022, DEC-031).
 
@@ -214,6 +223,9 @@ sequenceDiagram
 - Every lifecycle write is one short READ COMMITTED transaction that locks the task, then the
   attempt, decides with the domain tables and commits. The heartbeat is the one exception, and
   it locks the attempt only (DEC-021, DEC-028, DEC-036).
+- A staged job's rows are locked in one order: by stage, and within a stage its task rows by
+  `task_key` before its counter row, which every transaction takes last and in increasing
+  stage order (DEC-080).
 - No transaction stays open while a handler runs.
 - Every instant that decides expiry comes from the database clock and is decoded in UTC whatever
   the session TimeZone (DEC-067).

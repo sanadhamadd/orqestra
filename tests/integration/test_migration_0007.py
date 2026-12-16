@@ -247,12 +247,8 @@ def test_a_completion_of_a_staged_task_is_refused(current: Conn) -> None:
 def test_a_direct_cancellation_of_a_blocked_task_is_refused(current: Conn) -> None:
     task_id = staged_task(current, stage=2, state="blocked")
     guarded(current, _CANCEL_QUEUED_TASK, ("cancelled", task_id), task_id)
-    # Today's request_cancellation is the same write until the barrier sets the variable.
-    before = row_of(current, task_id)
-    with pytest.raises(errors.CheckViolation) as info:
-        request_cancellation(current, task_id, grace=GRACE)
-    assert info.value.diag.constraint_name == "tasks_stage_barrier"
-    assert row_of(current, task_id) == before
+    # request_cancellation itself now passes through the stage barrier (DEC-080):
+    # test_stage_barrier.py covers it, and old code still refused with it in place.
 
 
 def test_a_variable_left_by_an_earlier_transaction_does_not_open_the_guard(
