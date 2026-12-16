@@ -880,4 +880,44 @@ def test_double_records_are_recognized_in_every_published_shape() -> None:
     assert not report.double_record(extract_on_nothing)
 
 
+# --- staged-job tables (P1-7) -------------------------------------------------------------------
+
+
+def test_the_staged_throughput_table_puts_plain_beside_staged() -> None:
+    figures = [
+        report.StagedThroughput(1000, "staged", [90.0, 110.0, 100.0], [0, 2, 1]),
+        report.StagedThroughput(100, "staged, snapshot held", [50.0], [None]),
+        report.StagedThroughput(1000, "plain", [120.0, None], [0, 0]),
+        report.StagedThroughput(100, "plain", [80.0], [0]),
+    ]
+    assert report.staged_throughput_table(figures) == [
+        "| Parts | Job | Completions/s | Lock-timeout retries | Runs |",
+        "| --- | --- | --- | --- | --- |",
+        "| 100 | plain | 80.0 [80.0, 80.0] | 0 [0, 0] | 1 |",
+        "| 100 | staged, snapshot held | 50.0 [50.0, 50.0] | — | 1 |",
+        "| 1,000 | plain | 120.0 [120.0, 120.0] (n=1) | 0 [0, 0] | 2 |",
+        "| 1,000 | staged | 100.0 [90.0, 110.0] | 1 [0, 2] | 3 |",
+    ]
+
+
+def test_the_barrier_timing_table_is_in_milliseconds_by_width_and_job_size() -> None:
+    timings = [
+        report.BarrierTiming(1000, 9144, [0.25, 0.35], [1.5, None]),
+        report.BarrierTiming(1000, 4001, [0.019], [0.04]),
+        report.BarrierTiming(100, 401, [0.0123], [0.0456]),
+    ]
+    assert report.barrier_timing_table(timings) == [
+        "| Stage width | Job tasks | Release (ms) | Cascade (ms) | Runs |",
+        "| --- | --- | --- | --- | --- |",
+        "| 100 | 401 | 12.3 [12.3, 12.3] | 45.6 [45.6, 45.6] | 1 |",
+        "| 1,000 | 4,001 | 19.0 [19.0, 19.0] | 40.0 [40.0, 40.0] | 1 |",
+        "| 1,000 | 9,144 | 300.0 [250.0, 350.0] | 1500.0 [1500.0, 1500.0] (n=1) | 2 |",
+    ]
+
+
+def test_an_empty_staged_table_says_so() -> None:
+    assert report.staged_throughput_table([]) == [report.NO_RESULTS]
+    assert report.barrier_timing_table([]) == [report.NO_RESULTS]
+
+
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

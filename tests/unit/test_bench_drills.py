@@ -15,7 +15,10 @@ import pytest
 
 import benchmarks.drills
 from benchmarks.database import BENCH_DATABASE_URL_ENV, UnsafeBenchDatabaseError
+from benchmarks.documents import generate_documents
 from benchmarks.drills import (
+    D5_COMBINE,
+    D5_PARTS,
     IDENTITY_COMMAND,
     RESTART_COMMAND,
     Drill,
@@ -27,11 +30,19 @@ from benchmarks.drills import (
     Poll,
     RestartDrill,
     RestartRefusedError,
+    StageRow,
     Victim,
     _process_state,
     check_restart_target,
+    d5_answer_check,
+    d5_injection_due,
+    expected_staged_text,
     freeze_victims,
     freeze_window,
+    planned_widths,
+    result_equality_check,
+    stage_count_checks,
+    staged_items,
     wait_over,
 )
 from benchmarks.generate import generate_invoices
@@ -45,7 +56,13 @@ from benchmarks.run import (
 )
 from benchmarks.worker import parse_duration
 from orqestra.domain.retry import RetryPolicy
+from orqestra.domain.stages import plan_staged_job
 from orqestra.domain.states import TaskState
+from orqestra.workloads.supplier_totals.totals import (
+    combine_totals,
+    jsonb_text,
+    part_totals,
+)
 from tests.integration.test_worker_process import ENVIRONMENT
 
 pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("no_network")]
@@ -882,6 +899,180 @@ def test_the_freeze_drill_holds_a_worker_past_the_benchs_own_lease() -> None:
         == timedelta(seconds=10)
     )
     assert lease.total_seconds() + benchmarks.drills.FREEZE_EXTRA == 12.0
+
+
+# --- d5: the staged job's pure checks -----------------------------------------------------------
+
+
+def test_staged_items_carry_each_documents_oracle_with_two_decimals() -> None:
+    documents = generate_documents(60)
+    items = staged_items(documents)
+    assert len(items) == 60
+    for document, item in zip(documents, items, strict=True):
+        assert isinstance(item, dict)
+        assert item["supplier"] == document.expected.vendor_name
+        assert item["currency"] == document.expected.currency
+        total = item["total"]
+        assert isinstance(total, str)
+        whole, cents = total.split(".")
+        assert int(whole) * 100 + int(cents) == document.expected.total
+        assert len(cents) == 2
+    assert part_totals({"offset": 0, "items": items, "params": None})  # the workload accepts them
+
+
+def run_plan_text(items: list[Any], batch: int, fan_in: int) -> str:
+    """The top task's answer for a plan run in order, rendered as the database would."""
+    results: dict[str, Any] = {}
+    plan = plan_staged_job(items, batch_size=batch, fan_in=fan_in, max_attempts=1, params=None)
+    for task in plan:
+        payload = cast(dict[str, Any], task.payload)
+        if task.stage == 0:
+            results[task.task_key] = part_totals(payload)
+        else:
+            inputs = [(key, results[key]) for key in payload["inputs"]]
+            results[task.task_key] = combine_totals(payload, inputs)
+    return jsonb_text(results[plan[-1].task_key])
+
+
+@pytest.mark.parametrize(("batch", "fan_in"), [(7, 2), (25, 3), (100, 4), (500, 9)])
+def test_the_expected_text_is_any_planned_trees_answer(batch: int, fan_in: int) -> None:
+    items = staged_items(generate_documents(300))
+    assert run_plan_text(items, batch, fan_in) == expected_staged_text(items)
+
+
+def test_planned_widths_start_with_the_parts() -> None:
+    assert planned_widths(1, 2) == (1, 1)
+    assert planned_widths(10, 3) == (10, 4, 2, 1)
+    assert planned_widths(100, 10) == (100, 10, 1)
+
+
+def done_rows(widths: Sequence[int]) -> list[StageRow]:
+    return [StageRow(stage, width, width, width, stage > 0) for stage, width in enumerate(widths)]
+
+
+def test_stage_count_checks_pass_for_a_finished_job() -> None:
+    checks = stage_count_checks(done_rows((10, 4, 2, 1)), (10, 4, 2, 1))
+    assert [(check["name"], check["passed"]) for check in checks] == [
+        ("stages", True),
+        ("stage_counts", True),
+        ("stages_released", True),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("rows", "failed", "detail"),
+    [
+        (done_rows((10, 4, 2)), "stages", None),
+        (done_rows((10, 5, 2, 1)), "stages", None),
+        (
+            [
+                StageRow(0, 10, 10, 10, False),
+                StageRow(1, 4, 3, 4, True),
+                *done_rows((10, 4, 2, 1))[2:],
+            ],
+            "stage_counts",
+            [1],
+        ),
+        (
+            [StageRow(0, 10, 9, 9, False), *done_rows((10, 4, 2, 1))[1:]],
+            "stage_counts",
+            [0],
+        ),
+        (
+            [*done_rows((10, 4, 2))[:2], StageRow(2, 2, 2, 2, False), StageRow(3, 1, 1, 1, True)],
+            "stages_released",
+            [2],
+        ),
+    ],
+)
+def test_stage_count_checks_name_the_stage_that_fails(
+    rows: list[StageRow], failed: str, detail: Any
+) -> None:
+    checks = {check["name"]: check for check in stage_count_checks(rows, (10, 4, 2, 1))}
+    assert [name for name, check in checks.items() if not check["passed"]] == [failed]
+    if detail is not None:
+        assert checks[failed]["detail"] == detail
+
+
+def test_stage_zero_is_never_released() -> None:
+    rows = [StageRow(0, 3, 3, 3, False), StageRow(1, 1, 1, 1, True)]
+    assert all(check["passed"] for check in stage_count_checks(rows, (3, 1)))
+    released = [StageRow(0, 3, 3, 3, True), StageRow(1, 1, 1, 1, True)]
+    checks = {check["name"]: check for check in stage_count_checks(released, (3, 1))}
+    assert not checks["stages_released"]["passed"]
+    assert checks["stages_released"]["detail"] == [0]
+
+
+def test_the_d5_answer_gate_compares_with_the_stored_baseline() -> None:
+    stored, oracle = '{"a": 1}', '{"a": 1}'
+    assert d5_answer_check(stored, stored, oracle) == {
+        "name": "answer",
+        "passed": True,
+        "detail": {"oracle_agrees": True},
+    }
+    # A renderer bug alone (the oracle disagrees) does not fail the gate.
+    assert d5_answer_check(stored, stored, '{"a":1}') == {
+        "name": "answer",
+        "passed": True,
+        "detail": {"oracle_agrees": False},
+    }
+    # The gate fails on the database's own text, even where the oracle would agree.
+    check = d5_answer_check('{"a": 2}', '{"a": 1}', '{"a": 2}')
+    assert not check["passed"]
+    assert check["detail"] == {
+        "got_bytes": 8,
+        "expected_bytes": 8,
+        "first_difference": 6,
+        "oracle_agrees": True,
+    }
+    assert d5_answer_check(stored, None, oracle) == {
+        "name": "answer",
+        "passed": False,
+        "detail": {"baseline": None, "oracle_agrees": True},
+    }
+
+
+def test_result_equality_is_byte_for_byte_and_locates_a_difference() -> None:
+    assert result_equality_check("answer", '{"a": 1}', '{"a": 1}') == {
+        "name": "answer",
+        "passed": True,
+        "detail": None,
+    }
+    check = result_equality_check("answer", '{"a": 2}', '{"a": 1}')
+    assert not check["passed"]
+    assert check["detail"] == {"got_bytes": 8, "expected_bytes": 8, "first_difference": 6}
+    assert result_equality_check("answer", '{"a": 1}x', '{"a": 1}')["detail"] == {
+        "got_bytes": 9,
+        "expected_bytes": 8,
+        "first_difference": 8,
+    }
+    assert result_equality_check("answer", None, "é")["detail"] == {
+        "got": None,
+        "expected_bytes": 2,
+    }
+
+
+def stages(parts: tuple[int, int], first: tuple[int, int, bool]) -> list[StageRow]:
+    return [
+        StageRow(0, parts[1], parts[0], parts[0], False),
+        StageRow(1, first[1], first[0], first[0], first[2]),
+    ]
+
+
+def test_d5_injects_into_the_parts_then_into_a_combine_stage() -> None:
+    assert d5_injection_due(stages((2, 10), (0, 3, False)), frozenset()) is None
+    assert d5_injection_due(stages((3, 10), (0, 3, False)), frozenset()) == D5_PARTS
+    assert d5_injection_due(stages((3, 10), (0, 3, False)), frozenset({D5_PARTS})) is None
+    assert d5_injection_due(stages((10, 10), (0, 3, True)), frozenset({D5_PARTS})) == D5_COMBINE
+    assert d5_injection_due(stages((10, 10), (2, 3, True)), frozenset({D5_PARTS})) == D5_COMBINE
+    assert d5_injection_due(stages((10, 10), (3, 3, True)), frozenset({D5_PARTS})) is None
+    both = frozenset({D5_PARTS, D5_COMBINE})
+    assert d5_injection_due(stages((10, 10), (0, 3, True)), both) is None
+
+
+def test_d5_waits_for_the_parts_injection_and_for_counters() -> None:
+    assert d5_injection_due([], frozenset()) is None
+    assert d5_injection_due(stages((10, 10), (0, 3, True)), frozenset()) == D5_PARTS
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

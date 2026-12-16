@@ -168,6 +168,7 @@ from benchmarks.worker import DEFAULT_CALL_TIMEOUT, DEFAULT_CAP
 from orqestra.aggregation.usage import AttemptCapture, attempt_capture
 from orqestra.domain.jobs import JobProgress, JobStatus, JsonValue
 from orqestra.domain.retry import RetryPolicy, retry_delay
+from orqestra.domain.stages import stage_widths
 from orqestra.domain.states import TaskState
 from orqestra.persistence.jobs import get_job_progress
 from orqestra.persistence.migrate import migrate
@@ -175,6 +176,12 @@ from orqestra.persistence.snapshots import job_batch_snapshot
 from orqestra.worker.fence import ExitCode
 from orqestra.worker.settings import WorkerSettings
 from orqestra.workloads.invoice.handler import BATCH_PAYLOAD_INVALID
+from orqestra.workloads.supplier_totals.totals import (
+    format_amount,
+    item_totals,
+    jsonb_text,
+    to_result,
+)
 from tests.integration.pg_proxy import PgProxy
 
 DRILLS_DIR = RESULTS_DIR / "drills"
@@ -1730,6 +1737,162 @@ def _drill_record(
 
 
 # --- the command -------------------------------------------------------------------------
+
+# --- d5: a staged job's answer and counters (pure checks; the run itself needs the barrier) ---
+
+D5_PARTS = "parts"  # injected once stage 0 has finished TRIGGER_SHARE of its tasks
+D5_COMBINE = "combine"  # injected once stage 1 is released and not yet finished
+
+
+def staged_items(documents: Sequence[Document]) -> list[JsonValue]:
+    """The supplier totals items for ``documents``: each one's oracle vendor, currency and total.
+
+    Every currency in ``benchmarks.documents`` has two decimals, so a total in minor
+    units is written with two: 123450 is ``1234.50``. Every document counts, including
+    those the invoice workload would reject (``wrong_total``): d5 is about the engine,
+    not about invoice semantics.
+    """
+    return [
+        {
+            "supplier": document.expected.vendor_name,
+            "currency": document.expected.currency,
+            "total": format_amount(document.expected.total, 2),
+        }
+        for document in documents
+    ]
+
+
+def expected_staged_text(items: Sequence[JsonValue]) -> str:
+    """The job's answer with no tree at all, as PostgreSQL renders the stored ``jsonb``.
+
+    The Python oracle for ``d5_answer_check``: the gate compares with the stored text
+    of an uninterrupted run, and this is recorded beside it, so a renderer bug alone
+    cannot fail the drill.
+    """
+    return jsonb_text(to_result(item_totals(items)))
+
+
+def planned_widths(parts: int, fan_in: int) -> tuple[int, ...]:
+    """The task count of every stage, stage 0 (the parts) first, as the planner builds them."""
+    return (parts, *stage_widths(parts, fan_in))
+
+
+@dataclass(frozen=True, slots=True)
+class StageRow:
+    """One ``job_stages`` counter row, with whether the stage was released."""
+
+    stage: int
+    task_count: int
+    succeeded: int
+    finished: int
+    released: bool
+
+
+_STAGE_ROWS = (
+    "SELECT stage, task_count, succeeded, finished, released_at IS NOT NULL "
+    "FROM job_stages WHERE job_id = %s ORDER BY stage"
+)
+_TOP_RESULT = (
+    "SELECT result::text FROM tasks WHERE job_id = %s AND state = 'succeeded' "
+    "AND stage = (SELECT max(stage) FROM job_stages WHERE job_id = %s)"
+)
+
+
+def stage_rows(conn: Conn, job_id: uuid.UUID) -> list[StageRow]:
+    """The job's counter rows, by stage."""
+    return [StageRow(*row) for row in conn.execute(_STAGE_ROWS, (job_id,)).fetchall()]
+
+
+def top_result_text(conn: Conn, job_id: uuid.UUID) -> str | None:
+    """The top task's stored result as ``result::text``; ``None`` unless it succeeded."""
+    rows = conn.execute(_TOP_RESULT, (job_id, job_id)).fetchall()
+    return str(rows[0][0]) if len(rows) == 1 else None
+
+
+def d5_injection_due(rows: Sequence[StageRow], done: frozenset[str]) -> str | None:
+    """The d5 injection due now, given the counters and the injections ``done``; else ``None``.
+
+    The parts' injection comes first, once stage 0 has finished ``TRIGGER_SHARE`` of its
+    tasks; the combine injection once stage 1 is released and still has a task to
+    finish, so a combine attempt can be running. Each is due once.
+    """
+    by_stage = {row.stage: row for row in rows}
+    parts, first = by_stage.get(0), by_stage.get(1)
+    if D5_PARTS not in done:
+        if parts is not None and parts.finished >= TRIGGER_SHARE * parts.task_count:
+            return D5_PARTS
+        return None
+    if (
+        D5_COMBINE not in done
+        and first is not None
+        and first.released
+        and first.finished < first.task_count
+    ):
+        return D5_COMBINE
+    return None
+
+
+def stage_count_checks(rows: Sequence[StageRow], widths: Sequence[int]) -> list[Check]:
+    """R7's counter checks for a job that ran to the end.
+
+    - ``stages``: one row per planned stage, numbered from 0, each with its planned
+      task count;
+    - ``stage_counts``: every stage's ``finished`` and ``succeeded`` equal its task count,
+      so no task was lost or counted twice;
+    - ``stages_released``: every stage above 0 was released, and stage 0 was not:
+      it is queued at submission and keeps ``released_at`` NULL.
+
+    A failing check's detail names the stages, never a value from the job.
+    """
+    planned = [(stage, width) for stage, width in enumerate(widths)]
+    found = [(row.stage, row.task_count) for row in rows]
+    miscounted = [row.stage for row in rows if not row.finished == row.succeeded == row.task_count]
+    unreleased = [row.stage for row in rows if row.released != (row.stage > 0)]
+    return [
+        _check(
+            "stages",
+            found == planned,
+            None if found == planned else {"planned": planned, "found": found},
+        ),
+        _check("stage_counts", not miscounted, miscounted or None),
+        _check("stages_released", not unreleased, unreleased or None),
+    ]
+
+
+def d5_answer_check(got: str | None, baseline: str | None, oracle: str) -> Check:
+    """d5's ``answer`` gate: ``got`` equals the uninterrupted run's stored ``result::text``.
+
+    The database's own text is the reference, so the gate never depends on the Python
+    renderer. The detail records whether ``got`` also equals ``oracle``
+    (``expected_staged_text``), as a figure: a disagreement there alone points at the
+    renderer and does not fail the drill. A failing gate's detail locates the first
+    difference only, never a value.
+    """
+    if baseline is None:
+        return _check("answer", False, {"baseline": None, "oracle_agrees": got == oracle})
+    gate = result_equality_check("answer", got, baseline)
+    detail = dict(gate["detail"] or {})
+    detail["oracle_agrees"] = got == oracle
+    return _check("answer", gate["passed"], detail)
+
+
+def result_equality_check(name: str, got: str | None, expected: str) -> Check:
+    """Whether ``got`` equals ``expected`` byte for byte. The detail locates a difference only."""
+    if got == expected:
+        return _check(name, True)
+    if got is None:
+        return _check(name, False, {"got": None, "expected_bytes": len(expected.encode())})
+    left, right = got.encode(), expected.encode()
+    first = next(
+        (index for index, (a, b) in enumerate(zip(left, right, strict=False)) if a != b),
+        min(len(left), len(right)),
+    )
+    return _check(
+        name,
+        False,
+        {"got_bytes": len(left), "expected_bytes": len(right), "first_difference": first},
+    )
+
 
 DRILLS = ("d1", "d2", "d3a", "d3b", "d4")
 
