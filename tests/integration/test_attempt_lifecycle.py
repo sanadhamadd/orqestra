@@ -246,9 +246,33 @@ FROM attempts a WHERE a.state = 'running' AND NOT (
 )
 """
 
+# The stage rules need migration 0007's tables. The migration tests check older schemas
+# with the same helper, so these run only where job_stages exists.
+STAGE_INVARIANTS = """
+SELECT 'a blocked task waits on a queued or running task in a lower stage', t.id
+FROM tasks t WHERE t.state = 'blocked' AND NOT EXISTS (
+    SELECT FROM tasks lower WHERE lower.job_id = t.job_id AND lower.stage < t.stage
+        AND lower.state IN ('queued', 'running')
+)
+UNION ALL
+SELECT 'a stage''s counter equals its tasks'' terminal and succeeded counts', NULL
+FROM job_stages g WHERE (g.finished, g.succeeded) <> (
+    SELECT count(*) FILTER (WHERE t.state IN ('succeeded', 'failed', 'cancelled')),
+        count(*) FILTER (WHERE t.state = 'succeeded')
+    FROM tasks t WHERE t.job_id = g.job_id AND t.stage = g.stage
+)
+UNION ALL
+SELECT 'a released stage has no blocked task, and only a later stage is released', NULL
+FROM job_stages g WHERE g.released_at IS NOT NULL AND (g.stage = 0 OR EXISTS (
+    SELECT FROM tasks t WHERE t.job_id = g.job_id AND t.stage = g.stage AND t.state = 'blocked'
+))
+"""
+
 
 def assert_invariants(db: Conn) -> None:
     assert db.execute(INVARIANTS).fetchall() == []
+    if db.execute("SELECT to_regclass('job_stages') IS NOT NULL").fetchone() == (True,):
+        assert db.execute(STAGE_INVARIANTS).fetchall() == []
 
 
 @pytest.fixture
