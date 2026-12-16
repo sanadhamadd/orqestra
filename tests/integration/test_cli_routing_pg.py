@@ -171,7 +171,8 @@ def test_job_routing_exits_1_for_a_job_without_a_policy_and_for_no_job(
 
 
 def untimed(document: dict[str, Any]) -> dict[str, Any]:
-    return {key: value for key, value in document.items() if key != "observed_at"}
+    """A document without its read time and the command's status line."""
+    return {key: value for key, value in document.items() if key not in {"observed_at", "status"}}
 
 
 def test_usage_by_route_adds_the_routes_of_the_same_snapshot(
