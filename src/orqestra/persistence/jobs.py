@@ -61,6 +61,7 @@ from orqestra.persistence._shared import (
     task_from_row,
     tuple_cursor,
 )
+from orqestra.persistence.routing_policies import insert_routing_policy, same_stored_policy
 
 logger = logging.getLogger(__name__)
 
@@ -178,6 +179,15 @@ def submit_job(conn: Conn, submission: JobSubmission) -> SubmissionResult:
 
     A staged job's plan was checked when its ``JobSubmission`` was built (DEC-079); the
     schema's constraints check it again here, in the same transaction.
+
+    A routing policy is stored with ``insert_routing_policy`` in the same transaction,
+    so a job never exists without the policy it was submitted with (DEC-085). A job
+    without one sends exactly the statements it sent before migration 0008, and no
+    statement names ``job_routing_policies``. A replay compares the policies by
+    ``jsonb`` equality (``same_stored_policy``) once the rest of the content is equal:
+    a different policy, or a policy on one side only, is ``IdempotencyConflictError``.
+    That comparison runs only when the key is already taken, and it reads
+    ``job_routing_policies``, so a replay needs the 0008 schema.
     """
     job_id = uuid.uuid4()
     key = submission.idempotency_key
@@ -205,6 +215,8 @@ def submit_job(conn: Conn, submission: JobSubmission) -> SubmissionResult:
                 )
                 ordered = sorted(widths)
                 cur.execute(_INSERT_JOB_STAGES, (job_id, ordered, [widths[s] for s in ordered]))
+            if submission.routing_policy is not None:
+                insert_routing_policy(cur, job_id, submission.routing_policy)
             result = SubmissionResult(Job(job_id, submission.kind, key, inserted[0]), True)
         else:
             params: dict[str, object] = {
@@ -227,7 +239,9 @@ def submit_job(conn: Conn, submission: JobSubmission) -> SubmissionResult:
                 raise RuntimeError(msg)
             *columns, same_content = row
             existing = Job(*columns)
-            if not same_content:
+            if not same_content or not same_stored_policy(
+                cur, existing.id, submission.routing_policy
+            ):
                 raise IdempotencyConflictError(key, existing.id)
             result = SubmissionResult(existing, False)
     logger.info(

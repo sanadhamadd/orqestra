@@ -1,12 +1,21 @@
+import ast
 import dataclasses
+import importlib
 import itertools
 import uuid
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
 import pytest
 
+from orqestra.calls.route_policy import (
+    RoutePolicy,
+    RoutingPolicy,
+    canonical_policy_text,
+    policy_document,
+)
 from orqestra.domain.errors import OrqestraError, PermanentError, TransientError, is_retryable
 from orqestra.domain.jobs import (
     Attempt,
@@ -454,6 +463,79 @@ def test_lifecycle_errors_carry_their_identifiers() -> None:
     for exc in (not_found, not_startable, stale, finished, revoked, expired, mismatch, requested):
         assert isinstance(exc, OrqestraError)
         assert not is_retryable(exc)
+
+
+# --- a submission's routing policy (DEC-085) ------------------------------------------------
+
+ROUTING = RoutingPolicy((RoutePolicy("reader", 20),), 20, 1)
+
+
+def test_a_submission_has_no_routing_policy_unless_given_one() -> None:
+    assert JobSubmission("k", (spec("a"),)).routing_policy is None
+    carried = JobSubmission("k", (spec("a"),), routing_policy=ROUTING)
+    assert carried.routing_policy is ROUTING
+    assert carried == JobSubmission("k", (spec("a"),), routing_policy=ROUTING)
+    assert carried != JobSubmission("k", (spec("a"),))
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [policy_document(ROUTING), canonical_policy_text(ROUTING), True, 1],
+    ids=["document", "canonical-text", "bool", "int"],
+)
+def test_a_routing_policy_must_be_a_checked_policy(policy: object) -> None:
+    with pytest.raises(TypeError, match="routing_policy must be a RoutingPolicy") as refused:
+        JobSubmission("k", (spec("a"),), routing_policy=policy)  # type: ignore[arg-type]
+    assert "reader" not in str(refused.value)
+
+
+def test_a_staged_plan_may_carry_a_routing_policy() -> None:
+    plan = plan_staged_job(
+        [{"n": i} for i in range(4)], batch_size=2, fan_in=2, max_attempts=3, params={}
+    )
+    staged = JobSubmission("k", plan, routing_policy=ROUTING, **BOUNDS)  # type: ignore[arg-type]
+    assert staged.routing_policy is ROUTING
+
+
+def outside_imports(source: str) -> set[str]:
+    """The ``orqestra`` modules outside ``orqestra.domain`` that ``source`` imports."""
+    found: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            found.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            found.add(node.module)
+    return {m for m in found if m.startswith("orqestra.") and not m.startswith("orqestra.domain")}
+
+
+def test_the_domain_imports_only_the_routing_policy_from_outside_it() -> None:
+    """``domain.jobs`` carries a ``RoutingPolicy`` (DEC-085): the one import out of the domain.
+
+    ``orqestra.calls.route_policy`` is pure and imports no ``domain.jobs``, so there is
+    no cycle. Any further import out of the domain changes this set.
+    """
+    domain_init = importlib.import_module("orqestra.domain").__file__
+    assert domain_init is not None
+    modules = sorted(Path(domain_init).parent.rglob("*.py"))
+    assert modules
+    imported = {m: outside_imports(m.read_text()) for m in modules}
+    assert set().union(*imported.values()) == {"orqestra.calls.route_policy"}
+    assert {m.name for m, names in imported.items() if names} == {"jobs.py"}
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("import orqestra.persistence.jobs", {"orqestra.persistence.jobs"}),
+        ("from orqestra.calls import routing", {"orqestra.calls"}),
+        ("from orqestra.domain.states import TaskState", set()),
+        ("from . import states", set()),
+    ],
+)
+def test_the_domain_import_scan_catches_what_it_is_meant_to(
+    source: str, expected: set[str]
+) -> None:
+    assert outside_imports(source) == expected
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

@@ -8,6 +8,7 @@ thread, as separate processes would.
 
 import contextlib
 import dataclasses
+import hashlib
 import secrets
 import threading
 import time
@@ -22,10 +23,12 @@ from psycopg import IsolationLevel, errors, sql
 from psycopg.pq import TransactionStatus
 from psycopg.rows import TupleRow, dict_row
 
+from orqestra.calls.route_policy import RoutePolicy, RoutingPolicy, policy_sha256
 from orqestra.domain.jobs import JobSubmission, JsonValue, TaskSpec
 from orqestra.domain.partitioning import partition
 from orqestra.domain.stages import plan_staged_job
 from orqestra.domain.states import TaskState
+from orqestra.persistence import jobs
 from orqestra.persistence.jobs import (
     IdempotencyConflictError,
     SubmissionResult,
@@ -580,6 +583,64 @@ def test_concurrent_conflicting_submissions_store_exactly_one(
     assert_only_added(db, unrelated, jobs=rounds, tasks=rounds)
 
 
+READER = RoutingPolicy((RoutePolicy("reader", 20),), 20, 1)
+HARD = RoutingPolicy((RoutePolicy("hard_reader", 10),), 10, 1)
+
+
+def policy_rows(db: Conn) -> int:
+    row = db.execute("SELECT count(*) FROM job_routing_policies").fetchone()
+    assert row is not None
+    return int(row[0])
+
+
+def test_concurrent_submissions_with_the_same_policy_store_one_job_and_one_policy(
+    schema_url: str, db: Conn
+) -> None:
+    """The policy commits with its job, so a waiting duplicate sees both (DEC-085)."""
+    rounds, submitters = 5, 6
+    for n in range(rounds):
+        request = dataclasses.replace(
+            submission("a", key=f"policy-race-{n}"), routing_policy=READER
+        )
+        results = race(schema_url, [request] * submitters)
+        outcomes = [r for r in results if isinstance(r, SubmissionResult)]
+        assert len(outcomes) == submitters
+        assert sum(r.created for r in outcomes) == 1
+        assert len({r.job.id for r in outcomes}) == 1
+    assert policy_rows(db) == rounds
+
+
+def test_concurrent_submissions_with_different_policies_store_exactly_one(
+    schema_url: str, db: Conn
+) -> None:
+    rounds, submitters = 5, 6
+    for n in range(rounds):
+        base = submission("a", key=f"policy-conflict-{n}")
+        requests = [
+            dataclasses.replace(base, routing_policy=READER),
+            dataclasses.replace(base, routing_policy=HARD),
+        ] * (submitters // 2)
+        results = race(schema_url, requests)
+        winners = [r for r in results if isinstance(r, SubmissionResult) and r.created]
+        assert len(winners) == 1
+        winner = winners[0].job
+        stored = db.execute(
+            "SELECT policy_sha256 FROM job_routing_policies WHERE job_id = %s", (winner.id,)
+        ).fetchone()
+        assert stored is not None
+        for request, result in zip(requests, results, strict=True):
+            if (
+                request.routing_policy is not None
+                and policy_sha256(request.routing_policy) == stored[0]
+            ):
+                assert isinstance(result, SubmissionResult)
+                assert result.job == winner
+            else:
+                assert isinstance(result, IdempotencyConflictError)
+                assert result.job_id == winner.id
+    assert policy_rows(db) == rounds
+
+
 @pytest.fixture
 def gate(db: Conn) -> Iterator[Callable[[], None]]:
     """Hold every task insert in this schema until the returned ``release`` is called.
@@ -960,6 +1021,116 @@ def test_a_partitioned_submission_replays_by_its_tasks_not_its_settings(db: Conn
         submit(2)  # different tasks under the same key
     assert counts(db) == before  # nothing was added or changed
     assert stored_batches(db, first.job.id) == [("batch-0", 0, items)]
+
+
+# --- the statements a submission sends (AUDIT-P1b R3) ------------------------------------
+
+# The sha256 of each statement as it was at 6cca7a4, before routing policies reached
+# submit_job: a job without a policy must send these, byte for byte, so the old-schema
+# tests can still fill old schemas through submit_job.
+BEFORE_0008 = {
+    "insert job": "14ff217970749ef06bee02164cbf8ef49a673021bff294aa3a95a3c354bca865",
+    "insert plain tasks": "e4a62c260722a5ac8a08bc28fb65074ebb973c6486ecc2e33fec3a23de5b332b",
+    "insert staged tasks": "275804059984bf5eb99756da7e036fe68249712a589d638e0979152e4bddb7f9",
+    "insert staged job": "e8fa0408e89186f0d8cd372bb3bac55fca6f597871475f368087de614d5ab15e",
+    "insert job stages": "94f6641be76160c7bfe5dab1c64304139f5e5c621abd5c6a9b9a593f6a271fce",
+    "find plain replay": "88606a3df0c80b38224785d12048e7b9b7dfcaeedccc5d11eb8ab0b4e0d5cfec",
+}
+
+
+class Recording:
+    """A cursor that records the text of every statement it runs."""
+
+    def __init__(self, cur: Any, sent: list[str]) -> None:
+        self._cur = cur
+        self._sent = sent
+
+    def execute(self, query: Any, params: Any = None) -> Any:
+        self._sent.append(str(query))
+        return self._cur.execute(query, params)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._cur, name)
+
+
+@pytest.fixture
+def sent(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The statements ``submit_job`` sends inside its transaction, after the setup."""
+    statements: list[str] = []
+    real = jobs.owned_transaction  # type: ignore[attr-defined]
+
+    @contextlib.contextmanager
+    def recording(conn: Conn, operation: str) -> Iterator[Any]:
+        with real(conn, operation) as cur:
+            yield Recording(cur, statements)
+
+    monkeypatch.setattr(jobs, "owned_transaction", recording)
+    return statements
+
+
+def role(name: str) -> str:
+    """``_FIND_PLAIN_BY_KEY`` -> ``find plain replay``: the label its digest is pinned under."""
+    return name.strip("_").lower().replace("_by_key", "_replay").replace("_", " ")
+
+
+def named(*names: str) -> list[str]:
+    texts = [getattr(jobs, name) for name in names]
+    for name, text in zip(names, texts, strict=True):
+        assert hashlib.sha256(text.encode()).hexdigest() == BEFORE_0008[role(name)], name
+    return texts
+
+
+def test_a_plain_job_sends_exactly_the_statements_from_before_0008(
+    db: Conn, sent: list[str]
+) -> None:
+    submit_job(db, submission("a", "b", key="plain"))
+    assert sent == named("_INSERT_JOB", "_INSERT_PLAIN_TASKS")
+    sent.clear()
+    submit_job(db, submission("a", "b"))
+    assert sent == named("_INSERT_JOB", "_INSERT_PLAIN_TASKS")
+    assert not [s for s in sent if "job_routing_policies" in s]
+
+
+def test_a_staged_job_without_a_policy_sends_no_new_statement(db: Conn, sent: list[str]) -> None:
+    plan = plan_staged_job(
+        [{"n": i} for i in range(6)], batch_size=2, fan_in=2, max_attempts=3, params={}
+    )
+    submit_job(
+        db,
+        JobSubmission(KIND, plan, max_result_bytes=100, max_combine_input_bytes=200),
+    )
+    assert sent == named(
+        "_INSERT_JOB", "_INSERT_STAGED_TASKS", "_INSERT_STAGED_JOB", "_INSERT_JOB_STAGES"
+    )
+
+
+def test_a_staged_replay_adds_only_the_policy_comparison(db: Conn, sent: list[str]) -> None:
+    plan = plan_staged_job(
+        [{"n": i} for i in range(6)], batch_size=2, fan_in=2, max_attempts=3, params={}
+    )
+    staged = JobSubmission(
+        KIND,
+        plan,
+        idempotency_key="staged-again",
+        max_result_bytes=100,
+        max_combine_input_bytes=200,
+    )
+    submit_job(db, staged)
+    sent.clear()
+    assert not submit_job(db, staged).created
+    assert sent[:2] == [jobs._INSERT_JOB, jobs._FIND_BY_KEY]
+    assert len(sent) == 3
+    assert "job_routing_policies" in sent[2]
+
+
+def test_a_replay_adds_only_the_policy_comparison(db: Conn, sent: list[str]) -> None:
+    """The one new statement is the replay's: it needs the 0008 schema."""
+    submit_job(db, submission("a", key="again"))
+    sent.clear()
+    assert not submit_job(db, submission("a", key="again")).created
+    assert sent[:2] == named("_INSERT_JOB", "_FIND_PLAIN_BY_KEY")
+    assert len(sent) == 3
+    assert "job_routing_policies" in sent[2]
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.
