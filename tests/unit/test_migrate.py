@@ -36,8 +36,9 @@ def test_packaged_migrations_load() -> None:
         "0006_claim_index",
         "0007_task_stages",
         "0008_routing_policies",
+        "0009_job_shared_data",
     ]
-    initial, leases, grace, availability, usage, claim_index, stages, routing = migrations
+    initial, leases, grace, availability, usage, claim_index, stages, routing, shared = migrations
     assert (
         initial.version,
         leases.version,
@@ -47,7 +48,8 @@ def test_packaged_migrations_load() -> None:
         claim_index.version,
         stages.version,
         routing.version,
-    ) == (1, 2, 3, 4, 5, 6, 7, 8)
+        shared.version,
+    ) == (1, 2, 3, 4, 5, 6, 7, 8, 9)
     assert "CREATE TABLE tasks" in initial.sql
     assert "ADD COLUMN lease_expires_at" in leases.sql
     assert "'cancellation_grace_expired'" in grace.sql
@@ -57,6 +59,7 @@ def test_packaged_migrations_load() -> None:
         claim_index.sql
     )
     assert "CREATE TABLE job_routing_policies" in routing.sql
+    assert "CREATE TABLE job_shared_data" in shared.sql
     for migration in migrations:
         assert migration.checksum == hashlib.sha256(migration.sql.encode("utf-8")).hexdigest()
 
