@@ -41,6 +41,7 @@ from orqestra.worker.handlers import (
     ControlPlaneSignal,
     HandlerCancelled,
     HandlerRegistry,
+    StagedHandlers,
     TaskContext,
 )
 from orqestra.worker.runtime import (
@@ -672,7 +673,9 @@ def test_a_renewed_fence_no_longer_carries_the_claims_latency(harness: Harness) 
     harness.worker._settings = tight
     # The claim was sent at local 100.0 and reached the database 1 s later: its
     # instant T0 is really local 101.0, but the claim's fence is mapped from 100.0.
-    harness.worker._start(attempt(lease_seconds=10.5), 100.0, {"worker_id": "worker-1"}, {}, "k")
+    harness.worker._start(
+        attempt(lease_seconds=10.5), 100.0, {"worker_id": "worker-1"}, {}, "k", None
+    )
     running = running_of(harness.worker)
     assert harness.deadline() == 100.0 + 10.5 - 3.0
     assert running.heartbeat_due == 105.0  # same clock read as the fence: the latency cancels
@@ -939,6 +942,45 @@ def test_handler_failures_are_classified_as_before(monkeypatch: pytest.MonkeyPat
     assert failure.kind is FailureKind.TRANSIENT
 
 
+@pytest.mark.parametrize(
+    ("registered", "stage", "seen"),
+    [("plain", 2, None), ("staged", None, None), ("staged", 0, "part"), ("staged", 3, "combine")],
+)
+def test_the_handler_is_chosen_by_the_claimed_task_s_stage(
+    monkeypatch: pytest.MonkeyPatch, registered: str, stage: int | None, seen: str | None
+) -> None:
+    harness = Harness(monkeypatch)
+    worker = harness.worker
+    stages: list[int | None] = []
+
+    def handler(name: str) -> Callable[[TaskContext, JsonValue], JsonValue]:
+        def run(ctx: TaskContext, payload: JsonValue) -> JsonValue:
+            stages.append(ctx.stage)
+            return name
+
+        return run
+
+    worker._registry = HandlerRegistry(
+        {"k": handler("plain")}
+        if registered == "plain"
+        else {"k": StagedHandlers(handler("part"), handler("combine"))}
+    )
+    worker._start(attempt(), 100.0, {}, {}, "k", stage)
+    running = running_of(worker)
+    assert running.done.wait(10)
+    (outcome,) = running.outcome
+    if seen is None:
+        # The registry cannot serve this stage: the task fails permanently, and the
+        # worker's own handlers never run.
+        assert isinstance(outcome, AttemptFailed)
+        assert outcome.kind is FailureKind.PERMANENT
+        assert outcome.error_type == "orqestra.worker.handlers.StageHandlerMissing"
+        assert stages == []
+    else:
+        assert outcome == AttemptSucceeded(seen)
+        assert stages == [stage]
+
+
 # --- claims, sweeps and a failing supervisor --------------------------------------------
 
 
@@ -984,6 +1026,7 @@ def test_a_claim_whose_task_cannot_be_read_is_held_until_its_lease_ends(harness:
 class ClaimedTask:
     payload: JsonValue = None
     job_id = uuid.UUID(int=3)
+    stage: int | None = None
 
 
 class ClaimedJob:
@@ -1055,6 +1098,7 @@ def test_a_claimed_lease_too_short_to_run_is_held_until_it_ends(harness: Harness
     class Task:
         payload: JsonValue = None
         job_id = uuid.UUID(int=3)
+        stage: int | None = None
 
     class Job:
         kind = "k"

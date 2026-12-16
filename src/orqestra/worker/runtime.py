@@ -915,7 +915,7 @@ class Worker:
                 "a claimed task, its job or its handler is missing",
                 context,
             )
-        if not self._start(attempt, anchor, context, task.payload, job.kind):
+        if not self._start(attempt, anchor, context, task.payload, job.kind, task.stage):
             self._hold(attempt, returned)
 
     def _settle_abandoned(self) -> None:
@@ -1025,6 +1025,7 @@ class Worker:
         context: Mapping[str, str],
         payload: JsonValue,
         kind: str,
+        stage: int | None = None,
     ) -> bool:
         """Start the handler under the ownership guard; False if it must not start.
 
@@ -1044,7 +1045,8 @@ class Worker:
             self._event(logging.ERROR, "claimed_task_not_started", "lease too short", context)
             return False
         token = self._watchdog.arm(Guard.OWNERSHIP, deadline, context)
-        handler = self._registry[kind]
+        # A stage this registry cannot serve runs the fixed refusing handler (DEC-043 note).
+        handler = self._registry.handler_for(kind, stage)
         cancel = threading.Event()  # this attempt's own, unset until a request is confirmed
         task_context = TaskContext(
             attempt.task_id,
@@ -1052,6 +1054,7 @@ class Worker:
             attempt.attempt_number,
             kind,
             CancellationSignal(cancel),
+            stage=stage,
         )
         done = threading.Event()
         outcome: list[HandlerOutcome] = []

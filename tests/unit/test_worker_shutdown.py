@@ -62,6 +62,7 @@ def h(monkeypatch: pytest.MonkeyPatch) -> Iterator[Harness]:
 class Task:
     payload: JsonValue = None
     job_id = uuid.UUID(int=3)
+    stage: int | None = None
 
 
 class Job:
