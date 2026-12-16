@@ -52,6 +52,7 @@ from orqestra.worker.runtime import (
     classify_completion_error,
     new_worker_id,
     next_step,
+    supervisor_connect_timeout,
     supervisor_conninfo,
 )
 from orqestra.worker.settings import WorkerSettings
@@ -402,7 +403,7 @@ def test_the_supervisor_connection_keeps_options_and_adds_its_bounds() -> None:
         "-c search_path=my_schema -c statement_timeout=2000 -c lock_timeout=1000 "
         "-c idle_in_transaction_session_timeout=2000"
     )
-    assert params["connect_timeout"] == "2"
+    assert params["connect_timeout"] == "3"  # a 2 s bound: a second above it
     assert params["application_name"] == "orqestra-worker"
     assert params["dbname"] == "orqestra_test"
 
@@ -413,9 +414,14 @@ def test_the_supervisor_connection_keeps_options_and_adds_its_bounds() -> None:
         # rounded up to whole milliseconds
         (timedelta(microseconds=1_500), timedelta(milliseconds=1), "2", "1", "2"),
         (timedelta(milliseconds=500), timedelta(microseconds=1_001), "500", "2", "2"),  # libpq: 2 s
-        (timedelta(seconds=2.5), timedelta(seconds=1), "2500", "1000", "3"),
+        (timedelta(milliseconds=900), timedelta(milliseconds=500), "900", "500", "2"),
+        (timedelta(seconds=1), timedelta(milliseconds=500), "1000", "500", "2"),
+        (timedelta(seconds=2), timedelta(seconds=1), "2000", "1000", "3"),
+        (timedelta(seconds=2.5), timedelta(seconds=1), "2500", "1000", "4"),
+        (timedelta(milliseconds=2_999), timedelta(seconds=1), "2999", "1000", "4"),
+        (timedelta(seconds=3), timedelta(seconds=1), "3000", "1000", "4"),
         # exact: floating point would make 2007 ms 2008
-        (timedelta(milliseconds=2_007), timedelta(milliseconds=2_006), "2007", "2006", "3"),
+        (timedelta(milliseconds=2_007), timedelta(milliseconds=2_006), "2007", "2006", "4"),
     ],
 )
 def test_bounds_are_rounded_up(
@@ -436,6 +442,10 @@ def test_bounds_are_rounded_up(
         f"-c idle_in_transaction_session_timeout={statement}"
     )
     assert params["connect_timeout"] == connect
+    assert int(connect) == supervisor_connect_timeout(settings)  # the one source
+    bound = db_timeout.total_seconds()
+    if bound >= 1:
+        assert int(connect) >= bound + 1  # never a tie with the idle abort (T5)
 
 
 def test_worker_ids_are_unique_per_start() -> None:
@@ -1741,7 +1751,10 @@ def test_a_connect_that_outlives_an_idle_bound_is_an_idle_stall(harness: Harness
     assert harness.expiries == []
 
 
-@pytest.mark.parametrize(("bound", "backstop"), [(0.9, 2.0), (2.0, 2.0), (2.5, 3.0), (3.0, 3.0)])
+@pytest.mark.parametrize(
+    ("bound", "backstop"),
+    [(0.9, 2.0), (1.0, 2.0), (2.0, 3.0), (2.5, 4.0), (2.999, 4.0), (3.0, 4.0)],
+)
 def test_the_idle_backstop_is_a_bound_and_never_shorter_than_the_connect_timeout(
     harness: Harness, bound: float, backstop: float
 ) -> None:
@@ -1749,6 +1762,62 @@ def test_the_idle_backstop_is_a_bound_and_never_shorter_than_the_connect_timeout
         update={"db_operation_timeout": timedelta(seconds=bound)}
     )
     assert harness.worker._idle_backstop() == backstop
+    assert backstop == supervisor_connect_timeout(harness.worker._settings)
+    assert backstop >= bound
+    if bound >= 1:
+        assert backstop >= bound + 1
+
+
+def connect_failing_at(harness: Harness, elapsed: float) -> Callable[[], Any]:
+    """A connect that fails ``elapsed`` seconds after the call began, the watchdog not yet run."""
+
+    def connect() -> Any:
+        harness.clock.now += elapsed  # the connect timeout and the abort race: the abort lost
+        raise psycopg.OperationalError("timeout expired")
+
+    return connect
+
+
+@pytest.mark.parametrize("operation", ["sweep", "claim"])
+def test_a_connect_failing_at_its_deadline_is_an_idle_stall_before_the_abort_fires(
+    harness: Harness, caplog: pytest.LogCaptureFixture, operation: str
+) -> None:
+    harness.worker._conn = None
+    harness.worker._connect = connect_failing_at(harness, BOUND)  # exactly at the deadline
+    harness.monkeypatch.setattr(runtime, "revoke_next_expired", raising(AssertionError("sent")))
+    harness.monkeypatch.setattr(runtime, "claim_next_attempt", raising(AssertionError("sent")))
+    harness.worker._sweep() if operation == "sweep" else harness.worker._claim()
+    assert harness.worker._idle_stalls == 1  # counted toward the limit (T5)
+    assert "sweep_failed" not in logged(caplog)
+    assert "claim_failed" not in logged(caplog)
+    assert harness.expiries == []
+
+
+def test_a_connect_failing_before_its_deadline_is_still_unavailable(
+    harness: Harness, caplog: pytest.LogCaptureFixture
+) -> None:
+    harness.worker._conn = None
+    harness.worker._connect = connect_failing_at(harness, BOUND - 0.001)
+    harness.monkeypatch.setattr(runtime, "revoke_next_expired", raising(AssertionError("sent")))
+    harness.worker._sweep()
+    assert harness.worker._idle_stalls == 0  # a refusal, not a stall
+    assert "sweep_failed" in logged(caplog)
+
+
+def test_a_claim_s_backend_read_failing_past_its_deadline_is_a_stall_and_drops_the_connection(
+    harness: Harness, caplog: pytest.LogCaptureFixture
+) -> None:
+    def slow_identify(conn: Any) -> Any:
+        harness.clock.now += BOUND + 0.1
+        raise psycopg.OperationalError("server closed the connection unexpectedly")
+
+    harness.worker._backend = None
+    harness.monkeypatch.setattr(runtime, "_identify", slow_identify)
+    harness.monkeypatch.setattr(runtime, "claim_next_attempt", raising(AssertionError("sent")))
+    harness.worker._claim()
+    assert harness.worker._idle_stalls == 1
+    assert "claim_failed" not in logged(caplog)
+    assert harness.worker._conn is None  # given up on by time: never reused
 
 
 # --- the fence is mapped from each renewal, not from the claim (DEC-075) ------------------
