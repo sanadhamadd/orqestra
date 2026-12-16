@@ -23,6 +23,13 @@ What a report says, and what it does not:
   calls that have no result yet. Estimates are opaque route units, never added
   to reported amounts; a call without an estimate is counted apart, never read
   as zero.
+- **By route (P2).** ``by_route`` gives, per route and model, the calls made,
+  answered, failed and unresolved, the input and output token sums and the
+  reported amounts per exact unit, read in the same snapshot. A token count a
+  provider did not give is never read as zero: each token total carries
+  ``missing``, the answered calls without a count, and is partial unless that is
+  0 (FINAL-AUDIT-P2 G6). The routes add up to the job's figures, or the report
+  is refused as a defect.
 - **Cross-check.** For each succeeded task, the items its result marks
   ``provider_assisted`` (by the summary's own rules, ``SummaryBuilder``) are
   compared with the answered calls of its succeeded attempt, when that
@@ -45,6 +52,7 @@ from types import MappingProxyType
 from typing import Protocol
 
 from orqestra.aggregation.invoice import WrongJobKindError
+from orqestra.calls.route_policy import RoutingPolicy
 from orqestra.domain.jobs import Job, JobStatus, derive_job_status
 from orqestra.domain.states import AttemptState, TaskState
 from orqestra.persistence._shared import Conn
@@ -53,6 +61,8 @@ from orqestra.persistence.snapshots import (
     DEFAULT_FETCH_SIZE,
     AttemptUsageRow,
     JobBatchSnapshot,
+    RouteCallRow,
+    RouteUnitRow,
     UsageTotalRow,
     job_batch_snapshot,
 )
@@ -120,6 +130,152 @@ class ProvenanceUsage:
     failed: int
     unresolved: int
     reported_totals: Mapping[str, UnitTotal]
+
+
+RouteKey = tuple[str, str | None]
+"""A route id and the model its intents named, ``None`` where none was recorded."""
+
+
+@dataclass(frozen=True, slots=True)
+class TokenTotal:
+    """A token sum and how many answered calls had no count. ``total`` is a lower bound
+    unless ``missing`` is 0."""
+
+    total: int
+    missing: int
+
+    @property
+    def complete(self) -> bool:
+        return self.missing == 0
+
+
+@dataclass(frozen=True, slots=True)
+class RouteUsage:
+    """One route and model's usage. ``calls == answered + failed + unresolved``.
+
+    ``answered_without_tokens`` counts the answered calls that recorded no input
+    or no output token count (FINAL-AUDIT-P2 G6). A missing count is never added
+    as zero: while it is above 0 the token sums are partial (``tokens_partial``).
+    """
+
+    route_id: str
+    model: str | None
+    calls: int
+    answered: int
+    failed: int
+    unresolved: int
+    input_tokens: TokenTotal
+    output_tokens: TokenTotal
+    answered_without_tokens: int
+    reported_totals: Mapping[str, UnitTotal]
+
+    @property
+    def tokens_partial(self) -> bool:
+        """Whether the token sums leave out answered calls that recorded no count."""
+        return self.answered_without_tokens > 0
+
+
+def _route_order(key: RouteKey) -> tuple[str, bool, str]:
+    route_id, model = key
+    return (route_id, model is not None, model or "")
+
+
+def fold_route_usage(
+    call_rows: Iterable[RouteCallRow], unit_rows: Iterable[RouteUnitRow]
+) -> Mapping[RouteKey, RouteUsage]:
+    """``by_route``: every route and model with calls, in route order, a missing model first.
+
+    ``ValueError`` if a route and model appear twice, a unit appears twice for
+    one, a unit belongs to a route and model with no calls, or more calls
+    reported in a unit than settled.
+    """
+    calls: dict[RouteKey, RouteCallRow] = {}
+    for row in call_rows:
+        if row.key in calls:
+            msg = "a route and model appear twice"
+            raise ValueError(msg)
+        calls[row.key] = row
+    units: dict[RouteKey, dict[str, UnitTotal]] = {key: {} for key in calls}
+    for unit_row in unit_rows:
+        if unit_row.key not in calls:
+            msg = "a reported unit belongs to a route and model with no calls"
+            raise ValueError(msg)
+        totals = units[unit_row.key]
+        if unit_row.unit in totals:
+            msg = "a unit appears twice for one route and model"
+            raise ValueError(msg)
+        settled = calls[unit_row.key].answered + calls[unit_row.key].failed
+        if unit_row.calls > settled:
+            msg = "more calls reported an amount than were settled"
+            raise ValueError(msg)
+        totals[unit_row.unit] = UnitTotal(unit_row.amount, unit_row.calls)
+    folded: dict[RouteKey, RouteUsage] = {}
+    for key in sorted(calls, key=_route_order):
+        row = calls[key]
+        folded[key] = RouteUsage(
+            route_id=row.route_id,
+            model=row.model,
+            calls=row.calls,
+            answered=row.answered,
+            failed=row.failed,
+            unresolved=row.unresolved,
+            input_tokens=TokenTotal(row.input_tokens, row.input_tokens_missing),
+            output_tokens=TokenTotal(row.output_tokens, row.output_tokens_missing),
+            answered_without_tokens=row.answered_without_tokens,
+            reported_totals=MappingProxyType(dict(sorted(units[key].items()))),
+        )
+    return MappingProxyType(folded)
+
+
+def route_sum_mismatches(
+    by_route: Mapping[RouteKey, RouteUsage],
+    *,
+    calls: int,
+    answered: int,
+    failed: int,
+    unresolved: int,
+    reported_totals: Mapping[str, UnitTotal],
+) -> tuple[str, ...]:
+    """The names of the job totals that ``by_route`` does not add up to; empty when all do."""
+    found: list[str] = []
+    routes = list(by_route.values())
+    for name, total in (
+        ("calls", calls),
+        ("answered", answered),
+        ("failed", failed),
+        ("unresolved", unresolved),
+    ):
+        if sum(getattr(route, name) for route in routes) != total:
+            found.append(name)
+    summed: dict[str, tuple[Decimal, int]] = {}
+    for route in routes:
+        for unit, unit_total in route.reported_totals.items():
+            amount, count = summed.get(unit, (Decimal(0), 0))
+            summed[unit] = (amount + unit_total.amount, count + unit_total.calls)
+    expected = {unit: (t.amount, t.calls) for unit, t in reported_totals.items()}
+    if summed != expected:
+        found.append("reported_totals")
+    return tuple(found)
+
+
+def calls_by_route(by_route: Mapping[RouteKey, RouteUsage]) -> Mapping[str, int]:
+    """Each route's calls over all its models, in route order."""
+    totals: dict[str, int] = {}
+    for usage in by_route.values():
+        totals[usage.route_id] = totals.get(usage.route_id, 0) + usage.calls
+    return MappingProxyType(dict(sorted(totals.items())))
+
+
+@dataclass(frozen=True, slots=True)
+class RouteUsageReport:
+    """``by_route``: one job's usage per route and model, read with its ``JobUsageReport``.
+
+    It is a separate value so the report's own fields, and every output built from
+    them, are unchanged. Its routes add up to the report's calls, answered,
+    failed, unresolved and reported totals; the builder refuses them otherwise.
+    """
+
+    by_route: Mapping[RouteKey, RouteUsage]
 
 
 @dataclass(frozen=True, slots=True)
@@ -259,6 +415,23 @@ class UsageReportBuilder:
     _unchecked: int = 0
     _tasks_started: bool = False
     _finished: bool = False
+    _route_calls: tuple[RouteCallRow, ...] | None = None
+    _route_units: tuple[RouteUnitRow, ...] = ()
+    _route_report: RouteUsageReport | None = None
+    stored_policy: RoutingPolicy | None = None
+    """The job's stored routing policy, parsed, when ``read_job_usage`` was asked for it."""
+
+    def add_route_usage(self, calls: Iterable[RouteCallRow], units: Iterable[RouteUnitRow]) -> None:
+        """Record the job's calls by route and model, given once; folded at ``finish``.
+
+        After ``finish``, ``route_report`` returns them as a ``RouteUsageReport``.
+        """
+        self._check_open()
+        if self._route_calls is not None:
+            msg = "route usage is given once"
+            raise RuntimeError(msg)
+        self._route_calls = tuple(calls)
+        self._route_units = tuple(units)
 
     def add_total(self, row: UsageTotalRow) -> None:
         """Record one exact total; each (state, unit) pair is given once, else ``ValueError``."""
@@ -322,8 +495,22 @@ class UsageReportBuilder:
         """The report. Raises ``ValueError`` for a job without tasks (``derive_job_status``)."""
         self._check_open()
         status = derive_job_status(self._task_states)
-        self._finished = True
         tallies = self._states.values()
+        if self._route_calls is not None:
+            by_route = fold_route_usage(self._route_calls, self._route_units)
+            mismatched = route_sum_mismatches(
+                by_route,
+                calls=sum(t.calls for t in tallies),
+                answered=sum(t.answered for t in tallies),
+                failed=sum(t.failed for t in tallies),
+                unresolved=sum(t.unresolved for t in tallies),
+                reported_totals=self._job_totals,
+            )
+            if mismatched:  # one snapshot: the reads cannot disagree unless code is wrong
+                msg = "by_route does not add up to the job's totals: " + ", ".join(mismatched)
+                raise ValueError(msg)
+            self._route_report = RouteUsageReport(by_route)
+        self._finished = True
         return JobUsageReport(
             job=self.job,
             observed_at=self.observed_at,
@@ -350,6 +537,13 @@ class UsageReportBuilder:
             anomalies=MappingProxyType(dict(self._anomalies)),
             anomaly_samples=tuple(self._samples),
         )
+
+    def route_report(self) -> RouteUsageReport:
+        """The routes given to ``add_route_usage``, folded; only after ``finish``."""
+        if not self._finished or self._route_report is None:
+            msg = "the route report needs route usage and a finished report"
+            raise RuntimeError(msg)
+        return self._route_report
 
     def _finality(self, status: JobStatus) -> UsageFinality:
         if status not in _FINISHED or self._captures[AttemptCapture.OPEN]:
@@ -403,18 +597,38 @@ def report_job_usage(
     return builder.finish()
 
 
-def read_job_usage(snapshot: JobBatchSnapshot) -> UsageReportBuilder:
+def report_job_route_usage(
+    conn: Conn, job_id: uuid.UUID, *, fetch_size: int = DEFAULT_FETCH_SIZE
+) -> tuple[JobUsageReport, RouteUsageReport] | None:
+    """Job ``job_id``'s usage report and its usage by route, from one snapshot.
+
+    ``None`` if there is no such job; otherwise it raises as ``report_job_usage``
+    does.
+    """
+    with job_batch_snapshot(conn, job_id, fetch_size=fetch_size) as snapshot:
+        if snapshot is None:
+            return None
+        builder = read_job_usage(snapshot)
+    return builder.finish(), builder.route_report()
+
+
+def read_job_usage(snapshot: JobBatchSnapshot, *, read_policy: bool = False) -> UsageReportBuilder:
     """Fold ``snapshot``'s job, ledger and task reads into a builder; finish it after the block.
 
     Raises ``WrongJobKindError`` before any ledger row or task is read for
     another kind of job. Use it to read more from the same snapshot, as
     ``orqestra.aggregation.budget`` does; ``report_job_usage`` is the usual entry point.
+    With ``read_policy``, the job's stored routing policy is read in the same query
+    snapshot and kept as ``stored_policy``.
     """
     job = snapshot.job
     if job.kind != JOB_KIND:
         raise WrongJobKindError(job.id, job.kind)
     builder = UsageReportBuilder(job, snapshot.observed_at)
     builder.add_totals(snapshot.usage_totals())
+    routes = snapshot.route_usage(read_policy=read_policy)
+    builder.add_route_usage(routes.calls, routes.units)
+    builder.stored_policy = routes.policy
     for attempt in snapshot.attempt_usage():
         builder.add_attempt(attempt)
     for task in snapshot.tasks():

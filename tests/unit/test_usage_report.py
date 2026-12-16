@@ -19,6 +19,7 @@ from orqestra.aggregation.usage import (
     AttemptCapture,
     JobUsageReport,
     ProvenanceUsage,
+    RouteUsageReport,
     UnitTotal,
     UsageAnomaly,
     UsageAnomalyCode,
@@ -30,7 +31,13 @@ from orqestra.aggregation.usage import (
 from orqestra.domain.jobs import Job, JobStatus, JsonValue
 from orqestra.domain.states import TERMINAL_ATTEMPT_STATES, AttemptState, TaskState
 from orqestra.persistence.provider_usage import CaptureState, CaptureTier, ClosedBy
-from orqestra.persistence.snapshots import AttemptUsageRow, BatchTaskRow, UsageTotalRow
+from orqestra.persistence.snapshots import (
+    AttemptUsageRow,
+    BatchTaskRow,
+    RouteCallRow,
+    RouteUnitRow,
+    UsageTotalRow,
+)
 from orqestra.workloads.invoice.handler import JOB_KIND
 from orqestra.workloads.invoice.summary import MAX_SAMPLES, SummaryBuilder
 from tests.unit.test_invoice_summary import entry, envelope, good, payload_of, project
@@ -671,6 +678,159 @@ def test_the_report_names_its_job_and_snapshot_time() -> None:
 
     assert (report.job, report.observed_at) == (JOB, NOW)
     assert report.job_status is JobStatus.SUCCEEDED
+
+
+# --- by_route (P2-4) ----------------------------------------------------------------------------
+
+
+def call_row(
+    route: str,
+    model: str | None = "m",
+    *,
+    answered: int = 0,
+    failed: int = 0,
+    unresolved: int = 0,
+    tokens: tuple[int, int] = (0, 0),
+    missing: tuple[int, int] = (0, 0),
+    without_tokens: int | None = None,
+) -> RouteCallRow:
+    return RouteCallRow(
+        route_id=route,
+        model=model,
+        calls=answered + failed + unresolved,
+        answered=answered,
+        failed=failed,
+        unresolved=unresolved,
+        input_tokens=tokens[0],
+        input_tokens_missing=missing[0],
+        output_tokens=tokens[1],
+        output_tokens_missing=missing[1],
+        answered_without_tokens=max(missing) if without_tokens is None else without_tokens,
+    )
+
+
+def unit_row(
+    route: str, unit: str, calls: int, amount: str, model: str | None = "m"
+) -> RouteUnitRow:
+    return RouteUnitRow(route, model, unit, calls, Decimal(amount))
+
+
+def build_routed(
+    attempts: list[AttemptUsageRow],
+    tasks: list[BatchTaskRow],
+    totals: list[UsageTotalRow],
+    calls: list[RouteCallRow],
+    units: list[RouteUnitRow],
+) -> tuple[JobUsageReport, RouteUsageReport]:
+    builder = UsageReportBuilder(JOB, NOW)
+    builder.add_totals(totals)
+    builder.add_route_usage(calls, units)
+    for attempt_row in attempts:
+        builder.add_attempt(attempt_row)
+    for task_row in tasks:
+        builder.add_task(task_row)
+    return builder.finish(), builder.route_report()
+
+
+# Two routes, a killed attempt (revoked, one unresolved call) and its retry.
+ROUTED_ATTEMPTS = [
+    attempt("t-0", 1, AttemptState.REVOKED, answered=1, unresolved=1),
+    closed("t-0", 2, answered=2, failed=1),
+    closed("t-1", 1, answered=1),
+]
+ROUTED_TASKS = [task("t-0"), task("t-1")]
+ROUTED_TOTALS = [
+    total(None, "credits", 4, "0.40"),
+    total(AttemptState.REVOKED, "credits", 1, "0.10"),
+    total(AttemptState.SUCCEEDED, "credits", 3, "0.30"),
+]
+ROUTED_CALLS = [
+    call_row("cheap", answered=3, unresolved=1, tokens=(900, 300), missing=(1, 0)),
+    call_row("dear", "big", answered=1, failed=1, tokens=(400, 100)),
+]
+ROUTED_UNITS = [
+    unit_row("cheap", "credits", 3, "0.25"),
+    unit_row("dear", "credits", 1, "0.15", "big"),
+]
+
+
+def test_by_route_adds_up_to_the_job_totals() -> None:
+    report, routes = build_routed(
+        ROUTED_ATTEMPTS, ROUTED_TASKS, ROUTED_TOTALS, ROUTED_CALLS, ROUTED_UNITS
+    )
+    assert list(routes.by_route) == [("cheap", "m"), ("dear", "big")]
+    cheap = routes.by_route["cheap", "m"]
+    assert (cheap.calls, cheap.answered, cheap.failed, cheap.unresolved) == (4, 3, 0, 1)
+    assert sum(r.calls for r in routes.by_route.values()) == report.calls == 6
+    assert sum(r.unresolved for r in routes.by_route.values()) == report.unresolved == 1
+    summed = sum(r.reported_totals["credits"].amount for r in routes.by_route.values())
+    assert summed == report.reported_totals["credits"].amount
+    assert_conserved(report)
+
+
+def test_g6_a_missing_token_count_is_never_read_as_zero() -> None:
+    _, routes = build_routed(
+        ROUTED_ATTEMPTS, ROUTED_TASKS, ROUTED_TOTALS, ROUTED_CALLS, ROUTED_UNITS
+    )
+    cheap = routes.by_route["cheap", "m"]
+    assert (cheap.input_tokens.total, cheap.input_tokens.missing) == (900, 1)
+    assert not cheap.input_tokens.complete
+    assert cheap.output_tokens.complete
+    assert (cheap.answered_without_tokens, cheap.tokens_partial) == (1, True)
+    dear = routes.by_route["dear", "big"]
+    assert dear.input_tokens.complete
+    assert (dear.answered_without_tokens, dear.tokens_partial) == (0, False)
+
+
+@pytest.mark.parametrize(
+    ("missing", "without_tokens"),
+    [((1, 0), 0), ((1, 1), 3), ((2, 1), 1), ((0, 0), 1)],
+    ids=["below-either", "above-both", "below-the-larger", "none-missing"],
+)
+def test_answered_without_tokens_must_count_the_calls_missing_either_count(
+    missing: tuple[int, int], without_tokens: int
+) -> None:
+    with pytest.raises(ValueError, match="answered_without_tokens"):
+        call_row("cheap", answered=4, missing=missing, without_tokens=without_tokens)
+
+
+def test_a_call_missing_both_counts_is_counted_once() -> None:
+    row = call_row("cheap", answered=4, missing=(1, 1), without_tokens=1)
+    assert row.answered_without_tokens == 1
+    row = call_row("cheap", answered=4, missing=(1, 1), without_tokens=2)
+    assert row.answered_without_tokens == 2
+
+
+def test_routes_that_do_not_add_up_are_refused() -> None:
+    calls = [call_row("cheap", answered=3, unresolved=1), call_row("dear", "big", answered=1)]
+    with pytest.raises(ValueError, match="by_route does not add up"):
+        build_routed(ROUTED_ATTEMPTS, ROUTED_TASKS, ROUTED_TOTALS, calls, ROUTED_UNITS)
+    units = [unit_row("cheap", "credits", 3, "0.25"), unit_row("dear", "credits", 1, "0.16", "big")]
+    with pytest.raises(ValueError, match="reported_totals"):
+        build_routed(ROUTED_ATTEMPTS, ROUTED_TASKS, ROUTED_TOTALS, ROUTED_CALLS, units)
+
+
+def test_a_report_built_without_route_rows_has_no_route_report() -> None:
+    builder = UsageReportBuilder(JOB, NOW)
+    builder.add_attempt(closed(answered=2))
+    builder.add_task(task())
+    with pytest.raises(RuntimeError, match="route report"):
+        builder.route_report()
+    builder.finish()
+    with pytest.raises(RuntimeError, match="route report"):
+        builder.route_report()
+
+
+def test_a_job_without_calls_has_an_empty_by_route() -> None:
+    _, routes = build_routed([closed()], [task()], [], [], [])
+    assert dict(routes.by_route) == {}
+
+
+def test_route_usage_is_given_once_and_before_the_report_is_finished() -> None:
+    builder = UsageReportBuilder(JOB, NOW)
+    builder.add_route_usage([], [])
+    with pytest.raises(RuntimeError, match="once"):
+        builder.add_route_usage([], [])
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

@@ -58,10 +58,12 @@ from decimal import Decimal
 import psycopg
 from psycopg.rows import TupleRow, tuple_row
 
+from orqestra.calls.route_policy import RoutingPolicy
 from orqestra.domain.jobs import Job, JsonValue
 from orqestra.domain.states import AttemptState, TaskState
 from orqestra.persistence._shared import _CALLER_TRANSACTION, Conn, tuple_cursor
 from orqestra.persistence.provider_usage import CaptureState, CaptureTier, ClosedBy
+from orqestra.persistence.routing_policies import read_routing_policy
 
 DEFAULT_FETCH_SIZE = 500
 
@@ -116,6 +118,36 @@ ORDER BY 1, 2, 3
 """
 
 _MAX_ATTEMPTS_TOTAL = "SELECT coalesce(sum(max_attempts), 0) FROM tasks WHERE job_id = %s"
+
+# Per route and model, the calls and their token sums (GROUPING 1: the unit is rolled up), and per
+# route, model and reported unit, the calls that reported an amount and its exact sum. A
+# token count the result does not give is counted as missing, never summed as zero.
+_ROUTE_USAGE = """
+SELECT
+    GROUPING(r.reported_unit),
+    c.route_id,
+    c.model,
+    r.reported_unit COLLATE "C",
+    count(*),
+    count(*) FILTER (WHERE r.outcome = 'answered'),
+    count(*) FILTER (WHERE r.outcome = 'failed'),
+    count(*) FILTER (WHERE r.attempt_id IS NULL),
+    coalesce(sum(r.input_tokens), 0)::bigint,
+    count(*) FILTER (WHERE r.outcome = 'answered' AND r.input_tokens IS NULL),
+    coalesce(sum(r.output_tokens), 0)::bigint,
+    count(*) FILTER (WHERE r.outcome = 'answered' AND r.output_tokens IS NULL),
+    count(*) FILTER (
+        WHERE r.outcome = 'answered' AND (r.input_tokens IS NULL OR r.output_tokens IS NULL)
+    ),
+    count(r.reported_amount),
+    sum(r.reported_amount)
+FROM provider_calls c
+LEFT JOIN provider_call_results r ON r.attempt_id = c.attempt_id AND r.call_seq = c.call_seq
+WHERE c.job_id = %s
+GROUP BY GROUPING SETS ((c.route_id, c.model), (c.route_id, c.model, r.reported_unit))
+ORDER BY 1 DESC, 2 COLLATE "C", 3 COLLATE "C" NULLS FIRST, 4
+"""
+
 
 # One row per attempt of the job, with its calls counted and its closure, if any.
 # A call is unresolved while it has no result.
@@ -182,6 +214,102 @@ class UsageTotalRow:
     unit: str
     calls: int
     amount: Decimal
+
+
+def _count(name: str, value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        msg = f"{name} must be an integer, got {type(value).__name__}"
+        raise TypeError(msg)
+    if value < 0:
+        msg = f"{name} must not be negative"
+        raise ValueError(msg)
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class RouteCallRow:
+    """One route and model's call counts and token sums, as one snapshot reads them.
+
+    ``model`` is the intent's model, ``None`` where none was recorded.
+    ``input_tokens`` sums every recorded count; ``input_tokens_missing`` counts
+    the answered calls that recorded none. The same for output tokens.
+    ``answered_without_tokens`` counts the answered calls missing either count.
+    """
+
+    route_id: str
+    model: str | None
+    calls: int
+    answered: int
+    failed: int
+    unresolved: int
+    input_tokens: int
+    input_tokens_missing: int
+    output_tokens: int
+    output_tokens_missing: int
+    answered_without_tokens: int
+
+    def __post_init__(self) -> None:
+        for name in (
+            "calls",
+            "answered",
+            "failed",
+            "unresolved",
+            "input_tokens",
+            "input_tokens_missing",
+            "output_tokens",
+            "output_tokens_missing",
+            "answered_without_tokens",
+        ):
+            _count(name, getattr(self, name))
+        if self.calls != self.answered + self.failed + self.unresolved:
+            msg = "calls must equal answered + failed + unresolved"
+            raise ValueError(msg)
+        if max(self.input_tokens_missing, self.output_tokens_missing) > self.answered:
+            msg = "calls missing a token count cannot outnumber the answered calls"
+            raise ValueError(msg)
+        either = max(self.input_tokens_missing, self.output_tokens_missing)
+        both = self.input_tokens_missing + self.output_tokens_missing
+        if not either <= self.answered_without_tokens <= min(both, self.answered):
+            msg = "answered_without_tokens must count the calls missing either token count"
+            raise ValueError(msg)
+
+    @property
+    def key(self) -> tuple[str, str | None]:
+        return (self.route_id, self.model)
+
+
+@dataclass(frozen=True, slots=True)
+class RouteUnitRow:
+    """The exact sum of the amounts one route and model reported in one unit."""
+
+    route_id: str
+    model: str | None
+    unit: str
+    calls: int
+    amount: Decimal
+
+    def __post_init__(self) -> None:
+        _count("calls", self.calls)
+        if not isinstance(self.amount, Decimal) or not self.amount.is_finite():
+            msg = "amount must be a finite Decimal"
+            raise ValueError(msg)
+
+    @property
+    def key(self) -> tuple[str, str | None]:
+        return (self.route_id, self.model)
+
+
+@dataclass(frozen=True, slots=True)
+class RouteUsageRead:
+    """A job's ledger by route and model, and its stored routing policy, from one snapshot.
+
+    ``policy`` is the stored policy, parsed, when it was asked for and the job has
+    one, and ``None`` otherwise.
+    """
+
+    calls: tuple[RouteCallRow, ...]
+    units: tuple[RouteUnitRow, ...]
+    policy: RoutingPolicy | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,6 +413,29 @@ class JobBatchSnapshot:
         with tuple_cursor(self._conn) as cur:
             row = cur.execute(_MAX_ATTEMPTS_TOTAL, (self.job.id,)).fetchone()
         return 0 if row is None else int(row[0])
+
+    def route_usage(self, *, read_policy: bool = False) -> RouteUsageRead:
+        """The job's calls by route and model, with their reported units, in one query.
+
+        Its size is bounded by the routes, models and units the job used, so it is
+        fetched at once. With ``read_policy``, the stored routing policy is read
+        too, with ``read_routing_policy`` on this snapshot's connection, so in the
+        same snapshot; without it nothing outside the ledger is read.
+        """
+        self._check_open()
+        calls: list[RouteCallRow] = []
+        units: list[RouteUnitRow] = []
+        policy: RoutingPolicy | None = None
+        with tuple_cursor(self._conn) as cur:
+            for row in cur.execute(_ROUTE_USAGE, (self.job.id,)).fetchall():
+                rolled_up, route, model, unit, *counts, reported, amount = row
+                if rolled_up:
+                    calls.append(RouteCallRow(route, model, *counts))
+                elif unit is not None:  # calls that reported no amount have no unit row
+                    units.append(RouteUnitRow(route, model, unit, reported, amount))
+        if read_policy:
+            policy = read_routing_policy(self._conn, self.job.id)
+        return RouteUsageRead(tuple(calls), tuple(units), policy)
 
     def _check_open(self) -> None:
         if self._closed:

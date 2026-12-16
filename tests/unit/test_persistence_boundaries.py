@@ -57,6 +57,7 @@ READS_OUTSIDE_OWNED = frozenset(
         ("routing_policies", "read_routing_policy"),
         ("snapshots", "JobBatchSnapshot.usage_totals"),
         ("snapshots", "JobBatchSnapshot.max_attempts_total"),
+        ("snapshots", "JobBatchSnapshot.route_usage"),
         ("snapshots", "job_batch_snapshot"),
     }
 )

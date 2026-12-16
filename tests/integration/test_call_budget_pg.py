@@ -12,18 +12,21 @@ from collections.abc import Iterator
 import psycopg
 import pytest
 from psycopg.pq import TransactionStatus
-from psycopg.rows import TupleRow
+from psycopg.rows import TupleRow, tuple_row
 from psycopg.types.json import Jsonb
 
 from orqestra.aggregation.budget import BudgetVerdict, CallBudgetCheck, read_job_call_budget
 from orqestra.aggregation.invoice import WrongJobKindError
 from orqestra.aggregation.usage import JobUsageReport, UsageFinality, read_job_usage
+from orqestra.calls.route_policy import RoutingPolicy, parse_policy
 from orqestra.persistence import snapshots
 from orqestra.persistence.lifecycle import start_attempt
 from orqestra.persistence.provider_usage import ClosedBy, record_usage_closure
+from orqestra.persistence.routing_policies import insert_routing_policy
 from orqestra.persistence.snapshots import job_batch_snapshot
 from tests.integration.test_attempt_lifecycle import (
     EXPIRING,
+    KIND,
     POLICY,
     SUCCESS,
     complete,
@@ -40,6 +43,8 @@ pytestmark = pytest.mark.integration
 Conn = psycopg.Connection[TupleRow]
 
 IDLE = TransactionStatus.IDLE
+# The extraction workload's job kind (benchmarks/extract.py), which the budget never reads.
+EXTRACTION_KIND = "invoice_extraction"
 
 
 @pytest.fixture
@@ -239,6 +244,103 @@ def test_an_invalid_cap_is_refused_before_anything_is_read(
 
     with pytest.raises(ValueError, match="cap"):
         read_job_call_budget(db, task.job_id, cap=-1)
+
+
+# --- a job with a stored routing policy (P2-4) -----------------------------------------
+
+# Test values only: route-a capped at 2 calls an attempt, route-b bounded by the attempt's 3.
+STORED = parse_policy(
+    {
+        "version": 1,
+        "routes": [
+            {"route_id": "route-a", "timeout_s": 20, "max_calls_per_attempt": 2},
+            {"route_id": "route-b", "timeout_s": 20},
+        ],
+        "max_calls_per_attempt": 3,
+        "retries_per_call": 0,
+    }
+)
+
+
+def store_policy(db: Conn, job_id: uuid.UUID, policy: RoutingPolicy = STORED) -> None:
+    with db.transaction(), db.cursor(row_factory=tuple_row) as cur:
+        insert_routing_policy(cur, job_id, policy)
+
+
+def one_closed_attempt(db: Conn, routes: list[str], *, kind: str = KIND) -> uuid.UUID:
+    """A job of one task (one attempt allowed) whose attempt made one answered call per entry."""
+    (task,) = new_tasks(db, "t-0", max_attempts=1, kind=kind)
+    store_policy(db, task.job_id)
+    attempt = start_attempt(db, task.id, "w", policy=POLICY)
+    for seq, route in enumerate(routes):
+        answered(db, attempt.id, seq, route_id=route)
+    close(db, attempt.id, len(routes))
+    complete(db, attempt, SUCCESS)
+    return task.job_id
+
+
+def route_figures(check: CallBudgetCheck) -> list[tuple[object, ...]]:
+    return [
+        (r.route_id, r.allowed, r.cap, r.bound, r.calls, r.verdict, r.over_bound)
+        for r in check.routes
+    ]
+
+
+def test_a_policy_job_is_checked_against_its_stored_bounds_not_the_operator_cap(
+    db: Conn,
+) -> None:
+    job_id = one_closed_attempt(db, ["route-a", "route-a", "route-b"])
+
+    # The operator's cap (1) would make this job exceeded; the stored policy decides.
+    _, check = budget_of(db, job_id, cap=1)
+
+    assert check.cap_source == "job"
+    assert (check.cap, check.max_attempts_total, check.bound, check.calls) == (3, 1, 3, 3)
+    assert check.verdict is BudgetVerdict.WITHIN
+    assert route_figures(check) == [
+        ("route-a", True, 2, 2, 2, BudgetVerdict.WITHIN, False),
+        ("route-b", True, 3, 3, 1, BudgetVerdict.WITHIN, False),
+    ]
+
+
+def test_an_old_workers_rows_over_a_stored_bound_are_reported_per_route(db: Conn) -> None:
+    # Ledger rows as a worker that ignores the policy would write them: three calls on
+    # route-a (cap 2) and one on route-c, which the policy does not allow (bound 0).
+    job_id = one_closed_attempt(db, ["route-a", "route-a", "route-a", "route-c"])
+
+    _, check = budget_of(db, job_id, cap=100)
+
+    assert check.cap_source == "job"
+    assert (check.bound, check.calls, check.verdict) == (3, 4, BudgetVerdict.EXCEEDED)
+    assert route_figures(check) == [
+        ("route-a", True, 2, 2, 3, BudgetVerdict.EXCEEDED, True),
+        ("route-b", True, 3, 3, 0, BudgetVerdict.WITHIN, False),
+        ("route-c", False, 0, 0, 1, BudgetVerdict.EXCEEDED, True),
+    ]
+
+
+def test_a_job_without_a_policy_is_still_checked_against_the_operator_cap(db: Conn) -> None:
+    job_id = closed_with_calls(db, 3, max_attempts=1)
+
+    _, check = budget_of(db, job_id, cap=2)
+
+    assert (check.cap_source, check.routes) == ("operator", ())
+    assert (check.cap, check.bound, check.calls, check.verdict) == (
+        2,
+        2,
+        3,
+        BudgetVerdict.EXCEEDED,
+    )
+
+
+def test_an_extraction_job_is_refused_even_with_a_stored_policy(db: Conn) -> None:
+    (task,) = new_tasks(db, "x", kind=EXTRACTION_KIND)
+    store_policy(db, task.job_id)
+
+    with pytest.raises(WrongJobKindError, match=EXTRACTION_KIND):
+        read_job_call_budget(db, task.job_id, cap=1)
+
+    assert db.info.transaction_status is IDLE
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.
