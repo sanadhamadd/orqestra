@@ -12,6 +12,7 @@ import json
 import secrets
 import threading
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
@@ -535,6 +536,58 @@ def test_r6_a_cancel_holding_a_blocked_task_against_the_release_of_its_stage(
     assert counters(db, job_of(stages))[1:] == [(1, 3, 0, 3, False), (2, 1, 0, 1, False)]
 
 
+# A cancellation of k (stage 1 of 4 parts, then 2, then 1) against the last part's
+# completion ends in one of the two serial orders, and nothing else.
+# Cancel first: the release finds stage 1 with a cancelled task and cancels it all.
+# Release first: k is queued when the cancellation locks it; the cascade cancels
+# stage 2, and k's sibling, no longer blocked, is left to finish (DEC-080).
+CANCEL_FIRST = (["cancelled", "cancelled", "cancelled"], [(1, 2, 0, 2, False), (2, 1, 0, 1, False)])
+RELEASE_FIRST = (["queued", "cancelled", "cancelled"], [(1, 2, 0, 1, True), (2, 1, 0, 1, False)])
+
+
+def serial_outcome(db: Conn, stages: dict[int, list[Task]]) -> str:
+    """Which serial order the end state of a cancel-against-release equals; fail if neither."""
+    job = job_of(stages)
+    end = (states(db, stages[1] + stages[2]), counters(db, job)[1:])
+    assert counters(db, job)[0] == (0, 4, 4, 4, False)
+    if end == CANCEL_FIRST:
+        return "cancel_first"
+    assert end == RELEASE_FIRST, end
+    return "release_first"
+
+
+def test_r6_a_release_holding_a_blocked_task_against_its_cancel(
+    checked: Conn, row_gate: RowGate, worker: Callable[[], Conn]
+) -> None:
+    db = checked
+    stages = staged_job(db, items=4, batch_size=1, fan_in=2)  # 4 parts, 2, 1
+    job = job_of(stages)
+    run_stage(db, stages[0][:-1])
+    last = start_attempt(db, stages[0][-1].id, "w", policy=POLICY)
+    sibling, k = stages[1]
+    release = row_gate("job_stages", f"NEW.job_id = '{job}' AND NEW.stage = 1")
+    completer, canceller = worker(), worker()
+    finish = in_thread(lambda: complete(completer, last, SUCCESS))
+    wait_for_lock(
+        db, completer, "advisory"
+    )  # holds both stage 1 tasks (FOR UPDATE), paused in the release
+    cancel = in_thread(lambda: request_cancellation(canceller, k.id, grace=GRACE))
+    wait_for_lock(db, canceller, "transactionid")  # waits for k
+    release()
+    joined(*finish)
+    assert joined(*cancel).outcome is CancellationOutcome.CANCELLED
+    assert serial_outcome(db, stages) == "release_first"
+    # The sibling is left to finish; stage 2 stays cancelled and the job ends cancelled.
+    claimed = claim_next_attempt(db, "w", policy=POLICY, kinds=(KIND,))
+    assert claimed is not None
+    assert claimed.task_id == sibling.id
+    complete(db, claimed, SUCCESS)
+    assert counters(db, job)[1:] == [(1, 2, 1, 2, True), (2, 1, 0, 1, False)]
+    assert states(db, stages[2]) == ["cancelled"]
+    assert attempts_of(db, stages[2]) == 0
+    assert job_status(db, job) is JobStatus.CANCELLED
+
+
 def test_r6_a_failure_cascade_against_a_cancel_holding_a_blocked_task(
     checked: Conn, row_gate: RowGate, worker: Callable[[], Conn]
 ) -> None:
@@ -582,22 +635,23 @@ def no_deadlock(results: list[Any]) -> None:
 
 
 def free_cancel_against_release(db: Conn, schema_url: str, runs: int) -> None:
+    seen: Counter[str] = Counter()
     for _ in range(runs):
         stages = staged_job(db, items=4, batch_size=1, fan_in=2)  # 4 parts, 2, 1
         run_stage(db, stages[0][:-1])
         last = start_attempt(db, stages[0][-1].id, "w", policy=POLICY)
         k = stages[1][1]
-        no_deadlock(
-            race(
-                schema_url,
-                [
-                    partial(complete, attempt=last, outcome=SUCCESS),
-                    partial(request_cancellation, task_id=k.id, grace=GRACE),
-                ],
-            )
+        results = race(
+            schema_url,
+            [
+                partial(complete, attempt=last, outcome=SUCCESS),
+                partial(request_cancellation, task_id=k.id, grace=GRACE),
+            ],
         )
-        assert set(states(db, stages[1] + stages[2])) == {"cancelled"}
-        assert [c[3] for c in counters(db, job_of(stages))] == [4, 2, 1]
+        no_deadlock(results)
+        assert results[1].outcome is CancellationOutcome.CANCELLED
+        seen[serial_outcome(db, stages)] += 1
+    print(f"free_cancel_against_release: {dict(seen)}")  # information only, no minimum
 
 
 def free_cascade_against_cancel(db: Conn, schema_url: str, runs: int) -> None:
