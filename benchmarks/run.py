@@ -2473,7 +2473,9 @@ def write_staged_figures(
 def staged_main(argv: Sequence[str]) -> int:
     """``python -m benchmarks.run staged-figures``: the staged measurements (P1-7)."""
     parser = argparse.ArgumentParser(prog="python -m benchmarks.run staged-figures")
-    parser.add_argument("measurements", nargs="*", choices=MEASUREMENTS, default=MEASUREMENTS)
+    parser.add_argument(
+        "measurements", nargs="*", choices=MEASUREMENTS, help="default: every measurement"
+    )
     parser.add_argument("--parts", type=int, nargs="+", default=list(STAGED_PARTS))
     parser.add_argument("--repetitions", type=int, default=STAGED_REPETITIONS)
     parser.add_argument("--workers", type=int, default=4)

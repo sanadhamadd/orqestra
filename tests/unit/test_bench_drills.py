@@ -1432,6 +1432,8 @@ def test_staged_figures_is_its_own_command(
     assert "refused: refusing: dirty" in capsys.readouterr().err
     with pytest.raises(SystemExit):
         benchmarks.run.main(["staged-figures", "everything"])
+    assert benchmarks.run.main(["staged-figures"]) == 1  # no measurement named: all of them
+    assert "refused: refusing: dirty" in capsys.readouterr().err
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.
