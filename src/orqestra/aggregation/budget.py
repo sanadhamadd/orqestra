@@ -19,16 +19,34 @@ What the check can and cannot say:
 - **``unknown``** is every other case, with the report's finality as the reason.
   Unknown usage is never read as zero.
 
+**A job with a stored routing policy (P2)** is checked against the policy's caps
+instead, with ``cap_source = "job"``: the job against ``cap * max_attempts_total``
+and each route against ``(its cap, or the attempt's) * max_attempts_total``. Such a
+cap is stored, and enforced by every worker at this version. A worker running
+older code, or one built without per-route caps, enforces only its own cap, so a
+breach shows as ``over_bound`` on the route (``exceeded``). A route the policy
+does not allow has a bound of 0. The per-route bounds overcount when several
+routes have no cap of their own (FINAL-AUDIT-P2 H3); only the job's bound is
+tight.
+
 Nothing is enforced and nothing is priced. Reported amounts and estimated
 exposure stay in the usage report and are never added to the check.
 """
 
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal
 
-from orqestra.aggregation.usage import JobUsageReport, UsageFinality, read_job_usage
+from orqestra.aggregation.usage import (
+    JobUsageReport,
+    RouteUsageReport,
+    UsageFinality,
+    calls_by_route,
+    read_job_usage,
+)
+from orqestra.calls.route_policy import RoutingPolicy, job_bound, route_bound
 from orqestra.persistence._shared import Conn
 from orqestra.persistence.snapshots import DEFAULT_FETCH_SIZE, job_batch_snapshot
 from orqestra.workloads.invoice.verify import check_call_cap
@@ -47,7 +65,9 @@ class CallBudgetCheck:
     """A job's recorded calls against ``bound = cap * max_attempts_total``.
 
     ``unknown_reason`` is the report's finality when the verdict is ``unknown``,
-    and ``None`` otherwise.
+    and ``None`` otherwise. ``routes`` is empty for ``cap_source = "operator"``;
+    for ``"job"`` it holds every allowed route by id, then any route the policy
+    does not allow.
     """
 
     cap: int
@@ -57,7 +77,8 @@ class CallBudgetCheck:
     finality: UsageFinality
     verdict: BudgetVerdict
     unknown_reason: UsageFinality | None
-    cap_source: Literal["operator"] = "operator"
+    cap_source: Literal["operator", "job"] = "operator"
+    routes: tuple["RouteBudgetCheck", ...] = ()
 
 
 def call_bound(max_attempts_total: int, cap: int) -> int:
@@ -99,6 +120,164 @@ def check_call_budget(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class RouteBudgetCheck:
+    """Recorded calls against a bound from the stored policy.
+
+    ``route_id`` ``None`` is the whole job, against the attempt's cap.
+    ``allowed`` is false for a route the policy does not name (cap and bound 0).
+    ``unknown_reason`` is the finality when the verdict is ``unknown``.
+    """
+
+    route_id: str | None
+    allowed: bool
+    cap: int
+    max_attempts_total: int
+    bound: int
+    calls: int
+    finality: UsageFinality
+    verdict: BudgetVerdict
+    unknown_reason: UsageFinality | None
+    cap_source: Literal["job"] = "job"
+
+    @property
+    def over_bound(self) -> bool:
+        """More calls are recorded than the stored bound allows: true at any finality."""
+        return self.calls > self.bound
+
+
+def _verdict(calls: int, bound: int, finality: UsageFinality) -> BudgetVerdict:
+    if calls > bound:
+        return BudgetVerdict.EXCEEDED  # recorded calls only grow: true at any finality
+    if finality is UsageFinality.CLOSED:
+        return BudgetVerdict.WITHIN
+    return BudgetVerdict.UNKNOWN
+
+
+def _check(
+    route_id: str | None,
+    *,
+    allowed: bool,
+    cap: int,
+    max_attempts_total: int,
+    bound: int,
+    calls: int,
+    finality: UsageFinality,
+) -> RouteBudgetCheck:
+    verdict = _verdict(calls, bound, finality)
+    return RouteBudgetCheck(
+        route_id=route_id,
+        allowed=allowed,
+        cap=cap,
+        max_attempts_total=max_attempts_total,
+        bound=bound,
+        calls=calls,
+        finality=finality,
+        verdict=verdict,
+        unknown_reason=finality if verdict is BudgetVerdict.UNKNOWN else None,
+    )
+
+
+def check_route_budgets(
+    policy: RoutingPolicy,
+    *,
+    max_attempts_total: int,
+    calls_by_route: Mapping[str, int],
+    finality: UsageFinality,
+) -> tuple[RouteBudgetCheck, ...]:
+    """The job's check first, then every allowed route by id, then any route it does not allow.
+
+    A route the policy allows with no recorded calls is checked at 0 calls.
+    """
+    _nonnegative("max_attempts_total", max_attempts_total)
+    recorded = {route_id: _nonnegative("calls", n) for route_id, n in calls_by_route.items()}
+    checks = [
+        _check(
+            None,
+            allowed=True,
+            cap=policy.max_calls_per_attempt,
+            max_attempts_total=max_attempts_total,
+            bound=job_bound(policy, max_attempts_total),
+            calls=sum(recorded.values()),
+            finality=finality,
+        )
+    ]
+    for route in policy.routes:
+        checks.append(
+            _check(
+                route.route_id,
+                allowed=True,
+                cap=policy.cap_for(route.route_id),
+                max_attempts_total=max_attempts_total,
+                bound=route_bound(policy, route.route_id, max_attempts_total),
+                calls=recorded.get(route.route_id, 0),
+                finality=finality,
+            )
+        )
+    for route_id in sorted(set(recorded) - policy.route_ids):
+        checks.append(
+            _check(
+                route_id,
+                allowed=False,
+                cap=0,
+                max_attempts_total=max_attempts_total,
+                bound=0,
+                calls=recorded[route_id],
+                finality=finality,
+            )
+        )
+    return tuple(checks)
+
+
+def _nonnegative(name: str, value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        msg = f"{name} must be an integer, got {type(value).__name__}"
+        raise TypeError(msg)
+    if value < 0:
+        msg = f"{name} must not be negative"
+        raise ValueError(msg)
+    return value
+
+
+def check_policy_call_budget(
+    report: JobUsageReport,
+    routes: RouteUsageReport,
+    *,
+    max_attempts_total: int,
+    policy: RoutingPolicy,
+) -> CallBudgetCheck:
+    """Compare ``report``'s recorded calls with the bounds of the job's stored policy.
+
+    The caps are stored, and enforced by every worker at this version, so
+    ``cap_source = "job"``. The check's own figures are the job's; ``routes``
+    holds one check per route, each with ``over_bound`` and a verdict by the same
+    rules as the job's. ``routes`` must be the report's own ``RouteUsageReport``,
+    read in the same snapshot; routes that do not add up to its calls are
+    ``ValueError``.
+    """
+    recorded = calls_by_route(routes.by_route)
+    if sum(recorded.values()) != report.calls:
+        msg = "a policy check needs the report's own by_route, read in the same snapshot"
+        raise ValueError(msg)
+    job, *checked = check_route_budgets(
+        policy,
+        max_attempts_total=max_attempts_total,
+        calls_by_route=recorded,
+        finality=report.finality,
+    )
+    return CallBudgetCheck(
+        cap=job.cap,
+        max_attempts_total=max_attempts_total,
+        bound=job.bound,
+        calls=report.calls,
+        finality=report.finality,
+        verdict=job.verdict,
+        unknown_reason=job.unknown_reason,
+        cap_source="job",
+        routes=tuple(checked),
+    )
+
+
 def read_job_call_budget(
     conn: Conn, job_id: uuid.UUID, *, cap: int, fetch_size: int = DEFAULT_FETCH_SIZE
 ) -> tuple[JobUsageReport, CallBudgetCheck] | None:
@@ -109,14 +288,27 @@ def read_job_call_budget(
     read. The retry limits are summed afterwards in the same snapshot. Otherwise
     it raises as ``report_job_usage`` does, and refuses an invalid ``cap`` before
     any read.
+
+    A job with a stored routing policy, read in the same snapshot, is checked
+    against it (``check_policy_call_budget``, ``cap_source = "job"``) and ``cap``
+    is not used. Any other job is checked against ``cap`` exactly as before.
     """
     check_call_cap("cap", cap)
     with job_batch_snapshot(conn, job_id, fetch_size=fetch_size) as snapshot:
         if snapshot is None:
             return None
-        builder = read_job_usage(snapshot)
+        builder = read_job_usage(snapshot, read_policy=True)
         max_attempts_total = snapshot.max_attempts_total()
     report = builder.finish()
+    policy = builder.stored_policy
+    if policy is not None:
+        check = check_policy_call_budget(
+            report,
+            builder.route_report(),
+            max_attempts_total=max_attempts_total,
+            policy=policy,
+        )
+        return report, check
     return report, check_call_budget(report, max_attempts_total=max_attempts_total, cap=cap)
 
 
