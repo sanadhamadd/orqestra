@@ -118,4 +118,13 @@ def test_an_open_caller_transaction_is_refused() -> None:
         read_fleet_snapshot(conn, **READ)  # type: ignore[arg-type]
 
 
+def test_the_read_is_repeatable_read_read_only_with_a_local_timeout() -> None:
+    """READ ONLY keeps a bug from writing; ``set_config(..., true)`` is SET LOCAL.
+
+    A session-wide timeout would outlive the read on the caller's connection.
+    """
+    assert fleet._SET_TRANSACTION == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+    assert fleet._SET_TIMEOUT == "SELECT set_config('statement_timeout', %(timeout_ms)s, true)"
+
+
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

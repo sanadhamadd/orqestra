@@ -275,6 +275,121 @@ def test_blocked_tasks_come_from_unreleased_later_stages(checked: Conn) -> None:
     assert all(q.blocked == 0 for q in read(checked).queues)
 
 
+def test_a_queued_task_not_yet_eligible_is_queued_but_has_no_age(checked: Conn) -> None:
+    """A task waiting out a retry delay counts as queued, never as eligible or aging."""
+    (waiting,) = new_tasks(checked, "waiting")
+    checked.execute(
+        "UPDATE tasks SET updated_at = statement_timestamp() - interval '10 hours', "
+        "available_at = statement_timestamp() + interval '1 hour' WHERE id = %s",
+        (waiting.id,),
+    )
+    queue = queue_of(read(checked))
+    assert (queue.queued, queue.eligible, queue.oldest_eligible_age_s) == (1, 0, None)
+
+    (ready,) = new_tasks(checked, "ready")
+    checked.execute(
+        "UPDATE tasks SET updated_at = statement_timestamp() - interval '3 hours', "
+        "available_at = statement_timestamp() - interval '3 hours' WHERE id = %s",
+        (ready.id,),
+    )
+    queue = queue_of(read(checked))
+    assert (queue.queued, queue.eligible) == (2, 1)
+    assert queue.oldest_eligible_age_s == pytest.approx(3 * 3600, abs=5)
+
+
+def test_the_statement_timeout_does_not_outlive_the_read(checked: Conn) -> None:
+    before = checked.execute("SHOW statement_timeout").fetchone()
+    read(checked, timeout=timedelta(seconds=7))
+    assert checked.execute("SHOW statement_timeout").fetchone() == before
+    assert before != ("7s",)
+
+
+def test_claims_are_counted_by_when_the_attempt_started(checked: Conn) -> None:
+    """A kind whose only attempt is still running was claimed; one started long ago was not."""
+    new_tasks(checked, "running")
+    claim(checked)
+    new_tasks(checked, "old", kind=OTHER)
+    old = claim(checked, kind=OTHER)
+    complete(checked, old, SUCCESS)
+    checked.execute(
+        "UPDATE attempts SET started_at = statement_timestamp() - interval '2 hours' WHERE id = %s",
+        (old.id,),
+    )
+    snapshot = read(checked)  # looks back one hour
+    assert snapshot.claimed_kinds == {KIND}
+    assert finished_of(snapshot, OTHER) == {"succeeded": 1}
+
+
+def test_the_recovery_lag_is_the_longest_across_kinds(checked: Conn) -> None:
+    leases = []
+    for kind, seconds in ((KIND, 300), (OTHER, 900)):
+        new_tasks(checked, "a", kind=kind)
+        attempt = claim(checked, kind=kind)
+        row = checked.execute(
+            "UPDATE attempts SET started_at = statement_timestamp() - interval '1 hour', "
+            "lease_expires_at = statement_timestamp() - make_interval(secs => %s) "
+            "WHERE id = %s RETURNING lease_expires_at",
+            (seconds, attempt.id),
+        ).fetchone()
+        assert row is not None
+        leases.append(row[0])
+    snapshot = read(checked)
+    assert snapshot.recovery_lag_s == pytest.approx(
+        (snapshot.read_at - min(leases)).total_seconds(), abs=1e-6
+    )
+    assert snapshot.recovery_lag_s is not None
+    assert snapshot.recovery_lag_s >= 900
+
+
+def test_the_read_cannot_write(checked: Conn, monkeypatch: pytest.MonkeyPatch) -> None:
+    new_tasks(checked, "a")
+    with (
+        after_the_instant(
+            monkeypatch, lambda cur: cur.execute("UPDATE tasks SET updated_at = updated_at")
+        ),
+        pytest.raises(errors.ReadOnlySqlTransaction),
+    ):
+        read(checked)
+    assert checked.info.transaction_status == TransactionStatus.IDLE
+
+
+def test_an_attempt_exactly_at_the_margin_is_near_its_deadline(
+    checked: Conn, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Remaining time equal to the share of the span counts; one microsecond more does not.
+
+    The read's instant is pinned, so the boundary is exact to the microsecond.
+    """
+    new_tasks(checked, "a")
+    attempt = claim(checked)
+    row = checked.execute(
+        "UPDATE attempts SET started_at = deadline_at - interval '2 hours' "
+        "WHERE id = %s RETURNING deadline_at",
+        (attempt.id,),
+    ).fetchone()
+    assert row is not None
+    boundary = row[0] - HOUR  # half the two-hour span is left
+
+    def near_at(instant: Any) -> int:
+        monkeypatch.setattr(fleet, "_NOW", f"SELECT timestamptz '{instant.isoformat()}'")
+        (running,) = read(checked, deadline_margin_share=0.5).running
+        return running.near_deadline
+
+    assert near_at(boundary) == 1
+    assert near_at(boundary - timedelta(microseconds=1)) == 0
+
+
+def test_a_kind_whose_later_stages_were_all_cancelled_has_no_queue_entry(checked: Conn) -> None:
+    stages = staged_job(checked)
+    for task in stages[0]:
+        request_cancellation(checked, task.id, grace=timedelta(minutes=1))
+    for task in stages[1]:
+        if blocked_rows(checked):
+            request_cancellation(checked, task.id, grace=timedelta(minutes=1))
+    assert blocked_rows(checked) == 0
+    assert read(checked).queues == ()
+
+
 # --- consistency, locking and privacy -----------------------------------------------
 
 
