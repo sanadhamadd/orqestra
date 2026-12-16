@@ -38,6 +38,25 @@ The order was the baseline's claim cost, then `eac0c04`'s, then the baseline's l
 are compared with each other only. The campaign's `c410ac6` files are an older commit, kept as
 context. The analysis is in [The claim index: with and without](#the-claim-index-with-and-without).
 
+**Staged jobs (P1-7), measured later.** On 2026-12-16, in one session, on one PostgreSQL 16.15
+container from the same image with default settings, reached over loopback. This server was a plain
+`docker run` container, not the `orqestra-bench` Compose project, and the machine was shared: its
+1-minute load was 3.5 to 16 while the figures were taken. Each staged-figures file records the load
+at its start and end.
+Every run used a clean tree:
+- `staged-figures` on `5742f76`;
+- drill `d5` on `5742f76`;
+- the `overhead` ladder on `5742f76`, then on `46f5bc7`, the integration head just before migration
+  0007 (the stage guard), as N4's baseline.
+
+The analysis is in [Staged jobs: what the figures show](#staged-jobs-what-the-figures-show).
+
+```bash
+uv run python -m benchmarks.run staged-figures
+uv run python -m benchmarks.drills d5 --batch 50 --delay 0.1 --seed 20261216
+uv run python -m benchmarks.ladder overhead --db-container orqestra-bench-d   # on 5742f76, then 46f5bc7
+```
+
 What each figure covers:
 - **Database CPU and lock waits** are sampled from the submission to the end of the wait for the
   job, and each summary records its window (`resources.database.window_s`,
@@ -126,6 +145,46 @@ _Derived, not measured. S(W) = median items/s (makespan) at W workers / the medi
 | echo 10000 w2 | 1.92 | 0.96 | 0.007 | `20261109T080940Z-457eef3-echo-10000-b0-w1-r1.json`, `20261109T081032Z-457eef3-echo-10000-b0-w2-r1.json`, `20261109T081322Z-457eef3-echo-10000-b0-w1-r2.json`, `20261109T081414Z-457eef3-echo-10000-b0-w2-r2.json`, `20261109T081649Z-457eef3-echo-10000-b0-w1-r3.json`, `20261109T081742Z-457eef3-echo-10000-b0-w2-r3.json` |
 | echo 10000 w4 | 2.93 | 0.73 | 0.009 | `20261109T080940Z-457eef3-echo-10000-b0-w1-r1.json`, `20261109T081114Z-457eef3-echo-10000-b0-w4-r1.json`, `20261109T081322Z-457eef3-echo-10000-b0-w1-r2.json`, `20261109T081450Z-457eef3-echo-10000-b0-w4-r2.json`, `20261109T081649Z-457eef3-echo-10000-b0-w1-r3.json`, `20261109T081818Z-457eef3-echo-10000-b0-w4-r3.json` |
 | echo 10000 w8 | 3.65 | 0.46 | 0.015 | `20261109T080940Z-457eef3-echo-10000-b0-w1-r1.json`, `20261109T081149Z-457eef3-echo-10000-b0-w8-r1.json`, `20261109T081322Z-457eef3-echo-10000-b0-w1-r2.json`, `20261109T081517Z-457eef3-echo-10000-b0-w8-r2.json`, `20261109T081649Z-457eef3-echo-10000-b0-w1-r3.json`, `20261109T081850Z-457eef3-echo-10000-b0-w8-r3.json` |
+
+### Ladder `overhead`
+
+Commit `46f5bc71c795` · machine: Apple M3, 8 cores, 8.0 GiB memory · server: PostgreSQL 16.15 (Debian 16.15-1.pgdg13+2) (fsync on, max_connections 100, shared_buffers 128MB, synchronous_commit on, work_mem 4MB) · Docker VM: 8 CPUs, 3.8 GiB
+
+| Cell | n | Makespan s | Items/s (makespan) | Items/s (processing) | Items/s (steady) | Queue wait p95 s | Service p50 s | End-to-end p95 s | Claim gap p50 s | Worker CPU | Commits/task | Files |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| echo 10000 w1 | 3 | 76.473 [55.788, 79.359] | 130.8 [126.0, 179.3] | 131.2 [126.7, 180.8] | 146.7 [137.6, 210.6] | 73.841 [53.863, 76.240] | 0.002 [0.001, 0.002] | 73.842 [53.865, 76.241] | 0.003 [0.002, 0.003] | 0.27 [0.22, 0.29] | 4.01 [4.01, 4.01] | `20261216T151059Z-46f5bc7-echo-10000-b0-w1-r1.json`, `20261216T151528Z-46f5bc7-echo-10000-b0-w1-r2.json`, `20261216T151927Z-46f5bc7-echo-10000-b0-w1-r3.json` |
+| echo 10000 w2 | 3 | 45.765 [42.196, 51.187] | 218.5 [195.4, 237.0] | 219.8 [196.8, 238.5] | 248.1 [220.5, 254.1] | 43.389 [40.725, 48.313] | 0.003 [0.002, 0.003] | 43.391 [40.729, 48.319] | 0.005 [0.004, 0.006] | 0.23 [0.18, 0.23] | 4.01 [4.01, 4.02] | `20261216T151150Z-46f5bc7-echo-10000-b0-w2-r1.json`, `20261216T151623Z-46f5bc7-echo-10000-b0-w2-r2.json`, `20261216T152026Z-46f5bc7-echo-10000-b0-w2-r3.json` |
+| echo 10000 w4 | 3 | 39.750 [36.653, 70.256] | 251.6 [142.3, 272.8] | 253.8 [142.9, 275.4] | 282.4 [132.7, 316.6] | 38.355 [35.175, 68.023] | 0.004 [0.004, 0.006] | 38.358 [35.179, 68.027] | 0.008 [0.008, 0.017] | 0.17 [0.15, 0.17] | 4.01 [4.01, 4.02] | `20261216T151309Z-46f5bc7-echo-10000-b0-w4-r1.json`, `20261216T151712Z-46f5bc7-echo-10000-b0-w4-r2.json`, `20261216T152111Z-46f5bc7-echo-10000-b0-w4-r3.json` |
+| echo 10000 w8 | 3 | 46.495 [40.913, 53.024] | 215.1 [188.6, 244.4] | 217.5 [190.0, 246.4] | 255.0 [215.9, 274.5] | 44.947 [39.423, 50.104] | 0.007 [0.006, 0.008] | 44.953 [39.429, 50.126] | 0.014 [0.013, 0.019] | 0.12 [0.11, 0.13] | 4.02 [4.02, 4.03] | `20261216T151404Z-46f5bc7-echo-10000-b0-w8-r1.json`, `20261216T151801Z-46f5bc7-echo-10000-b0-w8-r2.json`, `20261216T152211Z-46f5bc7-echo-10000-b0-w8-r3.json` |
+
+_Derived, not measured. S(W) = median items/s (makespan) at W workers / the median at 1 worker, for the same profile, size and batch; efficiency = S(W) / W; engine overhead per task = median makespan x W / tasks - the median of the repetitions' service time p50._
+
+| Cell | S(W) | Efficiency | Engine overhead per task s | Files |
+| --- | --- | --- | --- | --- |
+| echo 10000 w1 | 1.00 | 1.00 | 0.006 | `20261216T151059Z-46f5bc7-echo-10000-b0-w1-r1.json`, `20261216T151528Z-46f5bc7-echo-10000-b0-w1-r2.json`, `20261216T151927Z-46f5bc7-echo-10000-b0-w1-r3.json` |
+| echo 10000 w2 | 1.67 | 0.84 | 0.007 | `20261216T151059Z-46f5bc7-echo-10000-b0-w1-r1.json`, `20261216T151150Z-46f5bc7-echo-10000-b0-w2-r1.json`, `20261216T151528Z-46f5bc7-echo-10000-b0-w1-r2.json`, `20261216T151623Z-46f5bc7-echo-10000-b0-w2-r2.json`, `20261216T151927Z-46f5bc7-echo-10000-b0-w1-r3.json`, `20261216T152026Z-46f5bc7-echo-10000-b0-w2-r3.json` |
+| echo 10000 w4 | 1.92 | 0.48 | 0.012 | `20261216T151059Z-46f5bc7-echo-10000-b0-w1-r1.json`, `20261216T151309Z-46f5bc7-echo-10000-b0-w4-r1.json`, `20261216T151528Z-46f5bc7-echo-10000-b0-w1-r2.json`, `20261216T151712Z-46f5bc7-echo-10000-b0-w4-r2.json`, `20261216T151927Z-46f5bc7-echo-10000-b0-w1-r3.json`, `20261216T152111Z-46f5bc7-echo-10000-b0-w4-r3.json` |
+| echo 10000 w8 | 1.64 | 0.21 | 0.030 | `20261216T151059Z-46f5bc7-echo-10000-b0-w1-r1.json`, `20261216T151404Z-46f5bc7-echo-10000-b0-w8-r1.json`, `20261216T151528Z-46f5bc7-echo-10000-b0-w1-r2.json`, `20261216T151801Z-46f5bc7-echo-10000-b0-w8-r2.json`, `20261216T151927Z-46f5bc7-echo-10000-b0-w1-r3.json`, `20261216T152211Z-46f5bc7-echo-10000-b0-w8-r3.json` |
+
+### Ladder `overhead`
+
+Commit `5742f7689e56` · machine: Apple M3, 8 cores, 8.0 GiB memory · server: PostgreSQL 16.15 (Debian 16.15-1.pgdg13+2) (fsync on, max_connections 100, shared_buffers 128MB, synchronous_commit on, work_mem 4MB) · Docker VM: 8 CPUs, 3.8 GiB
+
+| Cell | n | Makespan s | Items/s (makespan) | Items/s (processing) | Items/s (steady) | Queue wait p95 s | Service p50 s | End-to-end p95 s | Claim gap p50 s | Worker CPU | Commits/task | Files |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| echo 10000 w1 | 3 | 80.793 [50.787, 105.349] | 123.8 [94.9, 196.9] | 124.3 [95.2, 198.7] | 127.3 [91.9, 229.0] | 77.776 [48.770, 102.252] | 0.002 [0.001, 0.003] | 77.777 [48.771, 102.254] | 0.004 [0.002, 0.006] | 0.30 [0.24, 0.30] | 4.01 [4.01, 4.01] | `20261216T152517Z-5742f76-echo-10000-b0-w1-r1.json`, `20261216T152904Z-5742f76-echo-10000-b0-w1-r2.json`, `20261216T153315Z-5742f76-echo-10000-b0-w1-r3.json` |
+| echo 10000 w2 | 3 | 48.272 [38.803, 56.291] | 207.2 [177.6, 257.7] | 208.6 [178.7, 261.7] | 213.8 [177.8, 275.4] | 46.339 [37.209, 54.137] | 0.002 [0.002, 0.003] | 46.342 [37.211, 54.140] | 0.005 [0.004, 0.008] | 0.22 [0.19, 0.22] | 4.01 [4.01, 4.01] | `20261216T152604Z-5742f76-echo-10000-b0-w2-r1.json`, `20261216T153008Z-5742f76-echo-10000-b0-w2-r2.json`, `20261216T153410Z-5742f76-echo-10000-b0-w2-r3.json` |
+| echo 10000 w4 | 3 | 43.123 [31.318, 45.930] | 231.9 [217.7, 319.3] | 233.7 [219.6, 324.2] | 233.4 [221.5, 323.2] | 41.656 [30.160, 44.355] | 0.004 [0.003, 0.004] | 41.658 [30.162, 44.359] | 0.012 [0.009, 0.012] | 0.16 [0.16, 0.17] | 4.01 [4.00, 4.02] | `20261216T152642Z-5742f76-echo-10000-b0-w4-r1.json`, `20261216T153058Z-5742f76-echo-10000-b0-w4-r2.json`, `20261216T153502Z-5742f76-echo-10000-b0-w4-r3.json` |
+| echo 10000 w8 | 3 | 41.354 [23.184, 43.237] | 241.8 [231.3, 431.3] | 245.1 [233.1, 437.7] | 241.4 [234.0, 429.1] | 40.197 [22.403, 42.056] | 0.007 [0.004, 0.007] | 40.204 [22.407, 42.062] | 0.022 [0.013, 0.023] | 0.13 [0.13, 0.13] | 4.02 [4.00, 4.02] | `20261216T152712Z-5742f76-echo-10000-b0-w8-r1.json`, `20261216T153147Z-5742f76-echo-10000-b0-w8-r2.json`, `20261216T153553Z-5742f76-echo-10000-b0-w8-r3.json` |
+
+_Derived, not measured. S(W) = median items/s (makespan) at W workers / the median at 1 worker, for the same profile, size and batch; efficiency = S(W) / W; engine overhead per task = median makespan x W / tasks - the median of the repetitions' service time p50._
+
+| Cell | S(W) | Efficiency | Engine overhead per task s | Files |
+| --- | --- | --- | --- | --- |
+| echo 10000 w1 | 1.00 | 1.00 | 0.006 | `20261216T152517Z-5742f76-echo-10000-b0-w1-r1.json`, `20261216T152904Z-5742f76-echo-10000-b0-w1-r2.json`, `20261216T153315Z-5742f76-echo-10000-b0-w1-r3.json` |
+| echo 10000 w2 | 1.67 | 0.84 | 0.007 | `20261216T152517Z-5742f76-echo-10000-b0-w1-r1.json`, `20261216T152604Z-5742f76-echo-10000-b0-w2-r1.json`, `20261216T152904Z-5742f76-echo-10000-b0-w1-r2.json`, `20261216T153008Z-5742f76-echo-10000-b0-w2-r2.json`, `20261216T153315Z-5742f76-echo-10000-b0-w1-r3.json`, `20261216T153410Z-5742f76-echo-10000-b0-w2-r3.json` |
+| echo 10000 w4 | 1.87 | 0.47 | 0.013 | `20261216T152517Z-5742f76-echo-10000-b0-w1-r1.json`, `20261216T152642Z-5742f76-echo-10000-b0-w4-r1.json`, `20261216T152904Z-5742f76-echo-10000-b0-w1-r2.json`, `20261216T153058Z-5742f76-echo-10000-b0-w4-r2.json`, `20261216T153315Z-5742f76-echo-10000-b0-w1-r3.json`, `20261216T153502Z-5742f76-echo-10000-b0-w4-r3.json` |
+| echo 10000 w8 | 1.95 | 0.24 | 0.026 | `20261216T152517Z-5742f76-echo-10000-b0-w1-r1.json`, `20261216T152712Z-5742f76-echo-10000-b0-w8-r1.json`, `20261216T152904Z-5742f76-echo-10000-b0-w1-r2.json`, `20261216T153147Z-5742f76-echo-10000-b0-w8-r2.json`, `20261216T153315Z-5742f76-echo-10000-b0-w1-r3.json`, `20261216T153553Z-5742f76-echo-10000-b0-w8-r3.json` |
 
 ### Ladder `overhead`
 
@@ -288,9 +347,60 @@ Commit `eac0c04164ea` · machine: macOS-26.4-arm64-arm-64bit, 8 CPUs · server: 
 
 ## Staged jobs
 
-_No results._
+### Staged jobs
+
+Commit `5742f7689e56` · machine: Apple M3, 8 cores, 8.0 GiB memory · server: PostgreSQL 16.15 (Debian 16.15-1.pgdg13+2) (fsync on, max_connections 100, shared_buffers 128MB, synchronous_commit on, work_mem 4MB) · Docker VM: not measured
+
+Files: `staged/20261216T150620Z-5742f76-staged-figures.json`
+
+#### Throughput, plain and staged (R12, N2)
+
+| Parts | Job | Completions/s | Lock-timeout retries | Attempt (ms) | Runs |
+| --- | --- | --- | --- | --- | --- |
+| 100 | plain | 334.0 [285.2, 420.0] | 0 [0, 0] | 3.2 [3.0, 4.7] | 3 |
+| 100 | staged | 298.4 [165.6, 321.5] | 0 [0, 0] | 3.8 [3.7, 5.2] | 3 |
+| 100 | staged, snapshot held | 288.6 [267.6, 290.9] | 0 [0, 0] | 4.2 [3.8, 4.4] | 3 |
+| 1,000 | plain | 337.7 [332.9, 415.5] | 0 [0, 0] | 3.7 [2.9, 3.7] | 3 |
+| 1,000 | staged | 274.0 [259.4, 359.9] | 0 [0, 0] | 4.1 [3.2, 4.3] | 3 |
+| 1,000 | staged, snapshot held | 276.9 [274.2, 336.0] | 0 [0, 0] | 4.1 [3.4, 4.2] | 3 |
+| 10,000 | plain | 257.5 [184.0, 325.4] | 0 [0, 0] | 3.8 [2.8, 4.8] | 3 |
+| 10,000 | staged | 185.7 [167.7, 245.7] | 0 [0, 0] | 4.7 [3.6, 5.1] | 3 |
+| 10,000 | staged, snapshot held | 175.3 [173.4, 190.1] | 0 [0, 0] | 4.8 [4.7, 5.3] | 3 |
+
+#### One release and one cascade (R16)
+
+| Stage width | Job tasks | Release (ms) | Cascade (ms) | Runs |
+| --- | --- | --- | --- | --- |
+| 100 | 402 | 8.0 [6.3, 12.2] | 17.1 [14.7, 22.1] | 5 |
+| 500 | 2,001 | 20.1 [16.4, 22.8] | 43.7 [37.5, 62.5] | 5 |
+| 1,000 | 4,001 | 52.7 [40.1, 56.3] | 75.6 [72.6, 89.6] | 5 |
+
+#### Finding a stage's blocked tasks (N8)
+
+| Parts | Job tasks | Blocked found | Lookup (ms) | Plan | Buffers |
+| --- | --- | --- | --- | --- | --- |
+| 1,000 | 1,111 | 100 | 0.46 [0.43, 0.52] | LockRows → Sort → Bitmap Heap Scan → Bitmap Index Scan (tasks_job_task_key_unique) | 138 |
+| 10,000 | 11,111 | 1,000 | 2.44 [2.08, 2.84] | LockRows → Sort → Bitmap Heap Scan → Bitmap Index Scan (tasks_job_task_key_unique) | 1363 |
+
+#### Loading a combine task's inputs
+
+| Inputs | Input bytes | Load (ms) |
+| --- | --- | --- |
+| 10 | 10,240 | 0.49 [0.42, 0.63] |
+| 10 | 163,840 | 5.70 [2.71, 8.39] |
+| 10 | 2,621,440 | 35.48 [26.82, 55.61] |
+| 10 | 10,485,760 | 128.91 [101.04, 144.68] |
 
 ## Failure drills (never in the performance tables)
+
+### Drills
+
+Commit `5742f7689e56` · machine: Apple M3, 8 cores, 8.0 GiB memory · server: PostgreSQL 16.15 (Debian 16.15-1.pgdg13+2) (fsync on, max_connections 100, shared_buffers 128MB, synchronous_commit on, work_mem 4MB) · Docker VM: not measured
+
+| Drill | Cell | Status | Gate | Worker exit codes | File |
+| --- | --- | --- | --- | --- | --- |
+| d5 | supplier_totals 2000 b50 w4 | complete | all passed | 0, 0, 0, 0 | `drills/20261216T150641Z-5742f76-supplier_totals-2000-b50-w4-r1.json` |
+| d5 | supplier_totals 2000 b50 w4 | complete | all passed | -9, 0, -9, 0, 0, 0 | `drills/20261216T150751Z-5742f76-supplier_totals-2000-b50-w4-r1.json` |
 
 ### Drills
 
@@ -509,6 +619,23 @@ Every drill passed every gate check. Each ran on 2,000 invoices at batch 100 wit
 - Files: `drills/20261109T011249Z-c410ac6-invoice-2000-b100-w4-r1.json` and
   `drills/20261109T011251Z-c410ac6-invoice-2000-b100-w4-r1.json`.
 
+**D5, a staged job's workers killed (R7).** A `supplier_totals` job of 2,000 items in parts of
+50, `fan_in` 4: 40 parts and 10 + 3 + 1 combine tasks, on four workers. The killed run's workers
+waited 0.1 s per item and per input, so each kill found a running attempt. The uninterrupted run
+did not wait.
+- Measured: one worker was killed during a part (`batch-24`, stage 0), and one during a combine
+  step (`combine-01-5`, stage 1). Victims were chosen with seed 20261216.
+- Measured: both attempts were revoked as `lease_expired`, and their next attempts started 11.4 s
+  (p50) after the kill, against a 10 s lease.
+- Measured: every stage's `finished` and `succeeded` equal its task count; stage 0 was never
+  marked released, and every stage above it was. No task was lost.
+- Measured: the answer, 116,812 bytes of `result::text`, equals the uninterrupted run's byte for
+  byte. It also equals the Python oracle's.
+- Files: `drills/20261216T150641Z-5742f76-supplier_totals-2000-b50-w4-r1.json` (uninterrupted)
+  and `drills/20261216T150751Z-5742f76-supplier_totals-2000-b50-w4-r1.json` (killed).
+- The integration lane runs the same drill at 240 items on two workers
+  (`tests/integration/test_bench_drill_live_pg.py`).
+
 ### The claim index: with and without
 
 The baseline is `457eef3`; the other side is `eac0c04`, which adds migration 0006
@@ -668,6 +795,73 @@ Demonstrated: the 50,000-invoice cell at eight workers is `complete`, and every 
 - The rung ran because its gate passed: every 10,000-invoice scale cell of this commit was
   complete. Eight workers had the highest median throughput at 10,000 invoices.
 - File: `20261109T011321Z-c410ac6-invoice-50000-b100-w8-r1.json`.
+
+### Staged jobs: what the figures show
+
+Measured on `5742f76` (see the method above), on four workers with the benchmark worker settings
+(`db_operation_timeout` 1 s, `lock_timeout` 0.5 s). File:
+`staged/20261216T150620Z-5742f76-staged-figures.json`.
+
+**Throughput against stage width (R12).** Each part is one item, and the plain job is a
+`diagnostic.echo` job with the same task count and the same payloads, run by four
+`--kind diagnostic.echo` workers. The figures are stage 0's completions per second (the parts, or
+the plain tasks), with no slow motion.
+- Measured: at 10,000 parts, 185.7 completions/s staged against 257.5 plain (72 %); at 1,000,
+  274.0 against 337.7 (81 %); at 100, 298.4 against 334.0 (89 %).
+- Measured: the median attempt time (`finished_at - started_at`, the handler and the completion
+  write) rose from 3.8 to 4.7 ms at 10,000 parts.
+- Measured: no completion was retried after `lock_timeout` (55P03) in any run, at any width. The
+  stage's counter row did not make a worker wait 0.5 s.
+- Not separated: the handlers differ. `echo` returns its payload, and a part computes its
+  supplier's totals and a smaller result. A staged success also pays one extra read (the result's
+  size, DEC-083) besides the counter update, so the gap is the barrier and that read together, not
+  the counter alone.
+
+**A snapshot held open across stage 0 (N2).** A second connection held a REPEATABLE READ
+snapshot from before the first worker started until stage 0 had finished, up to 58 s.
+- Measured: 175.3 completions/s at 10,000 parts, against 185.7 without it; 276.9 against 274.0 at
+  1,000. Both are inside the runs' spread, and no completion was retried.
+- So the counter's dead row versions did not slow a stage of 10,000 parts measurably here. That
+  covers this machine and this duration, not a snapshot held for hours.
+
+**Release and cascade against stage width (R16).** Each in-process, through `complete_attempt`,
+on a plan from `plan_staged_job` with `fan_in` 2 (the widest stage 0 for each width), 5 times.
+- Measured: releasing 1,000 tasks took 52.7 ms (max 56.3); cascading over the plan above
+  (2,001 tasks) took 75.6 ms (max 89.6). At width 500: 20.1 and 43.7 ms; at 100: 8.0 and 17.1 ms.
+- That is about 11 times inside the 1 s `db_operation_timeout` used here, on a loaded machine.
+  DEC-080's idle figures were 19 and 43 ms.
+
+**Finding a stage's blocked tasks (N8).** The release's own statement, on a submitted job.
+- Measured: 2.44 ms to find 1,000 blocked tasks in a job of 11,111, and 0.46 ms for 100 in a job
+  of 1,111. The plan is a bitmap scan of `tasks_job_task_key_unique`, reading 1,363 buffers.
+- It is a small part of the release it serves, so no partial index on `(job_id, stage)` is
+  proposed.
+
+**Loading a combine task's inputs.** One `read_combine_inputs` statement for 10 inputs.
+- Measured: 10 MiB of inputs in 128.9 ms (max 144.7); 2.5 MiB in 35.5 ms; 160 KiB in 5.7 ms.
+- The time grows with the bytes, and 10 MiB stays far inside a `db_operation_timeout` of
+  seconds. Larger inputs were not measured.
+
+**Plain jobs after the stage guard (N4).** Since migration 0007, a plain task's state update also
+evaluates the guard's `WHEN` clause. The `overhead` ladder (10,000 `echo` tasks; 1, 2, 4 and 8
+workers; three repetitions) ran in the same session on `46f5bc7`, the head just before 0007, and then
+on `5742f76`. Items/s (makespan), median [min, max]:
+
+| Workers | `46f5bc7` (before 0007) | `5742f76` (with the guard) | Change of the median |
+| --- | --- | --- | --- |
+| 1 | 130.8 [126.0, 179.3] | 123.8 [94.9, 196.9] | −5 % |
+| 2 | 218.5 [195.4, 237.0] | 207.2 [177.6, 257.7] | −5 % |
+| 4 | 251.6 [142.3, 272.8] | 231.9 [217.7, 319.3] | −8 % |
+| 8 | 215.1 [188.6, 244.4] | 241.8 [231.3, 431.3] | +12 % |
+
+- Measured: the changes go both ways, from −8 % to +12 %, and each median lies inside the other
+  commit's range. The guard's cost for plain jobs is smaller than what this session can resolve.
+- The machine was shared: the 1-minute load was 3.5 to 16 while these ran. Both commits ran
+  slower than the idle November runs (for example, 335.4 items/s at four workers on `c410ac6`), so
+  only the two December commits compare with each other.
+
+**What the figures decide** (DEC-084): `MAX_STAGE_WIDTH` stays 1,000; no partial index for N8; no
+chunked outputs at these sizes.
 
 ## Real-model benchmark
 

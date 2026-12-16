@@ -90,6 +90,7 @@ per-job-kind policy (DEC-034, DEC-040, DEC-053). No inbound API or framework is 
 | [DEC-076](#dec-076--the-kill-drill-never-keeps-a-worker-stopped-past-half-its-operation-bound) | The kill drill never keeps a worker stopped past half its operation bound | Accepted, 2026-11-23 |
 | [DEC-077](#dec-077--a-staged-job-is-planned-as-a-tree-of-combine-stages-over-the-parts-that-partition-makes) | A staged job is planned as a tree of combine stages over the parts that partition makes | Proposed |
 | [DEC-078](#dec-078--a-blocked-task-state-a-stage-on-every-staged-task-and-a-database-guard-that-only-the-stage-barrier-can-pass) | A blocked task state, a stage on every staged task, and a database guard that only the stage barrier can pass | Proposed |
+| [DEC-084](#dec-084--the-staged-job-measurements-keep-max_stage_width-at-1000-add-no-index-for-blocked-tasks-and-need-no-chunked-outputs) | The staged-job measurements keep `MAX_STAGE_WIDTH` at 1,000, add no index for blocked tasks, and need no chunked outputs | Proposed |
 
 ## Repository foundation
 
@@ -2268,5 +2269,27 @@ entries; until then a staged plan cannot be submitted.
   - `tests/unit/test_worker_shutdown.py`: a staged success completed while draining is measured, written, and the worker stops (B-C2).
   - `tests/integration/test_worker_runtime.py`, on PostgreSQL: a three-stage job run to its top with each combine's inputs in payload order; an oversized part failing as `ResultTooLarge` and cancelling the stages above; the refusing handler in both directions, the worker going on; a missing input and inputs over the bound ending the worker (exit 7), with recovery revoking the attempt against `max_attempts`; through `pg_proxy`, a stalled load ended by the operation guard and a cut load held until recovery requeues it.
   - `tests/integration/test_worker_process.py`: two worker processes running a three-stage job to its top.
+
+### DEC-084 — The staged-job measurements keep `MAX_STAGE_WIDTH` at 1,000, add no index for blocked tasks, and need no chunked outputs
+- **Status:** Proposed · settles the provisional `MAX_STAGE_WIDTH` of DEC-077 · builds on DEC-080, DEC-081 and DEC-083
+- **WHAT:**
+  - **`MAX_STAGE_WIDTH` stays 1,000, now confirmed rather than provisional.** No lower value is proposed. The code keeps the constant, so the docstring's "provisional" is dropped together with this note when the decision is accepted.
+  - **No partial index on `(job_id, stage) WHERE state = 'blocked'` (N8).** A release keeps finding blocked tasks through `tasks_job_task_key_unique`.
+  - **No chunked outputs.** Results stay in `tasks.result`, and a combine task's inputs are read in one statement (DEC-083). The conditional `task_outputs` table of the plan is not built.
+  - **Size bounds are measurements, not defaults.** The figures below are on one machine. `limitations.md` gives them as such, and Orqestra still sets no default for `max_result_bytes`, `max_combine_input_bytes`, `fan_in` or the worker's bounds (DEC-034).
+- **WHY:** measured on `5742f76`, on an Apple M3 with 8 GB, PostgreSQL 16.15 in Docker with default settings, the 1-minute load between 4.1 and 7.0, four workers, `db_operation_timeout` 1 s and `lock_timeout` 0.5 s (`docs/performance.md`, Staged jobs; `benchmarks/results/staged/20261216T150620Z-5742f76-staged-figures.json`):
+  - **R16.** Releasing a stage of 1,000 tasks took 52.7 ms (median of 5, max 56.3). Cascading over the 2,001 tasks above a failed part took 75.6 ms (max 89.6). That is about 11 times inside the 1 s operation bound, on a loaded machine. So the width does not need to be lower. A higher one isn't proposed either: the bound is what makes these transactions safe, and nothing here asks for wider stages.
+  - **R12.** At 10,000 parts, stage 0 ran at 185.7 completions/s, against 257.5 for a plain job of the same tasks (72 %). No completion was retried after `lock_timeout` at any width. The counter row costs throughput, but at four workers it never made a completion wait 0.5 s.
+  - **N2.** A REPEATABLE READ snapshot held across a 10,000-part stage (up to 58 s) left throughput inside the runs' spread (175.3 against 185.7) and caused no retry.
+  - **N8.** Finding 1,000 blocked tasks in a job of 11,111 took 2.44 ms through the existing index: a small part of the release it serves.
+  - **Inputs.** Loading 10 inputs of 10 MiB in all took 128.9 ms (max 144.7). The load grows with the bytes, and at this size it is far inside the operation bound, so nothing calls for reading inputs in chunks.
+  - **N4.** The `overhead` ladder, run in the same session just before migration 0007 (`46f5bc7`) and on `5742f76`, moved between −8 % and +12 % by worker count, each median inside the other's range. On a shared machine, the guard's `WHEN` clause costs plain jobs less than the runs can resolve.
+  - **R7.** Drill d5 killed a worker during a part and one during a combine step. The answer was byte-identical to an uninterrupted run's, and every stage's counters equalled its task count (`benchmarks/results/drills/20261216T150751Z-5742f76-...`).
+- **RUNNER-UP:** Lower `MAX_STAGE_WIDTH` to 500, halving the largest release. **WHY NOT:** the release at 1,000 already fits its bound with a wide margin, and a lower width forces deeper plans (more combine stages, so more barrier transactions) for the same job.
+- **TRADE-OFFS:**
+  - **One machine, one session.** The figures don't cover a slower disk, a remote server, more workers on one stage, or a snapshot held for hours. More workers on one stage are the likeliest to show `lock_timeout` retries (R12), and none were measured above four.
+  - **Not measured:** inputs above 10 MiB, which `max_combine_input_bytes` allows. A job that sets a larger bound runs outside these figures; a read slower than `db_operation_timeout` stalls the job at that stage (DEC-083).
+  - **Not separated:** the staged and plain throughput figures use different handlers (a part and `echo`), and a staged success pays one more read (DEC-083), so the 28 % gap is not the counter's alone.
+- **PROOF:** `python -m benchmarks.run staged-figures` and `python -m benchmarks.drills d5`, their files under `benchmarks/results/`, and the tables `python -m benchmarks.report` renders from them. The integration lane runs d5 at 240 items (`test_d5_kills_a_part_and_a_combine_step_and_the_answer_is_unchanged`).
 
 <!-- Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE. -->
