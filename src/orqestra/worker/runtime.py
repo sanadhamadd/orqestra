@@ -411,6 +411,19 @@ def classify_completion_error(
     return CompletionError.REJECTED
 
 
+def supervisor_connect_timeout(settings: WorkerSettings) -> int:
+    """The supervisor's ``connect_timeout`` in whole seconds: ``max(2, ceil(bound) + 1)``.
+
+    The one source of the value: ``supervisor_conninfo`` sends it and an idle call's
+    backstop waits for it. It is at least a second above every bound of a second or
+    more, so a connect that a frozen server stalls fails after the idle abort's
+    deadline, never in a tie with it; at a whole-second bound ``ceil(bound)`` alone
+    would expire together with the abort. Under a second it is 2, the least libpq
+    honours.
+    """
+    return max(2, math.ceil(settings.db_operation_timeout.total_seconds()) + 1)
+
+
 def supervisor_conninfo(database_url: str, settings: WorkerSettings) -> str:
     """``database_url`` with the supervisor's server-side bounds added.
 
@@ -430,12 +443,11 @@ def supervisor_conninfo(database_url: str, settings: WorkerSettings) -> str:
       off one may: PostgreSQL then ends its session, rolling the transaction
       back and releasing its locks, so recovery can proceed (DEC-050).
 
-    ``connect_timeout`` is whole seconds, rounded up, and libpq treats anything
-    under 2 as 2. Existing ``options``, such as a ``search_path``, are kept.
-    These bound ordinary slow calls only: a stalled call is ended by the
-    watchdog's operation guard.
+    ``connect_timeout`` is ``supervisor_connect_timeout``: whole seconds, at least a
+    second above the bound and never under 2. Existing ``options``, such as a
+    ``search_path``, are kept. These bound ordinary slow calls only: a stalled call
+    is ended by the watchdog's operation guard.
     """
-    timeout = settings.db_operation_timeout.total_seconds()
     statement = server_milliseconds(settings.db_operation_timeout)
     bounds = (
         f"-c statement_timeout={statement} "
@@ -447,7 +459,7 @@ def supervisor_conninfo(database_url: str, settings: WorkerSettings) -> str:
     return make_conninfo(
         database_url,
         options=options,
-        connect_timeout=str(max(2, math.ceil(timeout))),
+        connect_timeout=str(supervisor_connect_timeout(settings)),
         application_name="orqestra-worker",
     )
 
@@ -1696,12 +1708,23 @@ class Worker:
         returned is still returned. Either way an aborted call's connection is
         discarded, so the next call opens a fresh one. Any other call ends the
         process past its bound.
+
+        A connect, or a claim's read of its server process, that fails at or after
+        the deadline is an idle stall whether or not the watchdog has fired yet: the
+        connect timeout and the abort are separate timers, and which thread reports
+        first must not decide the outcome. A statement that fails before the abort
+        fired is the server's answer, as before.
         """
         guard_context = {**self._base_context(), **context, "operation": operation}
         idle = operation in IDLE_OPERATIONS and self._schedule.running is None
         abort = _Abort() if idle and self._settings.idle_stall_limit > 0 else None
         bound = self._bound()
         deadline = self._clock() + bound
+        discard = False  # a connection given up on by time, before the abort fired
+
+        def stalled() -> bool:
+            return abort is not None and (abort.fired or self._clock() >= deadline)
+
         token = (
             self._watchdog.arm(Guard.OPERATION, deadline, guard_context)
             if abort is None
@@ -1714,7 +1737,7 @@ class Worker:
                 try:
                     self._conn = self._connect()
                 except psycopg.Error as exc:
-                    if abort is not None and abort.fired:
+                    if stalled():
                         # The connect itself outlived the bound: an idle stall, nothing sent.
                         raise OperationAbandoned(operation, None) from exc
                     raise ConnectionUnavailable(str(exc)) from exc
@@ -1728,7 +1751,8 @@ class Worker:
                 try:
                     self._backend = _identify(self._conn)
                 except psycopg.Error:
-                    if abort.fired:
+                    if stalled():
+                        discard = True
                         raise OperationAbandoned(operation, None) from None
                     raise
             backend = self._backend
@@ -1742,7 +1766,7 @@ class Worker:
             self._watchdog.disarm(token)
             if abort is not None:
                 abort.detach()  # before any close: a reused descriptor is never shut
-                if abort.fired:
+                if abort.fired or discard:
                     self._close()
             if self._conn is not None and self._conn.closed:
                 self._conn = None
@@ -1766,11 +1790,11 @@ class Worker:
         return self._settings.db_operation_timeout.total_seconds()
 
     def _idle_backstop(self) -> float:
-        """How long an aborted idle call gets to return: one bound, and never less than
-        the connect timeout (``supervisor_conninfo``), so a connect stalled by a frozen
-        server fails as an idle stall before the backstop could end the process."""
-        bound = self._bound()
-        return max(bound, float(max(2, math.ceil(bound))))
+        """How long an aborted idle call gets to return: the connect timeout
+        (``supervisor_connect_timeout``), which is never under the bound, so a connect
+        stalled by a frozen server fails as an idle stall before the backstop could end
+        the process."""
+        return float(supervisor_connect_timeout(self._settings))
 
     def _margin(self) -> float:
         return self._settings.fence_margin.total_seconds()

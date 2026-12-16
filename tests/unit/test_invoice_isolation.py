@@ -227,7 +227,7 @@ def test_the_guard_is_off_unless_a_test_asks_for_it() -> None:
 
 
 def test_the_builtin_kinds_are_unchanged_and_exclude_the_invoice_kind() -> None:
-    assert builtin.KINDS == ("diagnostic.echo", "diagnostic.wait")
+    assert builtin.KINDS == ("diagnostic.echo", "diagnostic.wait", "supplier_totals")
     assert JOB_KIND == "invoice_verification"
     assert JOB_KIND not in builtin.KINDS
 

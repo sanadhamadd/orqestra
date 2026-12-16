@@ -18,7 +18,10 @@ returns the existing job unchanged, a different one raises
 ``IdempotencyConflictError``. Submission columns are never updated, so the
 stored rows are the original request.
 
-Reads are single statements. On a connection that is not in autocommit mode,
+Reads are single statements, except ``get_job_stages`` and ``get_job_result``: each
+reads the job, its task counts, its stages and (for the result) its top task in one
+REPEATABLE READ, READ ONLY transaction of its own, so the figures are one state of the
+job. On a connection that is not in autocommit mode,
 psycopg opens an implicit transaction for them that the caller must end; until
 then ``submit_job`` refuses that connection.
 
@@ -33,16 +36,27 @@ import logging
 import uuid
 from collections import Counter
 from dataclasses import dataclass
+from datetime import datetime
 from types import MappingProxyType
 
+from psycopg.pq import TransactionStatus
 from psycopg.types.json import Jsonb
 
 from orqestra.domain.errors import OrqestraError
-from orqestra.domain.jobs import Job, JobProgress, JobSubmission, Task, derive_job_status
+from orqestra.domain.jobs import (
+    Job,
+    JobProgress,
+    JobStatus,
+    JobSubmission,
+    JsonValue,
+    Task,
+    derive_job_status,
+)
 from orqestra.domain.states import TaskState
 from orqestra.persistence._shared import (
     TASK_COLUMNS,
     Conn,
+    Cursor,
     owned_transaction,
     task_from_row,
     tuple_cursor,
@@ -81,6 +95,27 @@ INSERT INTO staged_jobs (job_id, max_result_bytes, max_combine_input_bytes) VALU
 _INSERT_JOB_STAGES = """
 INSERT INTO job_stages (job_id, stage, task_count)
 SELECT %s, s.stage, s.task_count FROM unnest(%s::smallint[], %s::integer[]) AS s (stage, task_count)
+"""
+
+# A plain job's replay sends a statement with nothing from 0007 in it, so a plain job
+# still replays on a schema from before 0007, as its insert does. A stored task's stage
+# is read through to_jsonb(t), which has no 'stage' key before 0007 and a JSON null for
+# a plain task after it: a stored job with any staged task is a different job, so a plain
+# request never replays a staged job. Task keys are unique, so the equal counts make every
+# stored task one of the requested ones.
+_FIND_PLAIN_BY_KEY = """
+SELECT j.id, j.kind, j.idempotency_key, j.created_at,
+       j.kind = %(kind)s
+       AND (SELECT count(*) FROM tasks WHERE job_id = j.id) = %(task_count)s
+       AND NOT EXISTS (
+           SELECT FROM unnest(%(task_keys)s::text[], %(payloads)s::jsonb[],
+                              %(max_attempts)s::integer[]) AS r (task_key, payload, max_attempts)
+           LEFT JOIN tasks t ON t.job_id = j.id AND t.task_key = r.task_key
+           WHERE t.id IS NULL OR t.payload <> r.payload OR t.max_attempts <> r.max_attempts
+                 OR coalesce(jsonb_typeof(to_jsonb(t) -> 'stage'), 'null') <> 'null'
+       )
+FROM jobs j
+WHERE j.idempotency_key = %(key)s
 """
 
 # The existing job for a key, and whether its stored content equals the
@@ -172,20 +207,19 @@ def submit_job(conn: Conn, submission: JobSubmission) -> SubmissionResult:
                 cur.execute(_INSERT_JOB_STAGES, (job_id, ordered, [widths[s] for s in ordered]))
             result = SubmissionResult(Job(job_id, submission.kind, key, inserted[0]), True)
         else:
-            row = cur.execute(
-                _FIND_BY_KEY,
-                {
-                    "key": key,
-                    "kind": submission.kind,
-                    "task_count": len(task_keys),
-                    "task_keys": task_keys,
-                    "payloads": payloads,
-                    "max_attempts": max_attempts,
-                    "stages": stages,
-                    "max_result_bytes": submission.max_result_bytes,
-                    "max_combine_input_bytes": submission.max_combine_input_bytes,
-                },
-            ).fetchone()
+            params: dict[str, object] = {
+                "key": key,
+                "kind": submission.kind,
+                "task_count": len(task_keys),
+                "task_keys": task_keys,
+                "payloads": payloads,
+                "max_attempts": max_attempts,
+            }
+            if widths:
+                params["stages"] = stages
+                params["max_result_bytes"] = submission.max_result_bytes
+                params["max_combine_input_bytes"] = submission.max_combine_input_bytes
+            row = cur.execute(_FIND_BY_KEY if widths else _FIND_PLAIN_BY_KEY, params).fetchone()
             # A conflict means a committed job holds the key, and jobs with
             # tasks cannot be deleted, so READ COMMITTED always sees it here.
             if row is None or key is None:  # pragma: no cover - see above
@@ -246,6 +280,110 @@ def get_job_progress(conn: Conn, job_id: uuid.UUID) -> JobProgress | None:
     for state, count in rows:
         if state is not None:
             counts[TaskState(state)] = int(count)
+    return JobProgress(job_id, derive_job_status(counts), MappingProxyType(counts))
+
+
+_SET_SNAPSHOT = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+_JOB_AND_CLOCK = f"SELECT {_JOB_COLUMNS}, statement_timestamp() FROM jobs WHERE id = %s"
+_STAGES = """
+SELECT stage, task_count, succeeded, finished, released_at
+FROM job_stages WHERE job_id = %s ORDER BY stage
+"""
+# A staged job's top stage holds a single task, so this names it (DEC-079).
+_TOP_RESULT = """
+SELECT result FROM tasks
+WHERE job_id = %s AND stage = (SELECT max(stage) FROM job_stages WHERE job_id = %s)
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class StageProgress:
+    """One stage of a staged job: its tasks, how many succeeded and finished, its release.
+
+    ``released_at`` is ``None`` while a combine stage waits for the stage below;
+    stage 0 is never released, since its tasks are queued at submission (DEC-079).
+    """
+
+    stage: int
+    task_count: int
+    succeeded: int
+    finished: int
+    released_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class JobRead:
+    """A job, its progress and its stages, read in one snapshot at ``observed_at``.
+
+    ``stages`` is empty for a plain job. ``result`` is the top task's result, read only
+    by ``get_job_result`` and only once the job has succeeded; ``None`` otherwise.
+    """
+
+    job: Job
+    observed_at: datetime
+    progress: JobProgress
+    stages: tuple[StageProgress, ...]
+    result: JsonValue | None = None
+
+    @property
+    def staged(self) -> bool:
+        return bool(self.stages)
+
+
+def get_job_stages(conn: Conn, job_id: uuid.UUID) -> JobRead | None:
+    """The job, its task counts and its stages from one snapshot, or ``None``.
+
+    Raises ``ValueError`` for a job without tasks and ``RuntimeError`` if ``conn``
+    is already inside a transaction.
+    """
+    return _read_job(conn, job_id, with_result=False)
+
+
+def get_job_result(conn: Conn, job_id: uuid.UUID) -> JobRead | None:
+    """As ``get_job_stages``, with the top task's result once a staged job has succeeded.
+
+    The result is read in the same snapshot as the status, so a job reported as
+    succeeded always comes with its answer.
+    """
+    return _read_job(conn, job_id, with_result=True)
+
+
+def _read_job(conn: Conn, job_id: uuid.UUID, *, with_result: bool) -> JobRead | None:
+    status = conn.info.transaction_status
+    if status is not TransactionStatus.IDLE:
+        msg = (
+            "a job read runs its own transaction; call it outside any open "
+            f"transaction (connection status: {status.name})"
+        )
+        raise RuntimeError(msg)
+    with conn.transaction(), tuple_cursor(conn) as cur:
+        cur.execute(_SET_SNAPSHOT)
+        row = cur.execute(_JOB_AND_CLOCK, (job_id,)).fetchone()
+        if row is None:
+            return None
+        *columns, observed_at = row
+        job = Job(*columns)
+        progress = _progress(cur, job_id)
+        stages = tuple(
+            StageProgress(int(stage), int(count), int(succeeded), int(finished), released)
+            for stage, count, succeeded, finished, released in cur.execute(
+                _STAGES, (job_id,)
+            ).fetchall()
+        )
+        result: JsonValue | None = None
+        if with_result and stages and progress.status is JobStatus.SUCCEEDED:
+            (result,) = cur.execute(_TOP_RESULT, (job_id, job_id)).fetchone() or (None,)
+    return JobRead(job, observed_at, progress, stages, result)
+
+
+def _progress(cur: Cursor, job_id: uuid.UUID) -> JobProgress:
+    counts = dict.fromkeys(TaskState, 0)
+    for state, count in cur.execute(_TASK_COUNTS, (job_id,)).fetchall():
+        if state is not None:
+            counts[TaskState(state)] = int(count)
+    if not any(counts.values()):
+        msg = f"job {job_id} has no tasks"
+        raise ValueError(msg)
     return JobProgress(job_id, derive_job_status(counts), MappingProxyType(counts))
 
 

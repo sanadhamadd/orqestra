@@ -19,7 +19,7 @@ not repeat them.
 | [`calls`](../src/orqestra/calls/) and [`providers`](../src/orqestra/providers/) | The provider-neutral call contract, call recording and route selection; an OpenRouter adapter wired only into the unpackaged benchmark worker, behind an opt-in (DEC-071) | No |
 | [`workloads/invoice`](../src/orqestra/workloads/invoice/) | Synthetic invoice verification: deterministic checks first, a provider only for an ambiguous amount, and the job summary | No |
 | [`aggregation`](../src/orqestra/aggregation/) | `summarize_invoice_job`, `report_job_usage` and the call budget check (`read_job_call_budget`, DEC-065), each from one snapshot | Read only |
-| [`cli`](../src/orqestra/cli.py) | `orqestra version`, `health`, `migrate`, `worker run`, `job submit`, `job status`, `job summary` and `job usage` | Yes, except `version` and `health` |
+| [`cli`](../src/orqestra/cli.py) | `orqestra version`, `health`, `migrate`, `worker run`, `job submit`, `job status`, `job result`, `job summary` and `job usage` | Yes, except `version` and `health` |
 | [`config`](../src/orqestra/config.py) | `Settings`: validated `ORQESTRA_*` settings with secrets redacted | No |
 | [`logging`](../src/orqestra/logging.py) | One JSON object per log line, with job, task and attempt IDs when a call supplies them | No |
 | [`benchmarks`](../benchmarks/) (not packaged) | The measurement harness: cells, ladders, claim cost, failure drills and the report tables. Its invoice worker uses the offline double, or, in a single `benchmarks.run` cell or the `d1` crash drill only, OpenRouter behind an opt-in with a hard call maximum (DEC-071); the extraction workload and the campaign that runs those commands (DEC-072) use only that path | The dedicated `orqestra_bench` database; in CI, throwaway schemas of the integration database (`tests/integration/test_bench_smoke_pg.py`) |
@@ -139,6 +139,21 @@ its inputs in one bounded statement and passes them in the payload's order; a br
 the worker as a defect. Before a staged success is first written, the supervisor measures it
 against `max_result_bytes`, and that outcome, or `ResultTooLarge`, is the one every write and
 rewrite records.
+
+A staged kind's handlers keep the combine contract (PLAN-P1 section 3.5), which the worker does not
+check: a part and a combine step return the same type, the merge is associative, and a combine step
+reads its inputs in its payload's order. The top task's result is then the job's answer whatever
+tree `fan_in` and the batch size gave. The built-in `supplier_totals` kind
+([`workloads/supplier_totals`](../src/orqestra/workloads/supplier_totals/totals.py)) is the
+reference staged job; a test checks that its tree result equals one flat fold over every item. A
+merged result can outgrow its inputs, so a too small `max_result_bytes` fails the job late, on a
+combine task (FINAL-AUDIT-P1 N1).
+
+A part that fails for good fails the job: the cascade cancels the waiting stages, and its siblings
+still finish. Released tasks keep the `created_at` of their submission, and claims take the oldest
+eligible task first, so a released stage is claimed ahead of the tasks of jobs submitted after its
+job (N3). That follows from the claim's order; no test measures it for released tasks. `orqestra job status` and `job result` read the job, its task counts, its stages and the
+top result in one `REPEATABLE READ, READ ONLY` snapshot.
 
 `succeeded`, `failed` and `cancelled` are final. A job has no stored state: its status is derived
 from its tasks (DEC-022, DEC-031).

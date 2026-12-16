@@ -199,7 +199,88 @@ result = submit_job(conn, submission)
 - **Replay.** The stage of every task and both bounds are part of the submission's
   identity: the same plan replays, and another `fan_in`, batch size or bound under the
   same idempotency key raises `IdempotencyConflictError` with nothing stored.
-- **Not runnable yet.** No worker finishes a staged task until the stage barrier lands.
+- **Integers only.** Both bounds and every task's stage must be an `int`, not a `bool`, from
+  0 to 2147483647 (PostgreSQL's `integer`). `1.5`, `True` and `2**40` raise `TypeError` or
+  `ValueError` when the `TaskSpec` or `JobSubmission` is built, before anything is written.
+- **Running it.** A worker runs a staged kind with one handler per stage (`StagedHandlers`,
+  DEC-083). The stage barrier releases each stage once the one below has succeeded, so
+  the job runs to its single top task, whose result is the job's answer. The built-in
+  `supplier_totals` kind is such a job, runnable from the command line (below).
+
+#### The combine contract
+
+A staged kind's handlers must keep these rules, which the worker does not check:
+
+- **Same type.** A part and a combine step return the same type of result, and the
+  combine step accepts it as an input.
+- **Associative.** Merging `a` with the merge of `b` and `c` equals merging the merge of
+  `a` and `b` with `c`. `fan_in` and the batch size shape the tree, so a job's answer must
+  not depend on them.
+- **Inputs in order.** A combine step gets its inputs as `(task_key, result)` pairs in its
+  payload's `inputs` order, not in the order they finished.
+
+#### When a part fails
+
+A task that fails for good (or is cancelled) cancels every `blocked` task of the stages
+above it, so the job fails, or is cancelled if no task failed. Its siblings in its own stage still run to an end, and their
+attempts are not cancelled. Nothing is retried at the job level: a failed staged job is
+submitted again under a new idempotency key.
+
+#### Claim order of released tasks
+
+A claim takes the oldest eligible task first, by its `created_at` (DEC-033). A combine
+task is created when the job is submitted and keeps that time when it is released, so a
+released stage is claimed ahead of the tasks of jobs submitted after its job (FINAL-AUDIT-P1
+N3). This follows from the claim's order (`created_at`, then `id`); no test shows it for
+released tasks, and none measures how fairly this shares workers between jobs.
+
+### A staged job from the command line
+
+`orqestra job submit` takes a staged job's plan as a JSON object instead of the array of
+tasks. It plans the tasks with `plan_staged_job`, and every task's retry limit is
+`--max-attempts`, which a staged job requires:
+
+```sh
+cat > staged.json <<'JSON'
+{
+  "items": [
+    {"supplier": "Acme", "currency": "EUR", "total": "1.50"},
+    {"supplier": "Acme", "currency": "EUR", "total": "2.25"},
+    {"supplier": "Globex", "currency": "USD", "total": "10"}
+  ],
+  "batch_size": 2,
+  "fan_in": 2,
+  "params": {},
+  "max_result_bytes": 4096,
+  "max_combine_input_bytes": 8192
+}
+JSON
+uv run orqestra job submit --kind supplier_totals --max-attempts 3 --idempotency-key totals-1 staged.json
+uv run orqestra job status JOB_ID
+# {"status": "ok", …, "job_status": "running", "task_counts": {…}, "stages": [
+#   {"stage": 0, "tasks": 2, "succeeded": 2, "finished": 2, "released": true},
+#   {"stage": 1, "tasks": 1, "succeeded": 0, "finished": 0, "released": true}]}
+uv run orqestra job result JOB_ID
+# {"status": "ok", …, "job_status": "succeeded", "stages": […], "result": {"totals": {…}}}
+```
+
+- **The form.** Exactly the six fields above. `items` is a JSON array and `params` any JSON
+  value; both go into the tasks' payloads unchanged. `batch_size`, `fan_in` and both bounds
+  are integers (not `true`, not `2.0`). A missing or unknown field, or a plan that
+  `plan_staged_job` or `JobSubmission` refuses, is reported naming the field or rule, never
+  a value, and nothing is written. The task-list form is unchanged.
+- **`job status`** prints, for a staged job, one line per stage: its task count, how many
+  succeeded, how many finished (succeeded, failed or cancelled), and whether it is
+  released (stage 0 always; a combine stage once the stage below has succeeded). The job,
+  its counts and its stages are read in one `REPEATABLE READ` snapshot (`get_job_stages`),
+  so the figures agree with each other. A plain job's status has no `stages`.
+- **`job result`** prints the top task's result as JSON, with the status, only when the
+  job has succeeded. Otherwise it exits 1, and its error line still carries the status and
+  the stages, so a caller can tell a running job from a failed one. It refuses a plain
+  job, which has no single answer. `get_job_result` reads the status and the result in
+  one snapshot, so a job reported as succeeded always comes with its result.
+- **Grants.** The application role needs `staged_jobs` and `job_stages`
+  ([docs/database-roles.md](database-roles.md)).
 
 ## Running attempts
 
@@ -592,8 +673,14 @@ the exit codes above.
 
 - **Kinds.** `--kind` is required and may be repeated. Each one must name a handler in
   the fixed, code-reviewed registry, matched exactly; nothing is imported dynamically.
-  There is no production workload yet, so the only handlers are two diagnostics for
-  development and tests:
+  The handlers are one staged workload and two diagnostics for development and tests:
+  - `supplier_totals` (staged) adds up invoice totals per supplier and currency, exactly,
+    as decimal strings, with no provider call and no database connection
+    ([`workloads/supplier_totals`](../src/orqestra/workloads/supplier_totals/totals.py)).
+    Its `max_result_bytes` must fit the final answer, the totals of every distinct
+    supplier and currency in the job: a merged result can be larger than its inputs, so
+    a bound that is too small fails the job late, as `ResultTooLarge` on a combine task
+    after every part has run (FINAL-AUDIT-P1 N1);
   - `diagnostic.echo` returns its payload unchanged;
   - `diagnostic.wait` takes exactly `{"seconds": n}`, where `n` is a finite,
     non-negative number (not a boolean) no longer than `execution_timeout`. It waits on

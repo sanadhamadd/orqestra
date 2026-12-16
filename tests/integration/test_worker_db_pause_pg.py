@@ -12,6 +12,7 @@ import logging
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import timedelta
 from typing import Any, NoReturn
 
 import psycopg
@@ -170,10 +171,21 @@ def test_a_claim_still_running_on_the_server_is_ended_and_never_commits(
     assert rows(db, "SELECT attempt_number, state FROM attempts") == [(1, "succeeded")]
 
 
+@pytest.mark.parametrize(
+    "bound",
+    [
+        SETTINGS.db_operation_timeout,
+        # A whole-second bound: before T5 its connect timeout tied with the idle abort, and
+        # a reconnect to the frozen database failed as sweep_failed, never a stall.
+        timedelta(seconds=2),
+    ],
+    ids=["shared-settings", "whole-second"],
+)
 def test_idle_stalls_up_to_the_limit_end_the_process_with_exit_4(
-    schema_url: str, db: Conn, worker_logs: pytest.LogCaptureFixture
+    schema_url: str, db: Conn, worker_logs: pytest.LogCaptureFixture, bound: timedelta
 ) -> None:
-    settings = SETTINGS.model_copy(update={"idle_stall_limit": 2})
+    # This test's own settings: test_worker_runtime.py's SETTINGS stay as they are.
+    settings = SETTINGS.model_copy(update={"idle_stall_limit": 2, "db_operation_timeout": bound})
     with PgProxy(schema_url) as proxy:
         proxy.hold_on(CLAIM)  # never resumed while the worker runs: the database stays frozen
         try:
