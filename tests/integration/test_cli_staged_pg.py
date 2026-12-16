@@ -149,6 +149,8 @@ def test_a_staged_job_runs_through_the_cli_to_the_flat_fold(
 def test_the_same_key_and_form_return_the_job_already_submitted(
     cli_env: Conn, write: Callable[[object], str], capsys: pytest.CaptureFixture[str]
 ) -> None:
+    # 5 items in batches of 3: two parts and one combine task whatever fan_in is
+    # (from 2 up), so another fan_in would replay. Another bound is another job.
     path = write(staged(5))
     first = submit(capsys, path, "--idempotency-key", "staged-1")
     assert submit(capsys, path, "--idempotency-key", "staged-1") == first
@@ -162,7 +164,7 @@ def test_the_same_key_and_form_return_the_job_already_submitted(
         "2",
         "--idempotency-key",
         "staged-1",
-        write(staged(5, fan_in=3)),
+        write(staged(5, max_result_bytes=2048)),
         code=1,
     )
     assert "idempotency key" in refused["error"]
@@ -192,7 +194,11 @@ def test_a_part_that_fails_for_good_fails_the_job_and_cancels_the_stages_above(
     assert output["error"] == f"job {job_id} has not succeeded"
     parts, *above = output["stages"]
     assert (parts["tasks"], parts["finished"], parts["succeeded"]) == (4, 4, 3)  # siblings ran
-    assert all(line["finished"] == 0 and not line["released"] for line in above)
+    # The cascade's cancellations are counted as finished in their stages (DEC-080).
+    assert above == [
+        {"stage": 1, "tasks": 2, "succeeded": 0, "finished": 2, "released": False},
+        {"stage": 2, "tasks": 1, "succeeded": 0, "finished": 1, "released": False},
+    ]
     counts = output["task_counts"]
     assert (counts["succeeded"], counts["failed"], counts["cancelled"]) == (3, 1, 3)
     assert "1e3" not in json.dumps(output)  # the refused value is never echoed
