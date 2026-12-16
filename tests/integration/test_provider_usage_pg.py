@@ -530,6 +530,8 @@ def test_provider_calls_is_the_only_reference_to_an_engine_table(checked: Conn) 
         # The engine's own staged-job tables (0007, DEC-078), not the ledger's.
         ("staged_jobs", "staged_jobs_job_fk", "jobs"),
         ("job_stages", "job_stages_job_fk", "staged_jobs"),
+        # The stored routing policy (0008), also the engine's.
+        ("job_routing_policies", "job_routing_policies_job_fk", "jobs"),
     }
 
 

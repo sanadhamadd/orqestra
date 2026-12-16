@@ -30,6 +30,12 @@ import pytest
 from psycopg import errors
 from psycopg.conninfo import make_conninfo
 
+from orqestra.calls.route_policy import (
+    RoutePolicy,
+    RoutingPolicy,
+    canonical_policy_text,
+    policy_sha256,
+)
 from tests.integration.test_worker_process import ENVIRONMENT
 
 pytestmark = pytest.mark.integration
@@ -37,6 +43,7 @@ pytestmark = pytest.mark.integration
 ROOT = Path(__file__).resolve().parents[2]
 DOC = ROOT / "docs" / "database-roles.md"
 WAIT = 60.0
+POLICY = RoutingPolicy((RoutePolicy("reader", 1),), 1, 0)
 
 
 def sql_block(name: str) -> str:
@@ -180,6 +187,28 @@ def test_the_documented_roles_run_orqestra_and_refuse_everything_else(
         refused(conn, "DELETE FROM tasks")
         refused(conn, "SELECT pg_read_file('postgresql.conf')")
         refused(conn, "COPY tasks FROM '/etc/hosts'")
+
+        # The tables added after the first release: what is granted works, and what is
+        # not is refused by the grant itself, before any trigger runs.
+        conn.execute(
+            "INSERT INTO job_routing_policies (job_id, policy, policy_sha256) "
+            "VALUES (%s, %s::jsonb, %s)",
+            (job_id, canonical_policy_text(POLICY), policy_sha256(POLICY)),
+        )
+        stored = conn.execute(
+            "SELECT policy_sha256 FROM job_routing_policies WHERE job_id = %s", (job_id,)
+        ).fetchone()
+        assert stored == (policy_sha256(POLICY),)
+        refused(conn, "UPDATE job_routing_policies SET policy_sha256 = policy_sha256")
+        refused(conn, "DELETE FROM job_routing_policies")
+        conn.execute("SELECT count(*) FROM staged_jobs")
+        conn.execute("INSERT INTO staged_jobs SELECT * FROM staged_jobs WHERE false")
+        refused(conn, "UPDATE staged_jobs SET max_result_bytes = max_result_bytes")
+        refused(conn, "DELETE FROM staged_jobs")
+        conn.execute("SELECT count(*) FROM job_stages")
+        conn.execute("INSERT INTO job_stages SELECT * FROM job_stages WHERE false")
+        conn.execute("UPDATE job_stages SET released_at = released_at WHERE false")
+        refused(conn, "DELETE FROM job_stages")
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.
