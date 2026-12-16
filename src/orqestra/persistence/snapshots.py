@@ -145,7 +145,7 @@ FROM provider_calls c
 LEFT JOIN provider_call_results r ON r.attempt_id = c.attempt_id AND r.call_seq = c.call_seq
 WHERE c.job_id = %s
 GROUP BY GROUPING SETS ((c.route_id, c.model), (c.route_id, c.model, r.reported_unit))
-ORDER BY 1 DESC, 2 COLLATE "C", 3 COLLATE "C" NULLS FIRST, 4
+ORDER BY 1 DESC, c.route_id COLLATE "C", c.model COLLATE "C" NULLS FIRST, 4
 """
 
 
