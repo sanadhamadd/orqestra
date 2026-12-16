@@ -117,6 +117,8 @@ COLD_SERVER = "server restart"
 COLD_FIRST_RUN = "first run after the fill"
 READ = "read"
 EXIT_OVER_BUDGET = 4
+# Every tracked page ends with the repository's one line (tests/unit/test_copyright_line.py).
+COPYRIGHT = "<!-- Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE. -->"
 FAILURE_KINDS = ("transient", "permanent", "unclassified")
 REVOKED_REASONS = ("lease_expired", "deadline_exceeded", "cancellation_grace_expired")
 
@@ -978,6 +980,7 @@ def render_markdown(record: Mapping[str, Any]) -> str:
                 "```",
                 "",
             ]
+    lines += ["", COPYRIGHT]
     return "\n".join(lines).rstrip() + "\n"
 
 

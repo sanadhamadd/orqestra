@@ -151,6 +151,7 @@ def test_a_well_formed_record_is_accepted_and_renders_every_figure() -> None:
     assert "whole read" in page
     assert "not the operating system's page cache" in page
     assert "Over budget:** none" in page
+    assert page.endswith(f"\n{fleet_read.COPYRIGHT}\n")
 
 
 def test_an_over_budget_statement_renders_with_its_plan() -> None:

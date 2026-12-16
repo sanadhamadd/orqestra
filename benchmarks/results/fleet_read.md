@@ -112,3 +112,5 @@ p50 723 ms and p99 1,238 ms, against 380 ms for the seven statements' warm p50s.
 3.5 to 9.6 during that size, and another test container was running. The run above was made to check this: its load
 stayed near 4, and its whole read (warm p50 285 ms) agrees with its statements (261 ms together). Both runs' JSON
 records were kept outside the repository.
+
+<!-- Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE. -->
