@@ -14,6 +14,7 @@ process: it is asserted here, through that recording ``terminate``, and in
 """
 
 import functools
+import itertools
 import threading
 import uuid
 from collections.abc import Iterator
@@ -31,7 +32,9 @@ from orqestra.calls.provider import (
     FieldKind,
     ProviderRequest,
     ProviderResponse,
+    ProviderTransientError,
     ProviderUsage,
+    TransientCode,
     make_request,
 )
 from orqestra.calls.recording import MAX_CALL_SEQ
@@ -536,9 +539,8 @@ def test_an_unrepresentable_amount_leaves_the_call_unresolved_and_the_task_succe
 
 
 # Test values only: the suite's settings with a 1 s database bound. This test is about
-# the ownership fence keeping its cadence while records are written, not about stalls;
-# a 0.5 s bound on each usage write was exceeded once on a slow CI runner, where the
-# operation guard (not the fence) expired. 2 s >= 2 x 1 s, and 2 + 1 + 1 < 6.
+# the ownership fence keeping its cadence while records are written, not about stalls.
+# 2 s >= 2 x 1 s, and 2 + 1 + 1 < 6.
 CADENCE = WorkerSettings(
     _env_file=None,
     **{**SETTINGS.model_dump(), "db_operation_timeout": timedelta(seconds=1)},
@@ -568,7 +570,15 @@ def test_heartbeats_keep_their_cadence_while_records_are_written(
         eventually(renewals, "three renewals while calls are made")
         assert made == sorted(made)
         assert made[-1] > made[0]  # calls went on between renewals
-        assert probe.expiries == []  # no guard ever expired: the fence moved on time
+        # The fence moved on time: no ownership deadline ever passed, and no renewal came
+        # later than two heartbeats after the one before it (a crowded-out one would).
+        assert [e for e in probe.expiries if e.guard is Guard.OWNERSHIP] == []
+        gaps = [later - earlier for earlier, later in itertools.pairwise(leases)]
+        assert max(gaps) < 2 * CADENCE.heartbeat_interval
+        # An operation-guard expiry is allowed here. This watchdog only records it and the
+        # worker carries on; on a loaded machine one usage write has outlived even a 1 s
+        # bound while the fence still had seconds to spare. A slow database ending a real
+        # worker is DEC-045's fail-fast, asserted by this file's stall tests, not this one.
         assert metered.stop is not None
         metered.stop.set()
         eventually(lambda: task_states(checked, [task]) == [("succeeded", 1)], "the task")
@@ -608,6 +618,93 @@ def test_a_worker_without_a_sink_writes_no_usage(schema_url: str, checked: Conn)
         runner.join(WAIT)
     assert worker.finished
     assert usage_of(checked, task).closure is None
+
+
+# --- per-route caps (P2-3) -----------------------------------------------------------
+
+ROUTE_B = "route-b"
+# Test values only: route caps under an attempt cap of 3, and more calls asked for than
+# either route allows, so every attempt meets both route caps.
+ROUTE_CAPS = {ROUTE: 2, ROUTE_B: 1}
+ASKED = {ROUTE: 3, ROUTE_B: 2}
+VERSIONS = {ROUTE: "test-a-v1", ROUTE_B: "test-b-v1"}
+
+
+class Answering:
+    """A billable provider double that answers every call; it never reaches a real provider."""
+
+    def interpret(self, request: ProviderRequest) -> ProviderResponse:
+        return ProviderResponse(value="12", usage=ProviderUsage("0.25", "tokens"))
+
+
+def route_capped_sink() -> UsageSink:
+    return UsageSink([KIND], {ROUTE: PROVIDER, ROUTE_B: PROVIDER}, prompt_version=VERSIONS)
+
+
+@dataclass
+class RouteCapped(Metered):
+    """Asks for ``ASKED`` calls per route under ``ROUTE_CAPS``; the first attempt then fails.
+
+    It calls without checking ``remaining_for`` first, so only ``ProviderCalls`` keeps
+    each route within its cap. ``refused`` counts, per generation, the calls it refused.
+    """
+
+    sink: UsageSink = field(default_factory=route_capped_sink)
+    refused: dict[int, int] = field(default_factory=dict)
+
+    def handler(self, ctx: TaskContext, payload: JsonValue) -> JsonValue:
+        calls = ProviderCalls(
+            attempt_id=ctx.attempt_id,
+            cap=3,
+            recorder=self.sink.recorder,
+            route_caps=ROUTE_CAPS,
+        )
+        provider = Answering()
+        refused = 0
+        for route_id, asked in ASKED.items():
+            request = make_request(
+                capability="interpret_amount",
+                route_id=route_id,
+                field_kind=FieldKind.TOTAL,
+                raw="12",
+                timeout=timedelta(seconds=5),
+            )
+            for _ in range(asked):
+                try:
+                    calls.call(provider, request, item_index=calls.made, estimated_cost_units=3)
+                except RuntimeError:
+                    refused += 1
+        self.refused[ctx.attempt_number] = refused
+        if ctx.attempt_number == 1:
+            raise ProviderTransientError(TransientCode.RATE_LIMITED)
+        return {route_id: calls.made_on(route_id) for route_id in ASKED}
+
+
+def test_ledger_rows_per_route_never_exceed_the_route_cap_across_a_retry(
+    schema_url: str, checked: Conn
+) -> None:
+    routed = RouteCapped(schema_url)
+    (task,) = submit(checked, KIND, {})
+    with metered_worker(schema_url, routed) as probe:
+        eventually(lambda: task_states(checked, [task]) == [("succeeded", 2)], "the retried task")
+    assert probe.terminations == []
+    found = rows(
+        checked,
+        "SELECT a.attempt_number, c.route_id, c.prompt_version, count(*) "
+        "FROM provider_calls c JOIN attempts a ON a.id = c.attempt_id "
+        "WHERE a.task_id = %s GROUP BY 1, 2, 3 ORDER BY 1, 2",
+        task.id,
+    )
+    assert found == [
+        (generation, route_id, VERSIONS[route_id], ROUTE_CAPS[route_id])
+        for generation in (1, 2)
+        for route_id in sorted(ROUTE_CAPS)
+    ]
+    for _, route_id, _, count in found:
+        assert count <= ROUTE_CAPS[route_id]
+    # Each attempt asked for 5 calls and was allowed 3: the route caps, not the handler, refused 2.
+    assert routed.refused == {1: 2, 2: 2}
+    assert len(attempt_ids(checked, task)) == 2
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

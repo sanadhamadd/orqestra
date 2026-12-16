@@ -342,8 +342,11 @@ def test_the_whole_campaign_runs_as_a_dry_run_and_writes_every_file(
     for key, cell_run in run.runs.items():
         assert cell_run.result is not None, key
         assert cell_run.figures is not None, key
-        assert cell_run.figures.status == Status.COMPLETE, key
         record = json.loads(cell_run.result.read_text(encoding="utf-8"))
+        # A cell that is not complete names the gate checks it failed (and the drill's own
+        # figures), so a failure under load says which guarantee broke, not only its status.
+        failed = [check for check in record.get("gate", []) if not check["passed"]]
+        assert cell_run.figures.status == Status.COMPLETE, (key, failed, record.get("drill"))
         if record["format"] == 1:
             validate_result(
                 {**record, "environment": {**record["environment"], "dirty_allowed": True}}

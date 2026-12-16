@@ -54,8 +54,10 @@ READS_OUTSIDE_OWNED = frozenset(
         ("lifecycle", "list_attempts"),
         ("lifecycle", "read_completion_evidence"),
         ("provider_usage", "read_attempt_usage"),
+        ("routing_policies", "read_routing_policy"),
         ("snapshots", "JobBatchSnapshot.usage_totals"),
         ("snapshots", "JobBatchSnapshot.max_attempts_total"),
+        ("snapshots", "JobBatchSnapshot.route_usage"),
         ("snapshots", "job_batch_snapshot"),
         # A combine task's inputs and a result's size (DEC-083): sizes, states and
         # results, no instants, so no lease, deadline or retry arithmetic.

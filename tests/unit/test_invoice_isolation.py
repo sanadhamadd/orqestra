@@ -32,6 +32,7 @@ ALLOWED_TOP_LEVEL = frozenset(
         "collections",
         "dataclasses",
         "datetime",
+        "decimal",
         "enum",
         "hashlib",
         "json",

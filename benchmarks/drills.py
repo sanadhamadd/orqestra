@@ -60,8 +60,11 @@ machine's memory and load, and the database's connections while it runs
 its raw directory before any worker starts, and every worker, the replacements
 of killed ones included, shares it, so the maximum covers the whole drill. The
 workers' execution timeout is raised just enough to fit the call cap at the
-chosen ``--call-timeout`` (``run.provider_worker_settings``); lease, heartbeat and
-recovery settings stay those of the double's drills. ``d1`` then also records
+chosen ``--call-timeout`` (``run.provider_worker_settings``). An OpenRouter drill's
+workers start from ``run.LIVE_WORKER_SETTINGS``, the rule every OpenRouter cell follows
+(``run.cell_worker_settings``), dry runs included: a database call of a few seconds
+on a loaded machine must not stop a worker (exit 4) and fail the drill's gate
+(``drill_worker_settings``). ``d1`` then also records
 the delay from each kill to the next attempt, the tasks that did not succeed
 (``no_lost_tasks``: none may), the calls beyond the oracle's in the attempts
 that succeeded (``no_duplicate_calls``: none may) and the calls the killed
@@ -136,6 +139,7 @@ from benchmarks.run import (
     BENCH_WORKER_SETTINGS,
     DEFAULT_EXTRACT_CALL_TIMEOUT,
     KIND_OF,
+    LIVE_WORKER_SETTINGS,
     MAX_ATTEMPTS,
     POLL,
     STARTUP_TIMEOUT,
@@ -1816,6 +1820,7 @@ def run_named(name: str, args: argparse.Namespace, url: str) -> list[tuple[dict[
                 provider=choice_of(args),
                 call_timeout=drill_call_timeout(args),
                 prices=prices,
+                worker_settings=drill_worker_settings(choice_of(args)),
             )
             written.append(
                 (record, write_result(record, args.out_dir, allow_dirty=args.allow_dirty))
@@ -1825,6 +1830,13 @@ def run_named(name: str, args: argparse.Namespace, url: str) -> list[tuple[dict[
                 with connect_verified(url) as admin:
                     drop_run_schema(admin, schema)
     return written
+
+
+def drill_worker_settings(choice: ProviderChoice) -> Mapping[str, str]:
+    """The settings a drill's workers start from: the double's ``BENCH_WORKER_SETTINGS``,
+    or for OpenRouter (live or dry run) ``LIVE_WORKER_SETTINGS``, as every OpenRouter cell
+    of ``benchmarks.run`` uses. ``run_drill`` then fits the execution timeout to the cap."""
+    return LIVE_WORKER_SETTINGS if choice.openrouter else BENCH_WORKER_SETTINGS
 
 
 def choice_of(args: argparse.Namespace) -> ProviderChoice:
@@ -1860,7 +1872,7 @@ def drill_provider_refusal(args: argparse.Namespace, environ: Mapping[str, str])
         return None
     cap = cell.batch if cell.profile is Profile.EXTRACT and cell.batch else DEFAULT_CAP
     try:
-        provider_worker_settings(BENCH_WORKER_SETTINGS, cap, drill_call_timeout(args))
+        provider_worker_settings(drill_worker_settings(choice), cap, drill_call_timeout(args))
     except (TypeError, ValueError) as exc:
         return f"--call-timeout does not fit the worker settings: {exc}"
     return None

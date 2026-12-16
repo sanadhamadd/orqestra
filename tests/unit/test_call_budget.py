@@ -14,11 +14,25 @@ from orqestra.aggregation.budget import (
     CallBudgetCheck,
     call_bound,
     check_call_budget,
+    check_policy_call_budget,
 )
-from orqestra.aggregation.usage import AttemptCapture, JobUsageReport, UsageFinality
+from orqestra.aggregation.usage import (
+    AttemptCapture,
+    JobUsageReport,
+    RouteUsageReport,
+    UsageFinality,
+)
 from orqestra.calls.recording import MAX_CALL_SEQ
+from orqestra.calls.route_policy import RoutePolicy, RoutingPolicy
 from orqestra.domain.states import AttemptState, TaskState
-from tests.unit.test_usage_report import attempt, build, closed, task
+from tests.unit.test_usage_report import (
+    attempt,
+    build,
+    build_routed,
+    call_row,
+    closed,
+    task,
+)
 
 pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("no_network")]
 
@@ -175,7 +189,82 @@ def test_reported_amounts_and_exposure_never_enter_the_check() -> None:
         "verdict",
         "unknown_reason",
         "cap_source",
+        "routes",  # per-route call counts only (P2-4), never an amount
     }
+
+
+# --- a stored routing policy (P2-4) -------------------------------------------------------------
+
+POLICY = RoutingPolicy(
+    routes=(RoutePolicy("cheap", 30, 2), RoutePolicy("dear", 30)),
+    max_calls_per_attempt=3,
+    retries_per_call=0,
+)
+
+
+def routed_report(
+    cheap: int, dear: int = 0, other: int = 0
+) -> tuple[JobUsageReport, RouteUsageReport]:
+    """A closed job whose one attempt made these calls on each route, and its routes."""
+    calls = [call_row("cheap", answered=cheap)] if cheap else []
+    calls += [call_row("dear", answered=dear)] if dear else []
+    calls += [call_row("other", answered=other)] if other else []
+    report, routes = build_routed([closed(answered=cheap + dear + other)], [task()], [], calls, [])
+    assert report.finality is UsageFinality.CLOSED
+    return report, routes
+
+
+def by_route(check: CallBudgetCheck) -> dict[str | None, tuple[int, int, BudgetVerdict]]:
+    return {r.route_id: (r.bound, r.calls, r.verdict) for r in check.routes}
+
+
+def test_a_policy_job_is_checked_against_its_stored_caps() -> None:
+    check = check_policy_call_budget(*routed_report(3, 2), max_attempts_total=2, policy=POLICY)
+    assert check.cap_source == "job"
+    assert (check.cap, check.bound, check.calls, check.verdict) == (3, 6, 5, BudgetVerdict.WITHIN)
+    assert by_route(check) == {
+        "cheap": (4, 3, BudgetVerdict.WITHIN),
+        "dear": (6, 2, BudgetVerdict.WITHIN),
+    }
+
+
+def test_h1_over_bound_is_reported_per_route_for_an_old_workers_rows() -> None:
+    """A worker without per-route caps made more cheap calls than the stored bound allows."""
+    check = check_policy_call_budget(*routed_report(5), max_attempts_total=2, policy=POLICY)
+    assert check.verdict is BudgetVerdict.WITHIN  # the job's own bound still holds
+    cheap = next(r for r in check.routes if r.route_id == "cheap")
+    assert cheap.over_bound
+    assert cheap.verdict is BudgetVerdict.EXCEEDED
+    assert [r.route_id for r in check.routes if r.over_bound] == ["cheap"]
+
+
+def test_a_route_the_policy_does_not_allow_is_over_any_bound() -> None:
+    check = check_policy_call_budget(
+        *routed_report(1, other=1), max_attempts_total=2, policy=POLICY
+    )
+    other = next(r for r in check.routes if r.route_id == "other")
+    assert (other.allowed, other.bound, other.over_bound) == (False, 0, True)
+
+
+def test_a_policy_check_needs_the_reports_own_routes() -> None:
+    report, _ = routed_report(2)
+    _, other_routes = routed_report(3)
+    with pytest.raises(ValueError, match="by_route"):
+        check_policy_call_budget(report, other_routes, max_attempts_total=1, policy=POLICY)
+
+
+def test_without_a_policy_the_check_is_todays() -> None:
+    check = check_call_budget(closed_report(2), max_attempts_total=1, cap=2)
+    assert check.cap_source == "operator"
+    assert check.routes == ()
+
+
+def test_the_wording_says_stored_never_confirmed() -> None:
+    import orqestra.aggregation.budget as budget
+
+    text = (budget.__doc__ or "") + (check_policy_call_budget.__doc__ or "")
+    assert "stored, and enforced by every worker at this version" in text
+    assert "confirmed" not in text
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.
