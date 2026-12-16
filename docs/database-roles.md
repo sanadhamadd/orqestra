@@ -68,6 +68,9 @@ GRANT SELECT, INSERT ON orqestra.jobs TO orqestra_app;
 GRANT SELECT, INSERT, UPDATE ON orqestra.tasks, orqestra.attempts TO orqestra_app;
 GRANT SELECT, INSERT ON orqestra.provider_calls, orqestra.provider_call_results,
     orqestra.attempt_usage_closures TO orqestra_app;
+GRANT SELECT, INSERT ON orqestra.staged_jobs TO orqestra_app;
+GRANT SELECT, INSERT, UPDATE ON orqestra.job_stages TO orqestra_app;
+GRANT SELECT, INSERT ON orqestra.job_routing_policies TO orqestra_app;
 ```
 <!-- END SQL: after migrate -->
 
@@ -79,9 +82,16 @@ What each grant is for:
 | `jobs` | `SELECT`, `INSERT` | `job submit`, `job status`, `job summary`, `job usage`, and a worker's claim |
 | `tasks`, `attempts` | `SELECT`, `INSERT`, `UPDATE` | claims, lease renewals, completions, recovery and cancellation; row locks need `UPDATE` |
 | `provider_calls`, `provider_call_results`, `attempt_usage_closures` | `SELECT`, `INSERT` | the provider usage ledger, whose rows never change once written |
+| `staged_jobs` | `SELECT`, `INSERT` | a staged job's limits, written once at submission and never changed |
+| `job_stages` | `SELECT`, `INSERT`, `UPDATE` | the stage barrier: each stage's counters and its release; row locks need `UPDATE` |
+| `job_routing_policies` | `SELECT`, `INSERT` | the routing policy a job was submitted with, written once by `job submit` and read by the route budget check |
 
 The application role cannot delete rows, create objects, or change, disable or drop a table, a trigger or
 a constraint.
+
+The stage barrier is switched on per transaction by the custom setting `orqestra.stage_barrier`, which any
+role may set, so it needs no grant. Never make it a role or database default (`ALTER ROLE ... SET` or
+`ALTER DATABASE ... SET`): that would open the barrier's guard for every session.
 
 ## Which address goes where
 
