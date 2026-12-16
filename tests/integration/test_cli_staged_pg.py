@@ -5,8 +5,10 @@ The operator's path end to end: ``job submit`` with a stages form plans the job 
 its top task; ``job status`` prints one line per stage; and ``job result`` prints the
 answer once the job has succeeded, which must equal a flat fold over every item. A part
 that fails for good fails the job: its siblings still finish, and the waiting stages
-are cancelled. The last test does the same as the least-privilege application role of
-docs/database-roles.md, which proves its grants on ``staged_jobs`` and ``job_stages``.
+are cancelled. A combine task whose merged result passes ``max_result_bytes`` fails the
+job late (FINAL-AUDIT-P1 N1). The last test does the same as the least-privilege
+application role of docs/database-roles.md, which proves its grants on ``staged_jobs``
+and ``job_stages``.
 """
 
 import json
@@ -27,7 +29,13 @@ from psycopg.rows import TupleRow
 from orqestra.cli import main
 from orqestra.persistence.jobs import get_job_result, get_job_stages
 from orqestra.worker import builtin
-from orqestra.workloads.supplier_totals.totals import fold, item_totals, to_result
+from orqestra.workloads.supplier_totals.totals import (
+    fold,
+    item_totals,
+    part_totals,
+    result_bytes,
+    to_result,
+)
 from tests.integration.test_database_roles_pg import (
     ROOT,
     WAIT,
@@ -38,7 +46,13 @@ from tests.integration.test_database_roles_pg import (
     sql_block,
 )
 from tests.integration.test_worker_process import ENVIRONMENT
-from tests.integration.test_worker_runtime import SETTINGS, checked, eventually, running_worker
+from tests.integration.test_worker_runtime import (
+    SETTINGS,
+    TOO_LARGE,
+    checked,
+    eventually,
+    running_worker,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -202,6 +216,61 @@ def test_a_part_that_fails_for_good_fails_the_job_and_cancels_the_stages_above(
     counts = output["task_counts"]
     assert (counts["succeeded"], counts["failed"], counts["cancelled"]) == (3, 1, 3)
     assert "1e3" not in json.dumps(output)  # the refused value is never echoed
+
+
+def test_a_combine_result_past_the_bound_fails_the_job_late(
+    cli_env: Conn,
+    schema_url: str,
+    write: Callable[[object], str],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """FINAL-AUDIT-P1 N1: both parts fit ``max_result_bytes``, and their merge does not.
+
+    Two parts of 10 distinct suppliers each share no group, so the combine task's
+    result holds all 20 groups and is larger than either part. The bound is the larger
+    part's size as PostgreSQL renders it, so the parts succeed and the combine attempt
+    fails for good with ``ResultTooLarge``, after every part has run.
+    """
+    document: dict[str, Any] = {
+        "items": [
+            {"supplier": f"Supplier {i:02d}", "currency": "EUR", "total": f"{i}.50"}
+            for i in range(20)
+        ],
+        "batch_size": 10,
+        "fan_in": 2,
+        "params": {},
+    }
+    halves = (document["items"][:10], document["items"][10:])
+    bound = max(
+        result_bytes(part_totals({"offset": 10 * n, "items": half, "params": {}}))
+        for n, half in enumerate(halves)
+    )
+    assert result_bytes(flat(document)) > bound  # the merge outgrows the bound its inputs fit
+    document |= {"max_result_bytes": bound, "max_combine_input_bytes": 2 * bound}
+    job_id = submit(capsys, write(document))
+
+    with running_worker(schema_url, builtin.handlers(SETTINGS)) as probe:
+        eventually(lambda: settled(capsys, job_id), "every task to settle")
+    assert probe.terminations == []
+
+    output = run(capsys, "job", "result", job_id, code=1)
+    assert output["job_status"] == "failed"
+    assert output["error"] == f"job {job_id} has not succeeded"
+    assert output["stages"] == [
+        {"stage": 0, "tasks": 2, "succeeded": 2, "finished": 2, "released": True},
+        {"stage": 1, "tasks": 1, "succeeded": 0, "finished": 1, "released": True},
+    ]
+    attempts = cli_env.execute(
+        "SELECT t.stage, a.attempt_number, a.state, a.failure_kind, a.error_type "
+        "FROM attempts a JOIN tasks t ON t.id = a.task_id WHERE t.job_id = %s "
+        "ORDER BY t.stage, t.task_key, a.attempt_number",
+        (uuid.UUID(job_id),),
+    ).fetchall()
+    assert attempts == [
+        (0, 1, "succeeded", None, None),
+        (0, 1, "succeeded", None, None),
+        (1, 1, "failed", "permanent", TOO_LARGE),  # one attempt: not retried
+    ]
 
 
 def test_a_plain_job_keeps_its_status_and_has_no_result(

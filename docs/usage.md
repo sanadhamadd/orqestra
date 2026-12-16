@@ -222,7 +222,7 @@ A staged kind's handlers must keep these rules, which the worker does not check:
 #### When a part fails
 
 A task that fails for good (or is cancelled) cancels every `blocked` task of the stages
-above it, so the job fails. Its siblings in its own stage still run to an end, and their
+above it, so the job fails, or is cancelled if no task failed. Its siblings in its own stage still run to an end, and their
 attempts are not cancelled. Nothing is retried at the job level: a failed staged job is
 submitted again under a new idempotency key.
 
@@ -231,8 +231,8 @@ submitted again under a new idempotency key.
 A claim takes the oldest eligible task first, by its `created_at` (DEC-033). A combine
 task is created when the job is submitted and keeps that time when it is released, so a
 released stage is claimed ahead of the tasks of jobs submitted after its job (FINAL-AUDIT-P1
-N3). A long job's upper stages do not wait behind newer work. No test measures how
-fairly this shares workers between jobs.
+N3). This follows from the claim's order (`created_at`, then `id`); no test shows it for
+released tasks, and none measures how fairly this shares workers between jobs.
 
 ### A staged job from the command line
 

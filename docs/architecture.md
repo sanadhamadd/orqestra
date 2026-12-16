@@ -152,7 +152,7 @@ combine task (FINAL-AUDIT-P1 N1).
 A part that fails for good fails the job: the cascade cancels the waiting stages, and its siblings
 still finish. Released tasks keep the `created_at` of their submission, and claims take the oldest
 eligible task first, so a released stage is claimed ahead of the tasks of jobs submitted after its
-job (N3). `orqestra job status` and `job result` read the job, its task counts, its stages and the
+job (N3). That follows from the claim's order; no test measures it for released tasks. `orqestra job status` and `job result` read the job, its task counts, its stages and the
 top result in one `REPEATABLE READ, READ ONLY` snapshot.
 
 `succeeded`, `failed` and `cancelled` are final. A job has no stored state: its status is derived
