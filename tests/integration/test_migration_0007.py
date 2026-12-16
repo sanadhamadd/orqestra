@@ -43,6 +43,7 @@ Conn = psycopg.Connection[TupleRow]
 ALL = load_migrations()
 UP_TO_0006 = list(ALL[:6])
 STAGES = ALL[6]
+UP_TO_0007 = list(ALL[:7])  # never a later migration: it has its own tests
 KIND = "staged-upgrade"
 BEFORE_0007 = historical.TASK_COLUMNS_BEFORE_0007
 
@@ -144,7 +145,7 @@ def test_upgrades_a_populated_0006_schema_keeping_rows_and_plain_work(
     historical.succeed(at_0006, historical.start(at_0006, succeeded, "w", policy=POLICY))
     before = snapshot(at_0006)
 
-    assert [m.label for m in migrate(schema_url)] == [STAGES.label]
+    assert [m.label for m in migrate(schema_url, UP_TO_0007)] == [STAGES.label]
 
     assert versions(at_0006) == [1, 2, 3, 4, 5, 6, 7]
     assert snapshot(at_0006) == before  # every task and attempt as it was
@@ -173,7 +174,7 @@ def test_fails_at_once_while_a_session_holds_tasks_and_rolls_back(
 
         def run() -> None:
             try:
-                outcome.append(migrate(schema_url))
+                outcome.append(migrate(schema_url, UP_TO_0007))
             except Exception as exc:  # returned to the test thread
                 outcome.append(exc)
 
@@ -190,7 +191,7 @@ def test_fails_at_once_while_a_session_holds_tasks_and_rolls_back(
         assert not has_stage(at_0006)  # no column
         assert snapshot(at_0006) == before
         reader.rollback()
-    assert [m.label for m in migrate(schema_url)] == [STAGES.label]  # the retry
+    assert [m.label for m in migrate(schema_url, UP_TO_0007)] == [STAGES.label]  # the retry
 
 
 def test_fails_at_once_while_a_session_writes_jobs_and_rolls_back(
@@ -207,7 +208,7 @@ def test_fails_at_once_while_a_session_writes_jobs_and_rolls_back(
 
         def run() -> None:
             try:
-                outcome.append(migrate(schema_url))
+                outcome.append(migrate(schema_url, UP_TO_0007))
             except Exception as exc:  # returned to the test thread
                 outcome.append(exc)
 
@@ -224,7 +225,7 @@ def test_fails_at_once_while_a_session_writes_jobs_and_rolls_back(
         assert not has_stage(at_0006)  # and nothing else
         assert snapshot(at_0006) == before
         writer.rollback()
-    assert [m.label for m in migrate(schema_url)] == [STAGES.label]  # the retry
+    assert [m.label for m in migrate(schema_url, UP_TO_0007)] == [STAGES.label]  # the retry
 
 
 # --- the guard, against the statements of code from before 0007 ---------------------
@@ -326,7 +327,7 @@ def test_the_upgrade_s_duration_on_a_million_tasks(schema_url: str, at_0006: Con
     )
     at_0006.execute("ANALYZE tasks")
     started = time.monotonic()
-    assert [m.label for m in migrate(schema_url)] == [STAGES.label]
+    assert [m.label for m in migrate(schema_url, UP_TO_0007)] == [STAGES.label]
     took = time.monotonic() - started
     print(f"\nmigration 0007 on 1,000,000 tasks: {took:.2f} s")  # recorded in DEC-078
 
