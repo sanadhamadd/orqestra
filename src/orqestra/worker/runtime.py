@@ -930,10 +930,9 @@ class Worker:
             if self._loads_inputs(job.kind, task.stage):
                 # A third read in this phase, beside read_task and read_job (DEC-083, F2).
                 # Only a combine task whose kind is staged here loads; the refusing
-                # handler (a plain kind here) needs no inputs.
+                # handler (a plain kind here) needs no inputs. As after read_job, _start
+                # looks for a stop before the handler starts.
                 inputs = self._load_inputs(task.job_id, task.payload, context)
-                if self._stopping_before_start(attempt, returned, context):
-                    return
         except (psycopg.Error, ConnectionUnavailable) as exc:
             # Without its payload or its inputs the handler cannot run.
             self._event(logging.ERROR, "claimed_task_not_started", type(exc).__name__, context)

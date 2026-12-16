@@ -228,6 +228,17 @@
 - When a part fails, only the blocked stages above it are cancelled; the failed part's
   siblings still run (and may make provider calls), and the job reads `running` until they
   end. A cascaded task carries `cancel_requested_at` although no caller asked (DEC-082).
+- A job kind is either staged or plain across a whole fleet (DEC-083). A worker that
+  registers it the other way runs the refusing handler: the task fails for good
+  (`StageHandlerMissing`), so the job fails and its blocked stages are cancelled.
+- A combine task's inputs are read in one statement before its handler starts, inside the
+  supervisor's `db_operation_timeout`: up to `max_combine_input_bytes` of results. A read
+  slower than that ends the worker (exit 4), and every worker that claims the task again,
+  so the job stalls at that stage. A broken input (missing, not succeeded, or over the
+  bound) is a defect: it ends each worker that claims the task (exit 7), up to
+  `max_attempts` workers, before recovery fails the task and the stages above are cancelled.
+- A staged task's success is measured before it is written, in one more bounded read; one
+  over `max_result_bytes` fails for good as `ResultTooLarge`, and its handler's work is lost.
 - A job whose started tasks were all requeued reads as `queued`; one failed task makes a
   whole job `failed` (the per-state counts give the detail).
 - Idempotency keys are global (not scoped per job kind or client) and never expire.

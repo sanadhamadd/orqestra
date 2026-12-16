@@ -12,7 +12,7 @@ import itertools
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -23,9 +23,10 @@ import pytest
 from psycopg.rows import TupleRow
 
 from orqestra.domain.errors import PermanentError, TransientError
-from orqestra.domain.jobs import JobSubmission, JsonValue, Task, TaskSpec
+from orqestra.domain.jobs import AttemptSucceeded, JobSubmission, JsonValue, Task, TaskSpec
 from orqestra.domain.leases import LeasePolicy
 from orqestra.domain.retry import retry_delay
+from orqestra.domain.stages import plan_staged_job
 from orqestra.persistence.jobs import list_tasks, submit_job
 from orqestra.persistence.lifecycle import (
     request_cancellation,
@@ -33,11 +34,17 @@ from orqestra.persistence.lifecycle import (
     start_attempt,
 )
 from orqestra.worker.fence import ExitCode, Expiry, Guard, Watchdog
-from orqestra.worker.handlers import HandlerCancelled, HandlerRegistry, TaskContext
+from orqestra.worker.handlers import (
+    HandlerCancelled,
+    HandlerRegistry,
+    Registered,
+    StagedHandlers,
+    TaskContext,
+)
 from orqestra.worker.runtime import Worker, connect_supervisor
 from orqestra.worker.settings import WorkerSettings
 from tests.integration.pg_proxy import PgProxy
-from tests.integration.test_attempt_lifecycle import RETRY, assert_invariants
+from tests.integration.test_attempt_lifecycle import POLICY, RETRY, assert_invariants, complete
 
 pytestmark = pytest.mark.integration
 
@@ -113,7 +120,7 @@ class Probe:
 @contextmanager
 def running_worker(
     url: str,
-    handlers: dict[str, Callable[[TaskContext, JsonValue], JsonValue]],
+    handlers: Mapping[str, Registered],
     settings: WorkerSettings = SETTINGS,
 ) -> Iterator[Probe]:
     expiries: list[Expiry] = []
@@ -1429,6 +1436,236 @@ def test_a_completion_that_waits_on_a_held_lock_is_retried_and_recorded_once(
     assert probe.expiries == []
     assert probe.terminations == []
     assert len(gate.runs) == 1
+
+
+# --- staged tasks: combine inputs and the result bound (DEC-083) ---------------------------
+
+TOO_LARGE = "orqestra.worker.handlers.ResultTooLarge"
+MISSING = "orqestra.worker.handlers.StageHandlerMissing"
+# A combine task's input load is the only statement that reads this column with a join.
+INPUT_READ = b"s.max_combine_input_bytes"
+
+
+def submit_staged(
+    db: Conn,
+    kind: str,
+    *,
+    items: int = 8,
+    batch_size: int = 2,
+    fan_in: int = 2,
+    max_attempts: int = 3,
+    max_result_bytes: int = 1000,
+) -> dict[int, list[Task]]:
+    """Submit a staged job of ``items`` numbers; its tasks by stage, in task_key order."""
+    plan = plan_staged_job(
+        [{"n": i} for i in range(items)],
+        batch_size=batch_size,
+        fan_in=fan_in,
+        max_attempts=max_attempts,
+        params={},
+    )
+    job = submit_job(
+        db,
+        JobSubmission(
+            kind,
+            plan,
+            idempotency_key=f"staged-{uuid.uuid4().hex}",
+            max_result_bytes=max_result_bytes,
+            max_combine_input_bytes=fan_in * max_result_bytes,
+        ),
+    ).job
+    stages: dict[int, list[Task]] = {}
+    for task in sorted(list_tasks(db, job.id), key=lambda t: t.task_key):
+        assert task.stage is not None
+        stages.setdefault(task.stage, []).append(task)
+    return stages
+
+
+def everything(stages: dict[int, list[Task]]) -> list[Task]:
+    return [task for stage in sorted(stages) for task in stages[stage]]
+
+
+def result_of(db: Conn, task: Task) -> JsonValue:
+    (row,) = rows(db, "SELECT result FROM tasks WHERE id = %s AND state = 'succeeded'", task.id)
+    result: JsonValue = row[0]
+    return result
+
+
+def summing_part(ctx: TaskContext, payload: JsonValue) -> JsonValue:
+    assert isinstance(payload, dict)
+    assert ctx.stage == 0
+    assert ctx.inputs is None
+    items = payload["items"]
+    assert isinstance(items, list)
+    total = 0
+    for item in items:
+        assert isinstance(item, dict)
+        value = item["n"]
+        assert isinstance(value, int)
+        total += value
+    return {"keys": [], "sum": total}
+
+
+def summing_combine(ctx: TaskContext, payload: JsonValue) -> JsonValue:
+    assert ctx.stage is not None
+    assert ctx.stage > 0
+    assert ctx.inputs is not None
+    total = 0
+    for _, result in ctx.inputs:
+        assert isinstance(result, dict)
+        value = result["sum"]
+        assert isinstance(value, int)
+        total += value
+    return {"keys": [key for key, _ in ctx.inputs], "sum": total}
+
+
+SUMMING = StagedHandlers(summing_part, summing_combine)
+
+
+def test_a_staged_job_runs_to_the_top_with_each_combine_s_inputs_in_order(
+    schema_url: str, checked: Conn
+) -> None:
+    stages = submit_staged(checked, "summing")  # 4 parts, then 2 combine tasks, then 1
+    assert [len(stages[stage]) for stage in sorted(stages)] == [4, 2, 1]
+    tasks = everything(stages)
+    with running_worker(schema_url, {"summing": SUMMING}) as probe:
+        eventually(
+            lambda: all(state == "succeeded" for state, _ in task_states(checked, tasks)),
+            "the whole job",
+        )
+    assert probe.terminations == []
+    for task in stages[1] + stages[2]:
+        assert isinstance(task.payload, dict)
+        result = result_of(checked, task)
+        assert isinstance(result, dict)
+        assert result["keys"] == task.payload["inputs"]  # the payload's order, not the table's
+    (top,) = stages[2]
+    assert result_of(checked, top) == {"keys": [t.task_key for t in stages[1]], "sum": 28}
+
+
+def test_an_oversized_part_fails_for_good_and_cancels_the_stages_above(
+    schema_url: str, checked: Conn, caplog: pytest.LogCaptureFixture
+) -> None:
+    def oversized(ctx: TaskContext, payload: JsonValue) -> JsonValue:
+        return {"pad": "x" * 2000}
+
+    stages = submit_staged(checked, "oversized", max_result_bytes=1000)
+    tasks = everything(stages)
+    with running_worker(
+        schema_url, {"oversized": StagedHandlers(oversized, summing_combine)}
+    ) as probe:
+        eventually(
+            lambda: (
+                all(state != "running" for state, _ in task_states(checked, tasks))
+                and all(state == "failed" for state, _ in task_states(checked, stages[0]))
+            ),
+            "every part to fail",
+        )
+    assert probe.terminations == []
+    for task in stages[0]:
+        ((_, state, kind, error_type, _, _),) = attempts_of(checked, task)
+        assert (state, kind, error_type) == ("failed", "permanent", TOO_LARGE)
+    above = stages[1] + stages[2]
+    assert [state for state, _ in task_states(checked, above)] == ["cancelled"] * len(above)
+    assert "result_too_large" in events(caplog)
+
+
+@pytest.mark.parametrize("staged", [True, False])
+def test_a_task_the_registered_handler_does_not_fit_is_refused_and_the_worker_goes_on(
+    schema_url: str, checked: Conn, staged: bool
+) -> None:
+    if staged:  # a plain handler for a staged job
+        handlers: dict[str, Registered] = {"mismatched": echo, "echo": echo}
+        refused = everything(submit_staged(checked, "mismatched", items=2, batch_size=1))[:2]
+    else:  # staged handlers for a plain job
+        handlers = {"mismatched": SUMMING, "echo": echo}
+        refused = submit(checked, "mismatched", {}, {})
+    (later,) = submit(checked, "echo", {"after": True})
+    with running_worker(schema_url, handlers) as probe:
+        eventually(lambda: task_states(checked, [later]) == [("succeeded", 1)], "the next job")
+        eventually(
+            lambda: [state for state, _ in task_states(checked, refused)] == ["failed"] * 2,
+            "the refusals",
+        )
+    assert probe.terminations == []
+    for task in refused:
+        ((_, state, kind, error_type, _, _),) = attempts_of(checked, task)
+        assert (state, kind, error_type) == ("failed", "permanent", MISSING)
+
+
+@pytest.mark.parametrize("broken", ["missing", "over_the_bound"])
+def test_a_broken_combine_input_ends_the_worker_and_recovery_counts_the_attempt(
+    schema_url: str, checked: Conn, broken: str
+) -> None:
+    # B-C3: a broken input can only come from a defect, so it is made here behind the
+    # barrier's back: the parts are completed directly, then one input is broken.
+    stages = submit_staged(checked, "summing", items=2, batch_size=1, max_attempts=1)
+    for task in stages[0]:
+        attempt = start_attempt(checked, task.id, "direct", policy=POLICY)
+        complete(checked, attempt, AttemptSucceeded({"keys": [], "sum": 1}))
+    (combine,) = stages[1]
+    if broken == "missing":
+        checked.execute(
+            "UPDATE tasks SET payload = jsonb_set(payload, '{inputs,1}', '\"nope\"') WHERE id = %s",
+            (combine.id,),
+        )
+    else:  # 2 x 1000 bytes is the bound; this input alone is over it
+        checked.execute(
+            "UPDATE tasks SET result = jsonb_build_object('sum', 1, 'pad', repeat('x', 2100)) "
+            "WHERE id = %s",
+            (stages[0][0].id,),
+        )
+    with running_worker(schema_url, {"summing": SUMMING}) as probe:
+        eventually(lambda: probe.terminations, "the worker to end")
+    assert probe.terminations == [(ExitCode.DEFECT, "combine_inputs_invalid")]
+    assert running_attempt(checked, combine) is not None  # left to recovery, never started
+    revoked = eventually(
+        lambda: revoke_next_expired(checked, retry_policy=RETRY), "recovery", timeout=WAIT
+    )
+    assert revoked is not None
+    # The attempt counts against max_attempts: with one allowed, the task fails.
+    assert task_states(checked, [combine]) == [("failed", 1)]
+    ((_, state, _, _, _, reason),) = attempts_of(checked, combine)
+    assert state == "revoked"
+    assert reason is not None
+
+
+def test_r8_a_stalled_input_load_is_ended_by_the_operation_guard(
+    schema_url: str, checked: Conn
+) -> None:
+    stages = submit_staged(checked, "summing", items=2, batch_size=1)
+    with PgProxy(schema_url) as proxy:
+        proxy.hold_on(INPUT_READ)
+        with running_worker(proxy.url(schema_url), {"summing": SUMMING}) as probe:
+            try:
+                assert proxy.held.wait(WAIT)
+                (expiry,) = eventually(lambda: probe.expiries, "the operation guard")
+                assert expiry.guard is Guard.OPERATION
+                assert expiry.context["operation"] == "read_inputs"
+            finally:
+                proxy.resume()
+    assert [state for state, _ in task_states(checked, stages[0])] == ["succeeded"] * 2
+
+
+def test_r8_a_failed_input_load_holds_the_attempt_and_the_job_still_finishes(
+    schema_url: str, checked: Conn, caplog: pytest.LogCaptureFixture
+) -> None:
+    stages = submit_staged(checked, "summing", items=2, batch_size=1)
+    tasks = everything(stages)
+    (combine,) = stages[1]
+    with PgProxy(schema_url) as proxy:
+        proxy.cut_on(INPUT_READ)  # the first load loses its connection
+        with running_worker(proxy.url(schema_url), {"summing": SUMMING}) as probe:
+            eventually(
+                lambda: all(state == "succeeded" for state, _ in task_states(checked, tasks)),
+                "the job, once recovery requeued the held attempt",
+            )
+    assert proxy.cut.is_set()
+    assert probe.terminations == []
+    first, second = attempts_of(checked, combine)
+    assert first[1] == "revoked"  # held unstarted until its lease ended
+    assert second[1] == "succeeded"
+    assert result_of(checked, combine) == {"keys": [t.task_key for t in stages[0]], "sum": 1}
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

@@ -28,9 +28,10 @@ from psycopg import errors
 
 from orqestra.domain.jobs import AttemptSucceeded, JsonValue
 from orqestra.persistence.lifecycle import CompletionEvidence
+from orqestra.persistence.stages import CombineInputRow
 from orqestra.worker import runtime, shutdown
 from orqestra.worker.fence import ExitCode, Expiry, Guard, Watchdog
-from orqestra.worker.handlers import HandlerRegistry
+from orqestra.worker.handlers import HandlerRegistry, StagedHandlers
 from orqestra.worker.runtime import UncontrolledExitError, Worker
 from orqestra.worker.shutdown import run_until_signalled, stop_on_signal
 from tests.unit.test_worker_runtime import (
@@ -336,6 +337,32 @@ def test_a_stop_while_the_claimed_task_is_read_leaves_it_unstarted(
         return Job
 
     h.monkeypatch.setattr(runtime, "get_job", read_job_then_stop)
+    h.worker.run()
+    assert h.contexts == []
+    assert "stopped_with_unstarted_claim" in events(caplog)
+
+
+def test_a_stop_while_a_combine_task_s_inputs_are_read_leaves_it_unstarted(
+    h: Harness, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    claims(h, attempt)
+
+    class Combine(Task):
+        stage = 1
+
+    Combine.payload = {"inputs": ["a"]}
+
+    h.monkeypatch.setattr(runtime, "get_task", lambda *a, **k: Combine)
+    h.worker._registry = HandlerRegistry(
+        {"k": StagedHandlers(raising(AssertionError("part")), raising(AssertionError("combine")))}
+    )
+
+    def read_inputs_then_stop(*args: Any, **kwargs: Any) -> Any:
+        h.worker.request_stop()
+        return (CombineInputRow(100, "a", "succeeded", 1, 1),)
+
+    h.monkeypatch.setattr(runtime, "read_combine_inputs", read_inputs_then_stop)
     h.worker.run()
     assert h.contexts == []
     assert "stopped_with_unstarted_claim" in events(caplog)
