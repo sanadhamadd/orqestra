@@ -221,6 +221,34 @@ def test_settling_while_draining_disarms_the_drain_guard_at_once(h: Harness) -> 
     assert h.worker._timing().drain_due is None
 
 
+def test_a_staged_success_completed_while_draining_is_measured_written_and_stops(
+    h: Harness,
+) -> None:
+    # B-C2: the measure and the write both fit in shutdown_timeout, so the drain records the
+    # outcome as fixed by the measure, settles and stops cleanly.
+    measured: list[Any] = []
+
+    def measure(conn: Any, job_id: uuid.UUID, result: Any) -> Any:
+        measured.append(result)
+        assert h.worker._stopping_at is not None  # measured after the latch
+        return (5, 100)
+
+    h.monkeypatch.setattr(runtime, "measure_result", measure)
+    complete = completed(h)
+    h.monkeypatch.setattr(runtime, "complete_attempt", complete)
+    running = h.start()
+    running.stage, running.job_id = 0, Task.job_id
+    h.worker.request_stop()
+    h.worker._observe_stop()
+    h.finish_handler(running)
+    h.worker._complete(running)
+    assert measured == [{"ok": True}]
+    assert complete.calls == [AttemptSucceeded({"ok": True})]  # type: ignore[attr-defined]
+    assert h.watchdog.deadline(Guard.DRAIN) is None
+    h.worker.run()  # nothing left to drain: it stops without claiming
+    assert h.worker.finished
+
+
 def test_a_drain_deadline_that_passes_abandons_the_task(h: Harness) -> None:
     with_settings(h, shutdown_timeout=timedelta(seconds=10))
     h.start()
