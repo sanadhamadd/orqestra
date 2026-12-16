@@ -577,11 +577,10 @@ def test_the_totals_and_attempts_test_fails_when_the_isolation_level_is_weakened
 ) -> None:
     monkeypatch.setattr(snapshots, "_SET_TRANSACTION", SET_READ_COMMITTED)
 
-    _, inside = report_with_a_result_between_totals_and_attempts(db, other, monkeypatch)
-
-    # The totals predate the commit and the attempts follow it, so they disagree.
-    assert inside.reported_totals["credits"].calls == 1
-    assert (inside.answered, inside.unresolved, inside.late_results) == (2, 0, 1)
+    # The totals and the routes predate the commit and the attempts follow it, so they
+    # disagree: the report refuses them as a defect rather than return mixed figures.
+    with pytest.raises(ValueError, match="by_route does not add up to the job's totals"):
+        report_with_a_result_between_totals_and_attempts(db, other, monkeypatch)
 
 
 def report_with_a_completion_between_attempts_and_tasks(

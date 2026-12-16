@@ -46,7 +46,7 @@ import uuid
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, Inexact, localcontext
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Protocol
@@ -227,6 +227,11 @@ def fold_route_usage(
     return MappingProxyType(folded)
 
 
+# Digits for summing ledger amounts exactly: an amount is below 10**20 with at most 18
+# places, so this covers any sum of fewer than 10**900 of them.
+_EXACT_SUM_PRECISION = 1000
+
+
 def route_sum_mismatches(
     by_route: Mapping[RouteKey, RouteUsage],
     *,
@@ -248,10 +253,16 @@ def route_sum_mismatches(
         if sum(getattr(route, name) for route in routes) != total:
             found.append(name)
     summed: dict[str, tuple[Decimal, int]] = {}
-    for route in routes:
-        for unit, unit_total in route.reported_totals.items():
-            amount, count = summed.get(unit, (Decimal(0), 0))
-            summed[unit] = (amount + unit_total.amount, count + unit_total.calls)
+    # The ledger's amounts carry up to 38 significant digits, so the default 28-digit
+    # context would round their sums. This context is wide enough for any sum of
+    # them, and a sum that would still need rounding raises instead.
+    with localcontext() as exact:
+        exact.prec = _EXACT_SUM_PRECISION
+        exact.traps[Inexact] = True
+        for route in routes:
+            for unit, unit_total in route.reported_totals.items():
+                amount, count = summed.get(unit, (Decimal(0), 0))
+                summed[unit] = (amount + unit_total.amount, count + unit_total.calls)
     expected = {unit: (t.amount, t.calls) for unit, t in reported_totals.items()}
     if summed != expected:
         found.append("reported_totals")

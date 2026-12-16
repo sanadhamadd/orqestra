@@ -27,6 +27,8 @@ from orqestra.aggregation.usage import (
     UsageReportBuilder,
     attempt_capture,
     closure_contradicted,
+    fold_route_usage,
+    route_sum_mismatches,
 )
 from orqestra.domain.jobs import Job, JobStatus, JsonValue
 from orqestra.domain.states import TERMINAL_ATTEMPT_STATES, AttemptState, TaskState
@@ -799,6 +801,21 @@ def test_a_call_missing_both_counts_is_counted_once() -> None:
     assert row.answered_without_tokens == 1
     row = call_row("cheap", answered=4, missing=(1, 1), without_tokens=2)
     assert row.answered_without_tokens == 2
+
+
+def test_route_amounts_are_summed_exactly_beyond_28_digits() -> None:
+    big = Decimal("99999999999999999999.999999999999999999")  # the ledger's largest amount
+    twice = Decimal("199999999999999999999.999999999999999998")  # 39 significant digits
+    assert Context().add(big, big) != twice  # the default context would round
+    by_route = fold_route_usage(
+        [call_row("cheap", answered=1), call_row("dear", answered=1)],
+        [unit_row("cheap", "big", 1, str(big)), unit_row("dear", "big", 1, str(big))],
+    )
+    totals = {"big": UnitTotal(twice, 2)}
+    found = route_sum_mismatches(
+        by_route, calls=2, answered=2, failed=0, unresolved=0, reported_totals=totals
+    )
+    assert found == ()
 
 
 def test_routes_that_do_not_add_up_are_refused() -> None:
