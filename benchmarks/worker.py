@@ -78,13 +78,15 @@ from orqestra.calls.recording import ProviderCallRecorder
 from orqestra.calls.routing import RouteOption
 from orqestra.domain.jobs import JsonValue
 from orqestra.logging import configure_logging
-from orqestra.worker.handlers import Handler, HandlerRegistry, TaskContext
+from orqestra.worker.builtin import SUPPLIER_TOTALS_HANDLERS
+from orqestra.worker.handlers import Handler, HandlerRegistry, StagedHandlers, TaskContext
 from orqestra.worker.runtime import Worker, connect_supervisor
 from orqestra.worker.settings import WorkerSettings
 from orqestra.worker.shutdown import run_until_signalled
 from orqestra.worker.usage import UsageSink, check_provider_call_budget, usage_handoff_bound
 from orqestra.workloads.invoice.handler import JOB_KIND, invoice_verification_handler
 from orqestra.workloads.invoice.verify import REQUIRED_CAPABILITY
+from orqestra.workloads.supplier_totals.totals import JOB_KIND as SUPPLIER_TOTALS_KIND
 
 DATABASE_URL_ENV = "ORQESTRA_DATABASE_URL"
 ROUTE = "route-a"
@@ -100,6 +102,7 @@ logger = logging.getLogger("benchmarks.worker")
 class WorkloadName(StrEnum):
     MIX = "mix"
     EXTRACT = "extract"
+    SUPPLIER_TOTALS = "supplier_totals"  # the built-in staged kind, for drill d5
 
 
 _DURATION = TypeAdapter(timedelta)
@@ -154,7 +157,8 @@ def _parser() -> argparse.ArgumentParser:
         type=WorkloadName,
         choices=list(WorkloadName),
         default=WorkloadName.MIX,
-        help="mix: invoice verification (default); extract: the model reads every document",
+        help="mix: invoice verification (default); extract: the model reads every document; "
+        "supplier_totals: the built-in staged kind, no provider (drill d5)",
     )
     parser.add_argument("--documents", type=int, help="extract dry run: the cell's document count")
     parser.add_argument("--seed", type=int, help="extract dry run: the cell's document seed")
@@ -173,7 +177,8 @@ def _parser() -> argparse.ArgumentParser:
         type=float,
         default=0.0,
         help="mix: seconds each invoice waits before it is verified, for the dashboard's slow "
-        f"motion (0 to {INVOICE_DELAY_MAX:g}; default 0, no wait)",
+        "motion; supplier_totals: seconds per item of a part and per input of a combine step "
+        f"(0 to {INVOICE_DELAY_MAX:g}; default 0, no wait)",
     )
     return parser
 
@@ -206,9 +211,11 @@ def workload_refusal(
     workload: WorkloadName, choice: ProviderChoice, documents: int | None, seed: int | None
 ) -> str | None:
     """Why the workload flags may not run, or ``None``."""
-    if workload is WorkloadName.MIX:
+    if workload is not WorkloadName.EXTRACT:
         if documents is not None or seed is not None:
             return "--documents and --seed apply only to --workload extract"
+        if workload is WorkloadName.SUPPLIER_TOTALS and choice.openrouter:
+            return "--workload supplier_totals makes no provider call: it runs on the double only"
         return None
     if not choice.openrouter:
         return "--workload extract needs --provider openrouter: the double reads amounts only"
@@ -243,8 +250,8 @@ def invoice_delay_refusal(workload: WorkloadName, delay: float) -> str | None:
     """Why ``--invoice-delay`` may not run, or ``None``."""
     if not math.isfinite(delay) or not 0 <= delay <= INVOICE_DELAY_MAX:
         return f"--invoice-delay must be between 0 and {INVOICE_DELAY_MAX:g} seconds"
-    if delay > 0 and workload is not WorkloadName.MIX:
-        return "--invoice-delay applies only to --workload mix"
+    if delay > 0 and workload is WorkloadName.EXTRACT:
+        return "--invoice-delay applies only to --workload mix or supplier_totals"
     return None
 
 
@@ -275,16 +282,43 @@ def slowed(handler: Handler, delay: float, stopping: StopFlag) -> Handler:
     """
 
     def run(context: TaskContext, payload: JsonValue) -> JsonValue:
-        items = payload.get("items") if isinstance(payload, dict) else None
-        if isinstance(items, list):
-            deadline = time.monotonic() + delay * len(items)
-            while not stopping.requested:
-                left = deadline - time.monotonic()
-                if left <= 0 or context.cancellation.wait(min(DELAY_STEP, left)):
-                    break
+        _slow_motion(context, payload, "items", delay, stopping)
         return handler(context, payload)
 
     return run
+
+
+def _slow_motion(
+    context: TaskContext, payload: JsonValue, field: str, delay: float, stopping: StopFlag
+) -> None:
+    """``slowed``'s wait: ``delay`` seconds per element of ``payload[field]``, if a list."""
+    elements = payload.get(field) if isinstance(payload, dict) else None
+    if isinstance(elements, list):
+        deadline = time.monotonic() + delay * len(elements)
+        while not stopping.requested:
+            left = deadline - time.monotonic()
+            if left <= 0 or context.cancellation.wait(min(DELAY_STEP, left)):
+                break
+
+
+def _staged_slowed_by(handler: Handler, field: str, delay: float, stopping: StopFlag) -> Handler:
+    def run(context: TaskContext, payload: JsonValue) -> JsonValue:
+        _slow_motion(context, payload, field, delay, stopping)
+        return handler(context, payload)
+
+    return run
+
+
+def staged_slowed(handlers: StagedHandlers, delay: float, stopping: StopFlag) -> StagedHandlers:
+    """``handlers`` with ``slowed``'s wait: per item of a part, per input of a combine step.
+
+    Drill d5 kills workers during a part and during a combine step; without the wait the
+    pure supplier totals finish both in microseconds and no kill finds a running attempt.
+    """
+    return StagedHandlers(
+        part=_staged_slowed_by(handlers.part, "items", delay, stopping),
+        combine=_staged_slowed_by(handlers.combine, "inputs", delay, stopping),
+    )
 
 
 class _SlowMotionWorker(Worker):
@@ -341,9 +375,14 @@ def build_worker(
     ``invoice_delay`` above 0 (the mix only), the handler is ``slowed`` and the worker can
     end that wait on a stop; at 0, the default, both are exactly as without the option.
     """
-    if invoice_delay and workload is not WorkloadName.MIX:
-        msg = "only the mix workload is slowed"
+    if invoice_delay and workload is WorkloadName.EXTRACT:
+        msg = "only the mix workload and the supplier_totals workload are slowed"
         raise ValueError(msg)
+    if workload is WorkloadName.SUPPLIER_TOTALS:
+        if choice.openrouter or pace is not None:
+            msg = "the supplier_totals workload makes no provider call and is not paced"
+            raise ValueError(msg)
+        return _staged_worker(url, settings, invoice_delay)
     if workload is WorkloadName.EXTRACT:
         return _extract_worker(
             url,
@@ -405,6 +444,26 @@ def build_worker(
         settings=settings,
         connect=connect,
         usage=sink,
+    )
+
+
+def _staged_worker(url: str, settings: WorkerSettings, delay: float) -> Worker:
+    """A worker for the built-in ``supplier_totals`` kind only: no provider, no usage sink."""
+    connect = functools.partial(connect_supervisor, url, settings)
+    if delay <= 0:
+        return Worker(
+            registry=HandlerRegistry({SUPPLIER_TOTALS_KIND: SUPPLIER_TOTALS_HANDLERS}),
+            settings=settings,
+            connect=connect,
+        )
+    stopping = StopFlag()
+    return _SlowMotionWorker(
+        stopping=stopping,
+        registry=HandlerRegistry(
+            {SUPPLIER_TOTALS_KIND: staged_slowed(SUPPLIER_TOTALS_HANDLERS, delay, stopping)}
+        ),
+        settings=settings,
+        connect=connect,
     )
 
 

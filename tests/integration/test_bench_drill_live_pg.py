@@ -16,7 +16,7 @@ import json
 import subprocess
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +25,10 @@ import pytest
 from psycopg.rows import TupleRow
 
 from benchmarks import extract
+from benchmarks.documents import generate_documents
 from benchmarks.drills import (
+    D5_COMBINE,
+    D5_PARTS,
     Drill,
     KillDrill,
     Poll,
@@ -33,7 +36,9 @@ from benchmarks.drills import (
     expected_calls_by_item,
     extract_workload,
     freeze_victims,
+    run_d5,
     run_drill,
+    staged_workload,
     standard_workload,
 )
 from benchmarks.generate import generate_invoices
@@ -48,6 +53,7 @@ from benchmarks.result import Status, write_result
 from benchmarks.run import Cell, Profile, bench_settings, worker_command
 from benchmarks.sysload import METRICS
 from benchmarks.worker import DEFAULT_CAP
+from orqestra.persistence.migrate import migrate
 from tests.integration.test_bench_smoke_pg import DRILL_SETTINGS
 
 pytestmark = pytest.mark.integration
@@ -364,6 +370,61 @@ def test_a_freeze_on_a_busy_database_continues_a_worker_inside_its_bound(
     assert "Timeout:PgSleep" in freeze["waits"]
     assert [check for check in record["gate"] if not check["passed"]] == []
     assert record["status"] == Status.COMPLETE
+
+
+# d5 at a small size: 240 items in parts of 10 and fan_in 4 make 24 parts and 6 + 2 + 1
+# combine tasks. The killed run's workers wait 0.1 s per item and per input (a part about
+# a second, a combine step 0.4 s), so both kill points find a running attempt.
+D5_CELL = Cell(Profile.STAGED, size=240, batch=10, workers=2)
+D5_SLOW = 0.1
+
+
+def test_d5_kills_a_part_and_a_combine_step_and_the_answer_is_unchanged(
+    db: psycopg.Connection[TupleRow],
+    schema_url: str,
+    schema_factory: Callable[[], str],
+    tmp_path: Path,
+) -> None:
+    baseline_url = schema_factory()
+    migrate(baseline_url)
+    workload = staged_workload(generate_documents(D5_CELL.size, D5_CELL.seed), 10)
+    uninterrupted, killed = run_d5(
+        baseline_url,
+        schema_url,
+        D5_CELL,
+        workload,
+        seed=7,
+        delay=D5_SLOW,
+        worker_settings=DRILL_SETTINGS,
+        raw_dir=tmp_path / "raw",
+        stop_after=STOP,
+    )
+
+    for record in (uninterrupted, killed):
+        assert [check for check in record["gate"] if not check["passed"]] == []
+        assert record["status"] == Status.COMPLETE
+        assert record["drill"]["name"] == "d5"
+        assert record["timing"]["tasks"] == 33
+        write_result(record, tmp_path / "results", allow_dirty=True)  # validates the record
+    assert uninterrupted["drill"]["measured"]["uninterrupted"] is True
+    assert uninterrupted["drill"]["injections"] == []
+    checks = {check["name"]: check for check in killed["gate"]}
+    assert checks["answer"]["passed"] is True
+    assert checks["stages_released"]["passed"] is True
+    assert checks["no_lost_tasks"]["detail"] == {"lost_tasks": 0}
+    assert killed["drill"]["injected"] is True
+    measured = killed["drill"]["measured"]
+    assert measured["seed"] == 7
+    assert [victim["point"] for victim in measured["victims"]] == [D5_PARTS, D5_COMBINE]
+    stages = [victim["stage"] for victim in measured["victims"]]
+    assert stages[0] == 0
+    assert stages[1] >= 1
+    assert measured["answer_bytes"] == uninterrupted["drill"]["measured"]["answer_bytes"]
+    rows = db.execute(
+        "SELECT a.state, a.revoked_reason FROM attempts a WHERE a.id = ANY(%s::uuid[])",
+        ([victim["attempt_id"] for victim in measured["victims"]],),
+    ).fetchall()
+    assert sorted(rows) == [("revoked", "lease_expired")] * 2
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.
