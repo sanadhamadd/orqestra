@@ -568,7 +568,9 @@ def test_r6_a_release_holding_a_blocked_task_against_its_cancel(
     release = row_gate("job_stages", f"NEW.job_id = '{job}' AND NEW.stage = 1")
     completer, canceller = worker(), worker()
     finish = in_thread(lambda: complete(completer, last, SUCCESS))
-    wait_for_lock(db, completer, "advisory")  # holds both stage 1 tasks, releasing them
+    wait_for_lock(
+        db, completer, "advisory"
+    )  # holds both stage 1 tasks (FOR UPDATE), paused in the release
     cancel = in_thread(lambda: request_cancellation(canceller, k.id, grace=GRACE))
     wait_for_lock(db, canceller, "transactionid")  # waits for k
     release()
@@ -639,15 +641,15 @@ def free_cancel_against_release(db: Conn, schema_url: str, runs: int) -> None:
         run_stage(db, stages[0][:-1])
         last = start_attempt(db, stages[0][-1].id, "w", policy=POLICY)
         k = stages[1][1]
-        no_deadlock(
-            race(
-                schema_url,
-                [
-                    partial(complete, attempt=last, outcome=SUCCESS),
-                    partial(request_cancellation, task_id=k.id, grace=GRACE),
-                ],
-            )
+        results = race(
+            schema_url,
+            [
+                partial(complete, attempt=last, outcome=SUCCESS),
+                partial(request_cancellation, task_id=k.id, grace=GRACE),
+            ],
         )
+        no_deadlock(results)
+        assert results[1].outcome is CancellationOutcome.CANCELLED
         seen[serial_outcome(db, stages)] += 1
     print(f"free_cancel_against_release: {dict(seen)}")  # information only, no minimum
 
