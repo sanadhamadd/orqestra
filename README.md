@@ -91,8 +91,9 @@ summarises the measured throughput; every table, the latency and the measured li
   bounded retries with a stored, jittered delay, and cooperative cancellation with grace periods.
 - A single-slot worker runtime: claims, a handler thread, heartbeats, recovery sweeps, a watchdog that ends the process
   when a database call stalls or ownership cannot be confirmed, and graceful shutdown on SIGTERM or SIGINT.
-- A CLI: `orqestra version`, `health`, `migrate`, `worker run` (built-in diagnostic handlers), `job submit`,
-  `job status`, `job summary` and `job usage`.
+- A CLI: `orqestra version`, `health`, `migrate`, `worker run` (built-in diagnostic handlers and the staged
+  `supplier_totals` workload), `job submit` (a task list or a staged job's plan), `job status` (per stage for a
+  staged job), `job result`, `job summary` and `job usage`.
 - A synthetic invoice workload: verification rules, a batch handler, a job summary, an append-only provider usage
   ledger with a durable worker usage sink, and a usage report that cross-checks the summary.
 - An OpenRouter adapter, wired only into the benchmark worker behind an opt-in (DEC-071).

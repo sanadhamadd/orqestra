@@ -50,6 +50,7 @@ READS_OUTSIDE_OWNED = frozenset(
         ("jobs", "get_task"),
         ("jobs", "list_tasks"),
         ("jobs", "get_job_progress"),
+        ("jobs", "_read_job"),
         ("lifecycle", "get_attempt"),
         ("lifecycle", "list_attempts"),
         ("lifecycle", "read_completion_evidence"),

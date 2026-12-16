@@ -1,4 +1,7 @@
-"""The built-in diagnostic handlers (DEC-051), through the real outcome boundary."""
+"""The built-in handlers (DEC-051), through the real outcome boundary.
+
+The two diagnostics, and the staged ``supplier_totals`` workload's part and combine steps.
+"""
 
 import math
 import threading
@@ -12,7 +15,13 @@ import pytest
 from orqestra.domain.jobs import AttemptCancelled, AttemptFailed, AttemptSucceeded, JsonValue
 from orqestra.domain.policy import FailureKind
 from orqestra.worker import builtin
-from orqestra.worker.handlers import CancellationSignal, HandlerRegistry, TaskContext, run_handler
+from orqestra.worker.handlers import (
+    CancellationSignal,
+    HandlerRegistry,
+    StagedHandlers,
+    TaskContext,
+    run_handler,
+)
 from tests.unit.test_worker_runtime import SETTINGS
 
 pytestmark = pytest.mark.unit
@@ -124,13 +133,69 @@ def test_wait_ends_early_and_cancelled_once_told() -> None:
 
 def test_the_built_in_handlers_form_a_valid_registry_bounded_by_the_settings() -> None:
     handlers = builtin.handlers(SETTINGS)
-    assert tuple(handlers) == builtin.KINDS == ("diagnostic.echo", "diagnostic.wait")
+    assert tuple(handlers) == builtin.KINDS
+    assert builtin.KINDS == ("diagnostic.echo", "diagnostic.wait", "supplier_totals")
     assert HandlerRegistry(handlers).kinds == builtin.KINDS
     too_long: JsonValue = {"seconds": SETTINGS.execution_timeout.total_seconds() + 1}
-    outcome = run_handler(handlers[builtin.WAIT], context(), too_long)
+    wait = handlers[builtin.WAIT]
+    assert not isinstance(wait, StagedHandlers)
+    outcome = run_handler(wait, context(), too_long)
     assert isinstance(outcome, AttemptFailed)
     assert outcome.kind is FailureKind.PERMANENT
-    assert all(kind.startswith(builtin.DIAGNOSTIC_PREFIX) for kind in builtin.KINDS)
+    diagnostic = [kind for kind in builtin.KINDS if kind.startswith(builtin.DIAGNOSTIC_PREFIX)]
+    assert diagnostic == [builtin.ECHO, builtin.WAIT]
+    # The staged workload is not a diagnostic, so a production worker may run it.
+    assert not builtin.SUPPLIER_TOTALS.startswith(builtin.DIAGNOSTIC_PREFIX)
+    assert isinstance(handlers[builtin.SUPPLIER_TOTALS], StagedHandlers)
+
+
+def staged_context(stage: int, inputs: tuple[tuple[str, JsonValue], ...] | None) -> TaskContext:
+    return TaskContext(
+        uuid.UUID(int=1),
+        uuid.UUID(int=2),
+        1,
+        builtin.SUPPLIER_TOTALS,
+        CancellationSignal(threading.Event()),
+        stage=stage,
+        inputs=inputs,
+    )
+
+
+def test_supplier_totals_runs_its_parts_and_combines_the_loaded_inputs() -> None:
+    staged = builtin.SUPPLIER_TOTALS_HANDLERS
+    first: JsonValue = {
+        "offset": 0,
+        "items": [{"supplier": "Acme", "currency": "EUR", "total": "1.50"}],
+        "params": {},
+    }
+    second: JsonValue = {
+        "offset": 1,
+        "items": [{"supplier": "Acme", "currency": "EUR", "total": "2.25"}],
+        "params": {},
+    }
+    left = run_handler(staged.part, staged_context(0, None), first)
+    right = run_handler(staged.part, staged_context(0, None), second)
+    assert isinstance(left, AttemptSucceeded)
+    assert isinstance(right, AttemptSucceeded)
+    inputs = (("batch-0", left.result), ("batch-1", right.result))
+    combined = run_handler(
+        staged.combine,
+        staged_context(1, inputs),
+        {"inputs": ["batch-0", "batch-1"], "params": {}},
+    )
+    assert combined == AttemptSucceeded(
+        {"totals": {"Acme": {"EUR": {"invoices": 2, "total": "3.75"}}}}
+    )
+
+
+def test_supplier_totals_refuses_a_combine_step_without_its_inputs() -> None:
+    outcome = run_handler(
+        builtin.SUPPLIER_TOTALS_HANDLERS.combine,
+        staged_context(1, None),
+        {"inputs": ["batch-0"], "params": {}},
+    )
+    assert isinstance(outcome, AttemptFailed)
+    assert outcome.kind is FailureKind.PERMANENT
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.
