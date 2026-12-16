@@ -40,6 +40,7 @@ from orqestra.aggregation.usage import (
     UsageAnomalyCode,
     UsageFinality,
     UsageReportBuilder,
+    report_job_route_usage,
     report_job_usage,
 )
 from orqestra.domain.jobs import Attempt, AttemptOutcome, AttemptSucceeded, JobStatus, Task
@@ -576,11 +577,10 @@ def test_the_totals_and_attempts_test_fails_when_the_isolation_level_is_weakened
 ) -> None:
     monkeypatch.setattr(snapshots, "_SET_TRANSACTION", SET_READ_COMMITTED)
 
-    _, inside = report_with_a_result_between_totals_and_attempts(db, other, monkeypatch)
-
-    # The totals predate the commit and the attempts follow it, so they disagree.
-    assert inside.reported_totals["credits"].calls == 1
-    assert (inside.answered, inside.unresolved, inside.late_results) == (2, 0, 1)
+    # The totals and the routes predate the commit and the attempts follow it, so they
+    # disagree: the report refuses them as a defect rather than return mixed figures.
+    with pytest.raises(ValueError, match="by_route does not add up to the job's totals"):
+        report_with_a_result_between_totals_and_attempts(db, other, monkeypatch)
 
 
 def report_with_a_completion_between_attempts_and_tasks(
@@ -1260,6 +1260,79 @@ def test_observe_a_usage_report_at_fifty_thousand_invoices(
     assert (report.assisted_checked_tasks, report.assisted_unchecked_tasks) == (tasks, 0)
     assert raised(report) == {}
     assert_conserved(report)
+
+
+# --- usage by route (P2-4) ------------------------------------------------------------
+
+
+def routed_answer(
+    db: Conn, attempt_id: uuid.UUID, seq: int, route: str, model: str, **answer: Any
+) -> None:
+    record_call_intent(db, an_intent(attempt_id, seq, route_id=route, model=model))
+    record_call_result(db, an_answer(attempt_id, seq, **answer))
+
+
+def test_by_route_adds_up_to_the_job_totals_across_a_revocation_and_a_retry(db: Conn) -> None:
+    """Two routes; a revoked attempt with an unresolved call, a failed retry, then a success.
+
+    route-a (model-1): three calls, two answered with 10 and 2 tokens each, one failed.
+    route-b (model-2): two calls, one answered with no input count (G6), one unresolved.
+    """
+    (task,) = new_tasks(db, "t-0", max_attempts=3)
+    first = start_attempt(db, task.id, "w1", policy=EXPIRING)
+    routed_answer(db, first.id, 0, "route-a", "model-1")
+    unresolved(db, first.id, 1, route_id="route-b", model="model-2", estimated_cost_units=5)
+    until_expired(db, first)
+    assert revoke(db).attempt.id == first.id
+    record_usage_closure(db, incomplete(first.id, closed_by=ClosedBy.RECOVERY))
+    second = start_attempt(db, task.id, "w2", policy=POLICY)
+    routed_answer(
+        db, second.id, 0, "route-b", "model-2", reported_amount=Decimal("1.50"), input_tokens=None
+    )
+    record_call_intent(db, an_intent(second.id, 1, route_id="route-a", model="model-1"))
+    record_call_result(
+        db,
+        CallResult(
+            attempt_id=second.id,
+            call_seq=1,
+            outcome=CallOutcome.FAILED,
+            failure_code=CallFailure.RATE_LIMITED,
+        ),
+    )
+    close(db, second.id, 2)
+    complete(db, second, TRANSIENT)
+    third = start_attempt(db, task.id, "w3", policy=POLICY)
+    routed_answer(db, third.id, 0, "route-a", "model-1")
+    close(db, third.id, 1)
+    complete(db, third, SUCCESS)
+
+    read = report_job_route_usage(db, task.job_id)
+
+    assert read is not None
+    report, routes = read
+    assert list(routes.by_route) == [("route-a", "model-1"), ("route-b", "model-2")]
+    a = routes.by_route["route-a", "model-1"]
+    assert (a.calls, a.answered, a.failed, a.unresolved) == (3, 2, 1, 0)
+    assert (a.input_tokens.total, a.input_tokens.missing) == (20, 0)
+    assert (a.output_tokens.total, a.output_tokens.missing) == (4, 0)
+    assert (a.answered_without_tokens, a.tokens_partial) == (0, False)
+    assert dict(a.reported_totals) == {"credits": UnitTotal(Decimal("0.50"), 2)}
+    b = routes.by_route["route-b", "model-2"]
+    assert (b.calls, b.answered, b.failed, b.unresolved) == (2, 1, 0, 1)
+    # The missing input count is not a zero: the sum is partial, and says so.
+    assert (b.input_tokens.total, b.input_tokens.missing) == (0, 1)
+    assert (b.output_tokens.total, b.output_tokens.missing) == (2, 0)
+    assert (b.answered_without_tokens, b.tokens_partial) == (1, True)
+    assert dict(b.reported_totals) == {"credits": UnitTotal(Decimal("1.50"), 1)}
+    # The sum of by_route is the job's own figures, read in the same snapshot.
+    assert (report.calls, report.answered, report.failed, report.unresolved) == (5, 3, 1, 1)
+    assert sum(r.calls for r in routes.by_route.values()) == report.calls
+    assert sum(r.answered for r in routes.by_route.values()) == report.answered
+    assert sum(r.failed for r in routes.by_route.values()) == report.failed
+    assert sum(r.unresolved for r in routes.by_route.values()) == report.unresolved
+    assert dict(report.reported_totals) == {"credits": UnitTotal(Decimal("2.00"), 3)}
+    assert comparable(report) == comparable(report_of(db, task.job_id))
+    assert_invariants(db)
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.
