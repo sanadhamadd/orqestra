@@ -37,6 +37,10 @@ class TaskSpec:
     max_attempts: int
     stage: int | None = None
 
+    def __post_init__(self) -> None:
+        if self.stage is not None:
+            _check_int4(f"task {self.task_key!r}'s stage", self.stage)
+
 
 @dataclass(frozen=True, slots=True)
 class JobSubmission:
@@ -68,7 +72,29 @@ class JobSubmission:
         if duplicates:
             msg = f"task keys must be unique within a job; repeated: {duplicates}"
             raise ValueError(msg)
+        for name in ("max_result_bytes", "max_combine_input_bytes"):
+            value = getattr(self, name)
+            if value is not None:
+                _check_int4(name, value)
         _check_staged_plan(self)
+
+
+INT4_MAX = 2**31 - 1
+
+
+def _check_int4(name: str, value: object) -> None:
+    """Refuse ``value`` unless it is an ``int`` (not a ``bool``) from 0 to ``INT4_MAX``.
+
+    A stage and a size bound are stored as PostgreSQL integers; a ``bool``, a float such
+    as 1.5 or an integer past ``int4`` would otherwise reach the database, or compare
+    equal to a valid one. The message names the field, never the value.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        msg = f"{name} must be an integer, not {type(value).__name__}"
+        raise TypeError(msg)
+    if not 0 <= value <= INT4_MAX:
+        msg = f"{name} must be from 0 to {INT4_MAX}"
+        raise ValueError(msg)
 
 
 def _check_staged_plan(submission: JobSubmission) -> None:

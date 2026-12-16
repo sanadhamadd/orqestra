@@ -4,7 +4,9 @@ Intentionally small: ``version`` and ``health`` prove the package installs,
 configuration loads and logging works; ``migrate`` applies the database
 schema; ``worker run`` runs one single-slot worker until SIGTERM or SIGINT
 (DEC-051); ``job submit`` and ``job status`` submit a job from a JSON file of
-tasks through ``submit_job`` and read its derived status (DEC-064); ``job
+tasks, or a staged job from a JSON object its plan is built from, through
+``submit_job``, and read its derived status, per stage for a staged job (DEC-064);
+``job result`` prints a staged job's answer once it has succeeded; ``job
 summary`` and ``job usage`` print an invoice job's outcome summary and provider
 usage report, with the call budget check on request (DEC-066).
 """
@@ -33,12 +35,14 @@ from orqestra.aggregation.usage import JobUsageReport, UnitTotal, report_job_usa
 from orqestra.config import Settings
 from orqestra.domain.jobs import Job, JobStatus, JobSubmission, TaskSpec
 from orqestra.domain.kinds import check_job_kinds
+from orqestra.domain.stages import plan_staged_job
 from orqestra.domain.states import TaskState
 from orqestra.logging import configure_logging
 from orqestra.persistence.jobs import (
     IdempotencyConflictError,
-    get_job,
-    get_job_progress,
+    JobRead,
+    get_job_result,
+    get_job_stages,
     submit_job,
 )
 from orqestra.persistence.migrate import MigrationError, migrate, verify_current
@@ -75,7 +79,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     job = sub.add_parser("job", help="submit a job, or read its status, summary or usage")
     job_actions = job.add_subparsers(dest="job_command", required=True)
-    submit = job_actions.add_parser("submit", help="submit a job from a JSON file of tasks")
+    submit = job_actions.add_parser(
+        "submit", help="submit a job from a JSON file of tasks, or a staged job's plan"
+    )
     submit.add_argument("--kind", required=True, help="the job's kind")
     submit.add_argument(
         "--idempotency-key",
@@ -91,10 +97,20 @@ def _build_parser() -> argparse.ArgumentParser:
     submit.add_argument(
         "tasks_file",
         metavar="TASKS_FILE",
-        help="a JSON array of tasks, or - to read it from standard input",
+        help=(
+            "a JSON array of tasks, or a JSON object with items, batch_size, fan_in, "
+            "params, max_result_bytes and max_combine_input_bytes for a staged job; "
+            "- reads it from standard input"
+        ),
     )
-    status = job_actions.add_parser("status", help="print a job's derived status as JSON")
+    status = job_actions.add_parser(
+        "status", help="print a job's derived status as JSON, per stage for a staged job"
+    )
     status.add_argument("job_id", type=uuid.UUID, metavar="JOB_ID")
+    result = job_actions.add_parser(
+        "result", help="print a staged job's result as JSON once the job has succeeded"
+    )
+    result.add_argument("job_id", type=uuid.UUID, metavar="JOB_ID")
     summary = job_actions.add_parser(
         "summary", help="print an invoice job's outcome summary as JSON"
     )
@@ -271,6 +287,9 @@ def utc_text(instant: datetime) -> str:
 
 
 _TASK_FIELDS = frozenset({"task_key", "payload", "max_attempts"})
+_STAGED_FIELDS = frozenset(
+    {"items", "batch_size", "fan_in", "params", "max_result_bytes", "max_combine_input_bytes"}
+)
 
 
 _NOT_FINITE = "a number that is not finite (NaN, Infinity or out of range) is not valid JSON"
@@ -405,13 +424,69 @@ def _submission(args: argparse.Namespace) -> JobSubmission:
         msg = f"invalid --kind: {exc}"
         raise _Refused(msg) from None
     document = _read_tasks_file(args.tasks_file)
+    if isinstance(document, dict):
+        return _staged_submission(args, document)
     if not isinstance(document, list):
-        msg = "TASKS_FILE must hold a JSON array of tasks"
+        msg = "TASKS_FILE must hold a JSON array of tasks, or a staged job's JSON object"
         raise _Refused(msg)
     tasks = tuple(_task(i, item, args.max_attempts) for i, item in enumerate(document))
     try:
         return JobSubmission(args.kind, tasks, args.idempotency_key)
     except ValueError as exc:
+        raise _Refused(str(exc)) from None
+
+
+def _whole_number(document: dict[str, Any], field: str) -> int:
+    value = document[field]
+    if isinstance(value, bool) or not isinstance(value, int):
+        msg = f"{field} must be an integer"
+        raise _Refused(msg)
+    return value
+
+
+def _staged_submission(args: argparse.Namespace, document: dict[str, Any]) -> JobSubmission:
+    """A staged job's submission, its tasks planned by ``plan_staged_job`` (DEC-079).
+
+    Messages name a field, never its value. Every task's retry limit is
+    ``--max-attempts``, which a staged job requires.
+    """
+    unknown = sorted(set(document) - _STAGED_FIELDS)
+    if unknown:
+        msg = f"the staged job has unknown fields {unknown}; allowed: {sorted(_STAGED_FIELDS)}"
+        raise _Refused(msg)
+    missing = sorted(_STAGED_FIELDS - set(document))
+    if missing:
+        msg = f"the staged job is missing {missing}"
+        raise _Refused(msg)
+    if args.max_attempts is None:
+        msg = "a staged job needs --max-attempts, the retry limit of each of its tasks"
+        raise _Refused(msg)
+    items = document["items"]
+    if not isinstance(items, list):
+        msg = "items must be a JSON array"
+        raise _Refused(msg)
+    if not _all_encodable(items) or not _all_encodable(document["params"]):
+        msg = "items or params hold a string or key that cannot be encoded as UTF-8"
+        raise _Refused(msg)
+    batch_size, fan_in = _whole_number(document, "batch_size"), _whole_number(document, "fan_in")
+    result_bytes = _whole_number(document, "max_result_bytes")
+    input_bytes = _whole_number(document, "max_combine_input_bytes")
+    try:
+        tasks = plan_staged_job(
+            items,
+            batch_size=batch_size,
+            fan_in=fan_in,
+            max_attempts=args.max_attempts,
+            params=document["params"],
+        )
+        return JobSubmission(
+            args.kind,
+            tasks,
+            args.idempotency_key,
+            max_result_bytes=result_bytes,
+            max_combine_input_bytes=input_bytes,
+        )
+    except (TypeError, ValueError) as exc:
         raise _Refused(str(exc)) from None
 
 
@@ -440,19 +515,28 @@ def _submit(conn: psycopg.Connection[TupleRow], submission: JobSubmission) -> di
     }
 
 
-def _status(conn: psycopg.Connection[TupleRow], job_id: uuid.UUID) -> dict[str, object]:
-    # A job row never changes and the counts are one statement, so two reads suffice.
-    job = get_job(conn, job_id)
+def _read_job(job_id: uuid.UUID, read: Callable[[], JobRead | None]) -> JobRead:
+    """``read()``, refusing an unknown job and a job without tasks."""
     try:
-        progress = None if job is None else get_job_progress(conn, job_id)
+        found = read()
     except ValueError:
         # submit_job never creates a job without tasks; only a manual edit can.
         msg = f"job {job_id} has no tasks"
         raise _Refused(msg) from None
-    if job is None or progress is None:
+    if found is None:
         msg = f"job {job_id} not found"
         raise _Refused(msg)
-    return {
+    return found
+
+
+def _status_document(read: JobRead) -> dict[str, object]:
+    """A job's status; a staged job's also lists every stage, from the same snapshot.
+
+    A stage is ``released`` once its tasks may be claimed: stage 0 from submission,
+    a combine stage when the stage below has succeeded (DEC-079).
+    """
+    job, progress = read.job, read.progress
+    document: dict[str, object] = {
         "job_id": str(job.id),
         "kind": job.kind,
         "idempotency_key": job.idempotency_key,
@@ -460,6 +544,42 @@ def _status(conn: psycopg.Connection[TupleRow], job_id: uuid.UUID) -> dict[str, 
         "job_status": progress.status.value,
         "task_counts": {state.value: progress.task_counts[state] for state in TaskState},
     }
+    if read.staged:
+        document["stages"] = [
+            {
+                "stage": stage.stage,
+                "tasks": stage.task_count,
+                "succeeded": stage.succeeded,
+                "finished": stage.finished,
+                "released": stage.stage == 0 or stage.released_at is not None,
+            }
+            for stage in read.stages
+        ]
+    return document
+
+
+def _status(conn: psycopg.Connection[TupleRow], job_id: uuid.UUID) -> dict[str, object]:
+    return _status_document(_read_job(job_id, lambda: get_job_stages(conn, job_id)))
+
+
+class _NotSucceeded(_Refused):
+    """``job result`` for a job without an answer yet; the status is printed with the error."""
+
+    def __init__(self, message: str, status: dict[str, object]) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def _result(conn: psycopg.Connection[TupleRow], job_id: uuid.UUID) -> dict[str, object]:
+    read = _read_job(job_id, lambda: get_job_result(conn, job_id))
+    status = _status_document(read)
+    if not read.staged:
+        msg = f"job {job_id} is not a staged job; job result prints a staged job's answer"
+        raise _NotSucceeded(msg, status)
+    if read.progress.status is not JobStatus.SUCCEEDED:
+        msg = f"job {job_id} has not succeeded"
+        raise _NotSucceeded(msg, status)
+    return {**status, "result": read.result}
 
 
 # --- job summary / job usage (DEC-066) ------------------------------------------------------
@@ -669,10 +789,15 @@ def _job(args: argparse.Namespace) -> int:
         elif args.job_command == "usage":
             cap = _checked_cap(args.cap)
             action = functools.partial(_usage, job_id=args.job_id, cap=cap)
+        elif args.job_command == "result":
+            action = functools.partial(_result, job_id=args.job_id)
         else:
             action = functools.partial(_status, job_id=args.job_id)
         dsn, _ = _connection_string(settings)
         output = _on_current_schema(dsn, action)
+    except _NotSucceeded as exc:
+        print(json.dumps({"status": "error", "error": str(exc), **exc.status}))
+        return 1
     except _Refused as exc:
         return _error(str(exc))
     print(json.dumps({"status": "ok", **output}))
