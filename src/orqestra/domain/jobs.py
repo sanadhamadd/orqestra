@@ -17,6 +17,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import ClassVar
 
+from orqestra.calls.route_policy import RoutingPolicy
 from orqestra.domain.leases import RevocationReason
 from orqestra.domain.policy import FailureKind, classify_failure
 from orqestra.domain.states import AttemptState, TaskState
@@ -54,6 +55,11 @@ class JobSubmission:
     A staged job (its tasks carry stages, from ``orqestra.domain.stages``) needs both
     size bounds, and a plain job takes neither. A staged plan is checked whole here,
     so no submission with a broken plan can exist (DEC-079).
+
+    ``routing_policy`` is the job's optional routing policy (routing policy, caps and
+    reporting, DEC-085), already checked when it was built. It is stored with the job
+    and is part of the submission's identity under its key, compared as stored
+    (``jsonb`` equality). It is independent of stages: a staged job may carry one.
     """
 
     kind: str
@@ -61,6 +67,7 @@ class JobSubmission:
     idempotency_key: str | None = None
     max_result_bytes: int | None = None
     max_combine_input_bytes: int | None = None
+    routing_policy: RoutingPolicy | None = None
 
     def __post_init__(self) -> None:
         if not self.tasks:
@@ -77,6 +84,10 @@ class JobSubmission:
             if value is not None:
                 _check_int4(name, value)
         _check_staged_plan(self)
+        policy: object = self.routing_policy  # checked at run time, whatever the caller typed
+        if policy is not None and not isinstance(policy, RoutingPolicy):
+            msg = f"routing_policy must be a RoutingPolicy or None, not {type(policy).__name__}"
+            raise TypeError(msg)
 
 
 INT4_MAX = 2**31 - 1
