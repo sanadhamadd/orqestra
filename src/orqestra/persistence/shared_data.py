@@ -85,7 +85,9 @@ def insert_shared_data(cur: Cursor, job_id: uuid.UUID, data: Mapping[str, JsonVa
 def same_shared_data(cur: Cursor, job_id: uuid.UUID, data: Mapping[str, JsonValue] | None) -> bool:
     """Whether ``job_id``'s stored data equals ``data`` as ``jsonb``; ``None`` means none.
 
-    True when both are absent, or both present and equal; false otherwise.
+    True when both are absent, or both present and equal; false otherwise. ``jsonb``
+    equality ignores key order and numeric form, so ``1`` and ``1.0`` are the same. On a
+    replay that matches, the stored value stands and ``data`` is not written.
     """
     text = None if data is None else _text(data)
     row = cur.execute(_SAME, (text, job_id)).fetchone()

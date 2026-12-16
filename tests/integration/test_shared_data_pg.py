@@ -112,6 +112,21 @@ def test_only_an_object_is_stored(db: Conn, job: uuid.UUID) -> None:
     assert raised.value.diag.constraint_name == "job_shared_data_is_object"
 
 
+def test_null_data_and_a_null_time_are_refused(db: Conn, job: uuid.UUID) -> None:
+    # A NULL passes both CHECKs, and the job read would then report the job as having no
+    # shared data: only NOT NULL keeps a row from meaning "absent".
+    with pytest.raises(errors.NotNullViolation) as raised, db.transaction():
+        db.execute("INSERT INTO job_shared_data (job_id, data) VALUES (%s, NULL)", (job,))
+    assert raised.value.diag.column_name == "data"
+    with pytest.raises(errors.NotNullViolation) as raised, db.transaction():
+        db.execute(
+            "INSERT INTO job_shared_data (job_id, data, recorded_at) VALUES (%s, '{}', NULL)",
+            (job,),
+        )
+    assert raised.value.diag.column_name == "recorded_at"
+    assert rows(db) == 0
+
+
 def test_one_row_per_job_and_only_for_a_job_that_exists(db: Conn, job: uuid.UUID) -> None:
     insert(db, job, {"a": 1})
     with pytest.raises(errors.UniqueViolation):
