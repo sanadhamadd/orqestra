@@ -8,7 +8,9 @@
   interval and batch limit, and the backlog of expired attempts. It is never shorter than
   the attempt's current lease: an attempt becomes revocable only when that lease ends
   (normally a full lease after its last renewal, sooner after a cancellation request's
-  grace, DEC-040), and only a live worker's sweep revokes it.
+  grace, DEC-040), and only a live worker's sweep revokes it. `orqestra fleet status` reports
+  the lag (`recovery_lag_seconds`, and the `recovery_lagging` finding past 5 minutes,
+  [docs/observability.md](observability.md)); nothing restarts a worker.
 - Revoking an attempt ends its database ownership only, and does not cancel or un-bill an
   external provider call already made. Calls recorded in the usage ledger stay attributed to the
   revoked attempt through its `attempt_id`. Recovery closes an attempt's usage capture only
@@ -131,7 +133,9 @@
   - Timing still depends on scheduling and the network: the settings relationships do not
     guarantee that a delay cannot outlast the watchdog's deadline.
 - A heartbeat proves the worker is alive, not that its work progresses: a stuck handler
-  keeps renewing its lease until the deadline, and only then is revoked.
+  keeps renewing its lease until the deadline, and only then is revoked. `orqestra fleet
+  status` shows it only in aggregate: many attempts near their deadline (`deadline_pressure`)
+  or revoked at it (`revocations_rising`), never one stuck attempt.
 - A database outage longer than the lease makes every live attempt revocable once the
   database returns, and each revocation uses one attempt of its task's budget.
 - A retry delay is the earliest time a requeued task may run, not a schedule: it runs
@@ -156,11 +160,21 @@
   `429` to the transient `rate_limited` code (DEC-060), but no worker uses that adapter yet; a
   transient provider error fails the batch, which is retried after the ordinary retry delay,
   which ignores `Retry-After`.
-- A task whose job kind no claimant supports stays `queued` indefinitely: nothing reports
-  or expires it yet. Each claim now also reads the job of the queued tasks it considers; the
+- A task whose job kind no claimant supports stays `queued` indefinitely: nothing expires it.
+  `orqestra fleet status` reports it as `kind_unclaimed` once eligible work has waited 15
+  minutes with no claim and nothing running, but only when someone runs the command, and it
+  cannot tell a kind no worker supports from a fleet with no worker running. A kind whose only
+  worker is busy on a long attempt reads as `queue_aging`, not unclaimed. Each claim now also reads the job of the queued tasks it considers; the
   claim cost of an unsupported backlog, and the plan PostgreSQL chooses for it, are measured in
   [docs/performance.md](performance.md) ("Claim cost against queue depth", the
   `unsupported` variant).
+- Fleet health (`orqestra fleet status`, `orqestra fleet metrics`) is one snapshot per run,
+  and nothing runs it on a schedule. Workers are seen only through their attempts, so an idle
+  worker is invisible and an empty fleet reads like a stopped one. Figures "in the window" are
+  gauges, not counters, and no history is kept. The finding thresholds are fixed defaults with
+  no flags. As an indication, a read took about half a second at 1,000,000 tasks on one machine
+  ([benchmarks/results/fleet_read.md](../benchmarks/results/fleet_read.md)). Details are in
+  [docs/observability.md](observability.md#what-it-cannot-see).
 - The claim reads a job's kind without locking the job, which relies on kinds never
   changing. No code path updates a job's kind, but the database does not forbid it.
 - Cancellation is cooperative and bounded by the grace period. A worker learns of a
