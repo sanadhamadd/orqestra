@@ -278,20 +278,20 @@ def check_policy_call_budget(
     )
 
 
-def read_job_call_budget(
+def read_job_route_budget(
     conn: Conn, job_id: uuid.UUID, *, cap: int, fetch_size: int = DEFAULT_FETCH_SIZE
-) -> tuple[JobUsageReport, CallBudgetCheck] | None:
-    """Job ``job_id``'s usage report and call budget check, from one snapshot.
+) -> tuple[JobUsageReport, RouteUsageReport, CallBudgetCheck] | None:
+    """Job ``job_id``'s usage report, its routes and its call budget check, from one snapshot.
 
     Returns ``None`` if there is no such job. The usage is read first, so another
     kind of job raises ``WrongJobKindError`` before any ledger row or task is
-    read. The retry limits are summed afterwards in the same snapshot. Otherwise
-    it raises as ``report_job_usage`` does, and refuses an invalid ``cap`` before
-    any read.
+    read. The retry limits are summed afterwards in the same snapshot, so the
+    routes add up to the report and the check matches both. Otherwise it raises
+    as ``report_job_usage`` does, and refuses an invalid ``cap`` before any read.
 
     A job with a stored routing policy, read in the same snapshot, is checked
     against it (``check_policy_call_budget``, ``cap_source = "job"``) and ``cap``
-    is not used. Any other job is checked against ``cap`` exactly as before.
+    is not used. Any other job is checked against ``cap``.
     """
     check_call_cap("cap", cap)
     with job_batch_snapshot(conn, job_id, fetch_size=fetch_size) as snapshot:
@@ -299,17 +299,32 @@ def read_job_call_budget(
             return None
         builder = read_job_usage(snapshot, read_policy=True)
         max_attempts_total = snapshot.max_attempts_total()
-    report = builder.finish()
+    report, routes = builder.finish(), builder.route_report()
     policy = builder.stored_policy
     if policy is not None:
         check = check_policy_call_budget(
-            report,
-            builder.route_report(),
-            max_attempts_total=max_attempts_total,
-            policy=policy,
+            report, routes, max_attempts_total=max_attempts_total, policy=policy
         )
-        return report, check
-    return report, check_call_budget(report, max_attempts_total=max_attempts_total, cap=cap)
+        return report, routes, check
+    return report, routes, check_call_budget(report, max_attempts_total=max_attempts_total, cap=cap)
+
+
+def read_job_call_budget(
+    conn: Conn, job_id: uuid.UUID, *, cap: int, fetch_size: int = DEFAULT_FETCH_SIZE
+) -> tuple[JobUsageReport, CallBudgetCheck] | None:
+    """Job ``job_id``'s usage report and call budget check, from one snapshot.
+
+    ``read_job_route_budget`` without the routes: the same single snapshot, the
+    same refusals (an invalid ``cap`` before any read, another kind of job before
+    any ledger row or task), and ``None`` if there is no such job. A job with a
+    stored routing policy is checked against it and ``cap`` is not used; any
+    other job is checked against ``cap`` exactly as before.
+    """
+    read = read_job_route_budget(conn, job_id, cap=cap, fetch_size=fetch_size)
+    if read is None:
+        return None
+    report, _routes, check = read
+    return report, check
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

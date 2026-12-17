@@ -6,6 +6,8 @@ finality the real report rules give it.
 """
 
 import dataclasses
+import uuid
+from collections.abc import Callable
 
 import pytest
 
@@ -15,6 +17,8 @@ from orqestra.aggregation.budget import (
     call_bound,
     check_call_budget,
     check_policy_call_budget,
+    read_job_call_budget,
+    read_job_route_budget,
 )
 from orqestra.aggregation.usage import (
     AttemptCapture,
@@ -92,6 +96,21 @@ def test_invalid_arguments_are_refused_without_their_values(
         call_bound(max_attempts_total, cap)  # type: ignore[arg-type]
     value = cap if bad == "cap" else max_attempts_total
     assert str(value) not in str(raised.value)
+
+
+class _Untouchable:
+    """A connection that fails the test if anything is asked of it."""
+
+    def __getattr__(self, name: str) -> object:
+        pytest.fail(f"the connection was used ({name}) before the cap was checked")
+
+
+@pytest.mark.parametrize("reader", [read_job_call_budget, read_job_route_budget])
+def test_both_readers_refuse_an_invalid_cap_before_touching_the_connection(
+    reader: Callable[..., object],
+) -> None:
+    with pytest.raises(ValueError, match="cap"):
+        reader(_Untouchable(), uuid.uuid4(), cap=-1)
 
 
 def test_the_check_refuses_invalid_arguments_too() -> None:
