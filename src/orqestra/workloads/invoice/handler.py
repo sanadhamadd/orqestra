@@ -19,6 +19,14 @@ It follows the engine's contracts and adds none:
   attempt's. An invoice that would exceed what its chosen route has left is
   ``needs_review`` (``provider_call_cap_reached``) without a call, and no other
   route is chosen instead: routing does not fail over (DEC-055);
+- with a routing policy in ``context.routing_policy`` (DEC-090), the attempt and each
+  route take the smaller of the handler's cap and the policy's. A route of the
+  handler that the policy does not name gets 0: a policy leaves out a route that must
+  never be called, and its stored bound for that route is 0 (DEC-086, DEC-089). Its
+  invoices go to ``needs_review`` (``provider_call_cap_reached``), and no other route
+  is chosen (DEC-088). That 0 is the only thing that keeps such a route uncalled: the
+  worker's claim-time check (``policy_fits_worker``) looks only at the policy's own
+  routes. Without a policy the caps are the handler's own, as before;
 - with a ``recorder``, every call is recorded (DEC-057). A billable provider
   requires one. Whatever the recorder raises fails the task like any handler error.
   The worker's durable sink (``orqestra.worker.usage``, DEC-059) raises only for an
@@ -48,6 +56,7 @@ from types import MappingProxyType
 from orqestra.calls.mock import MockProvider
 from orqestra.calls.provider import Provider
 from orqestra.calls.recording import ProviderCallRecorder
+from orqestra.calls.route_policy import RoutingPolicy
 from orqestra.calls.routing import RouteOption, check_routes, check_units
 from orqestra.domain.errors import PermanentError
 from orqestra.domain.jobs import JsonValue
@@ -143,10 +152,18 @@ def invoice_verification_handler(
         msg = "a billable provider needs a recorder: pass recorder, or mark the offline mock"
         raise ValueError(msg)
 
+    route_ids = tuple(route.route_id for route in checked_routes)
+
     def handle(context: TaskContext, payload: JsonValue) -> JsonValue:
         offset, items = _batch(payload)
+        attempt_cap, attempt_caps = cap, caps
+        if context.routing_policy is not None:
+            attempt_cap, attempt_caps = policy_caps(cap, caps, route_ids, context.routing_policy)
         calls = ProviderCalls(
-            attempt_id=context.attempt_id, cap=cap, recorder=recorder, route_caps=caps
+            attempt_id=context.attempt_id,
+            cap=attempt_cap,
+            recorder=recorder,
+            route_caps=attempt_caps,
         )
         results: list[JsonValue] = []
         for position, item in enumerate(items):
@@ -169,6 +186,29 @@ def invoice_verification_handler(
         return {"offset": offset, "results": results}
 
     return handle
+
+
+def policy_caps(
+    cap: int,
+    route_caps: Mapping[str, int] | None,
+    route_ids: Sequence[str],
+    policy: RoutingPolicy,
+) -> tuple[int, Mapping[str, int]]:
+    """The attempt's cap and each route's under ``policy``: the smaller of the two, per route.
+
+    ``cap`` and ``route_caps`` are the handler's own (a route ``route_caps`` leaves out
+    is bounded by ``cap``). A route of ``route_ids`` that the policy does not name gets 0.
+    """
+    attempt = min(cap, policy.max_calls_per_attempt)
+    allowed = policy.route_caps()
+    own = {} if route_caps is None else route_caps
+    per_route: dict[str, int] = {}
+    for route_id in route_ids:
+        if route_id not in allowed:
+            per_route[route_id] = 0
+        else:
+            per_route[route_id] = min(own.get(route_id, cap), policy.cap_for(route_id), attempt)
+    return attempt, MappingProxyType(per_route)
 
 
 def _batch(payload: JsonValue) -> tuple[int, list[JsonValue]]:

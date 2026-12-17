@@ -101,6 +101,7 @@ per-job-kind policy (DEC-034, DEC-040, DEC-053). No inbound API or framework is 
 | [DEC-087](#dec-087--routing-policy-caps-and-reporting-one-append-only-policy-row-per-job-in-migration-0008-its-label-checked-on-read) | Routing policy, caps and reporting: one append-only policy row per job in migration 0008, its label checked on read | Proposed |
 | [DEC-088](#dec-088--routing-policy-caps-and-reporting-per-route-call-caps-bind-inside-the-attempt-cap-with-no-failover) | Routing policy, caps and reporting: per-route call caps bind inside the attempt cap, with no failover | Proposed |
 | [DEC-089](#dec-089--routing-policy-caps-and-reporting-usage-and-the-call-budget-by-route-read-in-the-usage-reports-one-snapshot) | Routing policy, caps and reporting: usage and the call budget by route, read in the usage report's one snapshot | Proposed |
+| [DEC-090](#dec-090--routing-policy-caps-and-reporting-one-refusing-handler-for-a-task-this-worker-cannot-serve-and-the-policy-read-before-the-handler-starts) | Routing policy, caps and reporting: one refusing handler for a task this worker cannot serve, and the policy read before the handler starts | Proposed |
 | [DEC-091](#dec-091--fleet-health-is-a-read-only-command-with-text-metrics-and-no-service) | Fleet health is a read-only command with text metrics and no service | Proposed |
 
 ## Repository foundation
@@ -2443,6 +2444,50 @@ These entries record P2's decisions: routing policy, caps and reporting, approve
 - **VERIFICATION:**
   - `tests/unit/test_usage_report.py` and `tests/unit/test_call_budget.py`: the refusals and the exact sums (mutation-checked against a 28-digit context), and the verdicts per route.
   - `tests/integration/test_job_usage_report_pg.py` and `tests/integration/test_call_budget_pg.py`: the per-route figures and bounds over a real ledger, and the weakened-isolation test, which expects the refusal.
+
+### DEC-090 — Routing policy, caps and reporting: one refusing handler for a task this worker cannot serve, and the policy read before the handler starts
+- **Status:** Proposed · recorded by P2-7 · builds on DEC-043 (P1's note on a stage the registry cannot serve), DEC-045, DEC-046, DEC-047, DEC-059, DEC-083 and DEC-086 to DEC-088 · answers PLAN-P2's open question 2 and PLAN-P1's question 9 with one mechanism (FINAL-AUDIT-P2 G3).
+- **WHAT:**
+  - **One refusing mechanism.** A claimed task this worker cannot serve runs a fixed refusing handler in place of the registered one. It serves P1's stage mismatch (`refuse_missing_stage`, `StageHandlerMissing`) and P2's routing mismatch (`refuse_routing_policy`). The handler raises a `PermanentError`, `RouteUnavailable` or `RoutingPolicyExceedsTiming`, whose class name is the stored `error_type`. The task fails through `run_handler` and the normal completion. The usage capture closes as for any attempt, with no call and no intent. The worker keeps running. `_complete` gains no branch, so DEC-046 and DEC-047 are untouched.
+  - **The refusal.** `policy_fits_worker` (P2-3) decides, over the routes in `route_id` order:
+    - `route_unavailable`, for a route the sink does not map or that has no call timeout here;
+    - `routing_policy_exceeds_timing`, for a route whose call timeout here is above the policy's;
+    - `routing_policy_exceeds_timing` with no route, when the attempt's calls do not fit `execution_timeout - fence_margin`.
+  - **The message** names the worker id and the route, or "the attempt's calls", and never a value of the policy.
+  - **Who reads (G2).** Only a worker with a usage sink reads the policy, and only for a kind its sink covers. Any other worker, or a kind the sink does not cover, sends no statement and runs the task as today, since its handler makes no provider call.
+  - **The worker's timings.** A worker's call timeout per route is `Worker(route_timeouts=...)`, given beside the sink and only with it, for routes the sink maps. A sink worker without it refuses every policy job of a sink kind as `route_unavailable`.
+  - **The read is a pre-start read.** `read_policy` is one primary-key read in the claim's step, beside `read_task`, `read_job` and `read_inputs` (DEC-083):
+    - a database error holds the attempt unstarted until its lease has ended, and recovery takes it back;
+    - a call past `db_operation_timeout` is ended by the operation guard (exit 4, DEC-045);
+    - a stored policy whose hash does not check can only come from a defect (0008's table is append-only and written by `submit_job` alone), so it ends the worker (exit 7, `routing_policy_unreadable`), naming the job only, as a broken combine input does.
+  - **The caps reach the handler.** A policy that fits reaches the handler as `TaskContext.routing_policy`, a frozen `RoutingPolicy`. The field is `None` for a job without one, so a plain job's context is unchanged. The invoice handler spends the smaller of its own caps and the policy's:
+    - the attempt's cap is the smaller of the two;
+    - each named route's cap is the smallest of its two caps and that attempt cap;
+    - a route of the handler that the policy leaves out is capped at 0, its stored bound (DEC-086, DEC-089). Its invoices go to `needs_review` (`provider_call_cap_reached`) with no call and no intent, their audit naming the route chosen, and no other route is chosen (DEC-055, DEC-088). This 0 is the only enforcement for such a route: `policy_fits_worker` checks only the policy's own routes, not the handler's others. With the attempt's cap there instead, a policy job could call a route whose stored bound is 0, and DEC-089 would only flag it afterwards.
+- **WHY:**
+  - After the mandatory fleet check (P2-6), a mismatch at claim time is one misconfigured worker, which retrying on the same fleet cannot fix (DEC-009). Failing the task names the worker in the stored diagnostic, so the operator knows which one to fix.
+  - Running a refusing handler reuses the completion, the usage closure and the lost-answer reconciliation unchanged. The other two mechanisms `_claim` has both cost more (G3).
+  - One mechanism for P1 and P2 gives the operator one answer, and gives `_complete` one path.
+  - A worker without a sink has no provider calls to bound, so reading a policy there would only add a statement to every plain job's path.
+- **RUNNER-UP:** hold the attempt unstarted, leaving the task for another worker (PLAN-P2 open question 2).
+- **WHY NOT:** a hold costs one attempt of the budget per incident and states no cause. On a fleet where that worker keeps claiming, the task runs out of attempts anyway, revoked rather than failed, and the stored reason doesn't name the worker. Ending the worker as a defect (exit 7) is worse still: one bad job would stop a worker that serves every other job correctly.
+- **TRADE-OFFS:**
+  - One misconfigured worker fails a policy job's task for good, even if another worker could have served it. The fleet check makes that rare, and the diagnostic makes it visible.
+  - A sink worker reads one more row per claimed task of a sink kind.
+  - A worker from before this change still ignores the policy. Only the ledger shows it (`over_bound`, DEC-089).
+- **VERIFICATION:**
+  - `tests/unit/test_worker_handlers.py`: the refusing handler's error types and message, which carries no policy value; and `TaskContext.routing_policy`.
+  - `tests/unit/test_worker_runtime.py`: the `route_timeouts` checks; no read without a sink or for an uncovered kind; the refusal, the fit, the hold, the stall and the defect, with a fake connection.
+  - `tests/integration/test_worker_routing_pg.py`, through a real worker, PostgreSQL and the `PgProxy`, on the offline mock provider:
+    - a missing route, a route timeout and a whole-attempt timing refusal;
+    - no read by a worker without a sink;
+    - the held read, recovered after its lease;
+    - the stalled read, ended by the operation guard;
+    - the defect;
+    - the caps, each side binding;
+    - an unnamed route with no call, no intent and no failover;
+    - equal caps giving identical results and ledger rows.
+  - `tests/unit/test_invoice_handler.py`: the cap minimum as a table (the handler's route cap set or not × the policy's set or not, the attempt's minimum, an unnamed route at 0), and the handler under a policy.
 
 ## Fleet health
 
