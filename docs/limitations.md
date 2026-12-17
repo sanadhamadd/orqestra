@@ -172,7 +172,7 @@
   and nothing runs it on a schedule. Workers are seen only through their attempts, so an idle
   worker is invisible and an empty fleet reads like a stopped one. Figures "in the window" are
   gauges, not counters, and no history is kept. The finding thresholds are fixed defaults with
-  no flags. A read costs about half a second at 1,000,000 tasks
+  no flags. As an indication, a read took about half a second at 1,000,000 tasks on one machine
   ([benchmarks/results/fleet_read.md](../benchmarks/results/fleet_read.md)). Details are in
   [docs/observability.md](observability.md#what-it-cannot-see).
 - The claim reads a job's kind without locking the job, which relies on kinds never

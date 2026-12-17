@@ -90,7 +90,7 @@ per-job-kind policy (DEC-034, DEC-040, DEC-053). No inbound API or framework is 
 | [DEC-076](#dec-076--the-kill-drill-never-keeps-a-worker-stopped-past-half-its-operation-bound) | The kill drill never keeps a worker stopped past half its operation bound | Accepted, 2026-11-23 |
 | [DEC-077](#dec-077--a-staged-job-is-planned-as-a-tree-of-combine-stages-over-the-parts-that-partition-makes) | A staged job is planned as a tree of combine stages over the parts that partition makes | Proposed |
 | [DEC-078](#dec-078--a-blocked-task-state-a-stage-on-every-staged-task-and-a-database-guard-that-only-the-stage-barrier-can-pass) | A blocked task state, a stage on every staged task, and a database guard that only the stage barrier can pass | Proposed |
-| [DEC-085](#dec-085--fleet-health-is-a-read-only-command-with-text-metrics-and-no-service) | Fleet health is a read-only command with text metrics and no service | Proposed |
+| [DEC-091](#dec-091--fleet-health-is-a-read-only-command-with-text-metrics-and-no-service) | Fleet health is a read-only command with text metrics and no service | Proposed |
 
 ## Repository foundation
 
@@ -2272,7 +2272,7 @@ entries; until then a staged plan cannot be submitted.
 
 ## Fleet health
 
-### DEC-085 — Fleet health is a read-only command with text metrics and no service
+### DEC-091 — Fleet health is a read-only command with text metrics and no service
 - **Status:** Proposed · keeps DEC-054 and DEC-062 (no Orqestra-owned service, no inbound API) · adds two commands to the CLI of DEC-064 and DEC-066
 - **WHAT:**
   - **One read.** `read_fleet_snapshot` reads aggregates only (counts and ages, never a payload, result, shared data, error message or worker id) in one `REPEATABLE READ, READ ONLY` transaction with a local statement timeout. Its first statement takes the instant once, and every later statement is bound to it.
@@ -2281,7 +2281,7 @@ entries; until then a staged plan cannot be submitted.
 - **WHY:**
   - The operator could ask about one job but not about the fleet, and `docs/limitations.md` listed an unclaimed kind and lagging recovery as silent.
   - Every worker and every operator reads the same database, so any one process can report for the whole fleet, including when no worker is running. An exit code serves cron, probes and CI; a file serves any scraper. Neither needs a port.
-  - The read is cheap enough to run every minute: 431 ms cold and 285 ms warm at 1,000,000 tasks ([benchmarks/results/fleet_read.md](../benchmarks/results/fleet_read.md)).
+  - The read is cheap enough to run every minute: as an indication, 431 ms cold and 285 ms warm at 1,000,000 tasks on one machine and one fleet shape ([benchmarks/results/fleet_read.md](../benchmarks/results/fleet_read.md)).
 - **RUNNER-UP:** A `/metrics` HTTP endpoint in each worker, or a workers table with idle heartbeats so idle workers show too.
 - **WHY NOT:** An endpoint is an inbound service, against DEC-054 and DEC-062; each worker sees only itself, so queue-wide figures would be repeated per worker, and an idle or stopped fleet would expose nothing. A workers table needs a migration and a write in the worker runtime; it is kept as a follow-up.
 - **TRADE-OFFS:**

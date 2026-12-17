@@ -97,7 +97,7 @@ summarises the measured throughput; every table, the latency and the measured li
   staged job), `job result`, `job summary`, `job usage`, `fleet status` and `fleet metrics`.
 - Fleet health from one read-only snapshot: queue depth and age per kind, recovery lag, deadline pressure, failures
   and revocations, with findings that `orqestra fleet status --check` turns into an exit code and metrics text for a
-  scraper, without a service ([docs/observability.md](docs/observability.md), DEC-085).
+  scraper, without a service ([docs/observability.md](docs/observability.md), DEC-091).
 - A synthetic invoice workload: verification rules, a batch handler, a job summary, an append-only provider usage
   ledger with a durable worker usage sink, and a usage report that cross-checks the summary.
 - An OpenRouter adapter, wired only into the benchmark worker behind an opt-in (DEC-071).

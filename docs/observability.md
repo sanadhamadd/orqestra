@@ -11,7 +11,7 @@ alert on them and scrape them, and what they cannot see. The commands, their fla
   mixes two moments.
 - **Aggregates only.** The read returns counts and ages. It never selects a payload, a result, shared data, an
   error message or a worker id: workers are counted, never named.
-- **No service.** Orqestra runs no metrics endpoint and opens no port ([DEC-054](decisions.md), DEC-085). Every
+- **No service.** Orqestra runs no metrics endpoint and opens no port ([DEC-054](decisions.md), DEC-091). Every
   worker and every operator reads the same database, so any host that can reach it can report for the whole fleet,
   including when no worker is running.
 - **Nothing is kept between runs.** A figure "in the window" is what the database holds for the last `--window`
@@ -132,8 +132,10 @@ changing, and nothing in it says so.
 
 ## What a read costs
 
-At 1,000,000 tasks, the whole read took 431 ms cold and 285 ms warm (median) on a local PostgreSQL 16; each
-statement, its plan and the method are in [benchmarks/results/fleet_read.md](../benchmarks/results/fleet_read.md).
+As an indication only: on one machine, against a local PostgreSQL 16 holding 1,000,000 tasks in the fleet shape
+described in [benchmarks/results/fleet_read.md](../benchmarks/results/fleet_read.md), the whole read took 431 ms
+cold and 285 ms warm (median). Each statement, its plan and the method are on that page; another machine, another
+shape or a busier database will differ.
 `--timeout` (5 seconds by default) bounds the connection and each statement, so a slow or unreachable database ends
 the run with exit 1 rather than holding it.
 

@@ -1292,7 +1292,7 @@ flowchart LR
 
 `orqestra fleet status` and `orqestra fleet metrics` report on the whole fleet from one read-only snapshot of
 aggregates: queue depth and age per kind, running attempts, recovery lag, and what finished, failed or was revoked
-in a recent window, plus a short list of findings (DEC-085). They need no service: any host that can reach the
+in a recent window, plus a short list of findings (DEC-091). They need no service: any host that can reach the
 database can run them. What each figure and finding means, how to alert on them and how to scrape the metrics are
 in [docs/observability.md](observability.md).
 
