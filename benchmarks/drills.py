@@ -174,11 +174,12 @@ from benchmarks.run import (
 from benchmarks.sysload import SysloadSampler
 from benchmarks.worker import DEFAULT_CALL_TIMEOUT, DEFAULT_CAP
 from orqestra.aggregation.usage import AttemptCapture, attempt_capture
-from orqestra.domain.jobs import JobProgress, JobStatus, JsonValue
+from orqestra.calls.route_policy import RoutingPolicy
+from orqestra.domain.jobs import JobProgress, JobStatus, JobSubmission, JsonValue, TaskSpec
 from orqestra.domain.retry import RetryPolicy, retry_delay
 from orqestra.domain.stages import stage_widths
 from orqestra.domain.states import TaskState
-from orqestra.persistence.jobs import get_job_progress
+from orqestra.persistence.jobs import get_job_progress, submit_job
 from orqestra.persistence.migrate import migrate
 from orqestra.persistence.snapshots import job_batch_snapshot
 from orqestra.worker.fence import ExitCode
@@ -1246,6 +1247,25 @@ class RetryDrill(Drill):
 # --- workloads ---------------------------------------------------------------------------
 
 
+def _submit_with_policy(
+    url: str, kind: str, tasks: list[dict[str, JsonValue]], policy: RoutingPolicy
+) -> tuple[uuid.UUID, dict[str, Any]]:
+    """Submit ``tasks`` with ``policy`` through ``submit_job``; the job id and the figures.
+
+    Each task carries its ``task_key``, ``payload`` and ``max_attempts``, as the task file
+    ``submit`` writes does.
+    """
+    specs = tuple(
+        TaskSpec(str(task["task_key"]), task["payload"], cast(int, task["max_attempts"]))
+        for task in tasks
+    )
+    began = time.monotonic()
+    with psycopg.connect(url, autocommit=True) as conn:
+        job = submit_job(conn, JobSubmission(kind, specs, routing_policy=policy)).job
+    figures = {"seconds": time.monotonic() - began, "tasks": len(tasks), "file_bytes": 0}
+    return job.id, figures
+
+
 @dataclass(frozen=True, slots=True)
 class DrillWorkload:
     """What a drill submits. ``expected`` is the invoice mix's oracle; an extract drill
@@ -1257,6 +1277,9 @@ class DrillWorkload:
     failed: tuple[str, ...] = ()
     documents: list[Document] | None = None
     staged: StagedForm | None = None  # d5: submitted in the stages form; ``tasks`` is empty
+    # Submitted with this routing policy (DEC-085), through submit_job: the CLI needs the
+    # operator's fleet file for a policy (G4), which describes no drill's workers.
+    routing_policy: RoutingPolicy | None = None
 
     @property
     def widths(self) -> tuple[int, ...]:
@@ -1586,6 +1609,10 @@ def _run_drill_fleet(
         # Submitted before any worker starts, so polling begins before the job does.
         if workload.staged is not None:
             job_id, submission = submit_staged(url, workload.staged, raw_dir)
+        elif workload.routing_policy is not None:
+            job_id, submission = _submit_with_policy(
+                url, KIND_OF[cell.profile], workload.tasks, workload.routing_policy
+            )
         else:
             job_id, submission = submit(url, KIND_OF[cell.profile], workload.tasks, raw_dir)
         for _ in range(cell.workers):

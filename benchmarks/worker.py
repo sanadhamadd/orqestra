@@ -39,6 +39,19 @@ and ``--rate-limit-file`` (always together, extract only) every try first takes 
 of the cell's shared pace (``benchmarks.ratelimit``); the file is created on first use.
 Without them nothing is paced.
 
+A worker that records usage serves a job with a routing policy (DEC-090) when the
+policy fits it: the ``mix`` workload passes its call timeout for each of its routes as
+the worker's ``route_timeouts``, the double's and OpenRouter's alike, because its
+handler applies the policy's caps (``policy_caps``). The ``extract`` workload passes
+none: its handler does not apply them, so its worker refuses every policy job as
+``route_unavailable``. On the double, the ``mix`` workload may serve more routes than
+``route-a`` (``--route``, repeated; the first given is the cheapest), each with its own
+call cap (``--route-cap ID=N``) and recorded prompt version (``--prompt-version ID=V``).
+The route is still chosen by ``choose_route`` alone (DEC-055): a later route is used only
+while the earlier ones are not eligible, and a route whose cap is spent sends its
+invoices to review, never to another route (DEC-088). Without these flags the worker is
+built exactly as before, on ``route-a``.
+
 Before it connects, it checks the provider flags, then with
 ``check_provider_call_budget`` that the call cap, each call's timeout and the
 usage handoffs fit in the execution timeout, and exits 1 if they do not.
@@ -53,9 +66,11 @@ import os
 import sys
 import time
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import timedelta
 from enum import StrEnum
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from pydantic import TypeAdapter, ValidationError
@@ -75,6 +90,7 @@ from benchmarks.live import (
 from benchmarks.provider import SeparatorReader
 from orqestra.calls.provider import Provider
 from orqestra.calls.recording import ProviderCallRecorder
+from orqestra.calls.route_policy import RoutePolicy
 from orqestra.calls.routing import RouteOption
 from orqestra.domain.jobs import JsonValue
 from orqestra.logging import configure_logging
@@ -115,6 +131,156 @@ def parse_duration(text: str) -> timedelta:
     except ValidationError:
         msg = f"not an ISO 8601 duration: {text!r}"
         raise argparse.ArgumentTypeError(msg) from None
+
+
+@dataclass(frozen=True, slots=True)
+class RouteMap:
+    """The routes a ``mix`` worker on the double serves: ids, call caps and prompt versions.
+
+    ``routes`` are in the order given, the first the cheapest. ``caps`` and
+    ``prompt_versions`` name only routes of ``routes``; a route ``caps`` leaves out is
+    bounded by the attempt's cap alone, and one ``prompt_versions`` leaves out records
+    ``PROMPT_VERSION``. Built and checked by ``route_map``.
+    """
+
+    routes: tuple[str, ...] = (ROUTE,)
+    caps: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({}))
+    prompt_versions: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+
+    @property
+    def default(self) -> bool:
+        """Whether this is today's single route, ``route-a``, with no cap or version of its own."""
+        return self.routes == (ROUTE,) and not self.caps and not self.prompt_versions
+
+
+DEFAULT_ROUTES = RouteMap()
+
+
+def add_route_arguments(parser: argparse.ArgumentParser) -> None:
+    """The route flags, shared by this worker and the fault worker (``benchmarks.faults``)."""
+    parser.add_argument(
+        "--route",
+        action="append",
+        metavar="ID",
+        help="mix on the double: a route the double answers, repeated; the first given is "
+        f"the cheapest (default: {ROUTE} only)",
+    )
+    parser.add_argument(
+        "--route-cap",
+        action="append",
+        metavar="ID=N",
+        help="mix on the double: the calls a route may make per attempt, 0 to --cap, repeated "
+        "(default: --cap alone)",
+    )
+    parser.add_argument(
+        "--prompt-version",
+        action="append",
+        metavar="ID=V",
+        help=f"mix on the double: the prompt version a route records, repeated "
+        f"(default: {PROMPT_VERSION})",
+    )
+
+
+def route_flags_given(args: argparse.Namespace) -> bool:
+    return any(getattr(args, name) is not None for name in ("route", "route_cap", "prompt_version"))
+
+
+def _pairs(values: Sequence[str] | None, flag: str, routes: Sequence[str]) -> dict[str, str]:
+    """``ID=VALUE`` entries by route id; each id a route of ``routes``, named once."""
+    pairs: dict[str, str] = {}
+    for value in values or ():
+        route, separator, text = value.partition("=")
+        if not separator or not text:
+            msg = f"{flag} takes ID=VALUE"
+            raise ValueError(msg)
+        if route not in routes:
+            msg = f"{flag} names a route that --route does not give: {route!r}"
+            raise ValueError(msg)
+        if route in pairs:
+            msg = f"{flag} names route {route!r} twice"
+            raise ValueError(msg)
+        pairs[route] = text
+    return pairs
+
+
+def route_map(
+    routes: Sequence[str] | None,
+    caps: Sequence[str] | None,
+    prompt_versions: Sequence[str] | None,
+    *,
+    cap: int,
+) -> RouteMap:
+    """The ``RouteMap`` of the route flags' values; ``ValueError`` naming the flag otherwise.
+
+    A route id follows a routing policy's rule (``RoutePolicy``), so every route a worker
+    serves can be named by a policy. Each cap is a whole number from 0 (never call the
+    route) to ``cap``. A prompt version is checked when the sink is built.
+    """
+    given = tuple(routes) if routes else (ROUTE,)
+    for route in given:
+        try:
+            RoutePolicy(route, timeout_s=1)
+        except ValueError:
+            msg = f"--route {route!r} is not a valid route id"
+            raise ValueError(msg) from None
+    if len(set(given)) != len(given):
+        msg = "--route names a route twice"
+        raise ValueError(msg)
+    checked_caps: dict[str, int] = {}
+    for route, text in _pairs(caps, "--route-cap", given).items():
+        if not (text.isascii() and text.isdigit()) or not 0 <= int(text) <= cap:
+            msg = f"--route-cap for {route!r} must be a whole number from 0 to --cap ({cap})"
+            raise ValueError(msg)
+        checked_caps[route] = int(text)
+    versions = _pairs(prompt_versions, "--prompt-version", given)
+    return RouteMap(given, MappingProxyType(checked_caps), MappingProxyType(versions))
+
+
+def route_refusal(workload: WorkloadName, choice: ProviderChoice, given: bool) -> str | None:
+    """Why the route flags may not run, or ``None``: only the mix on the double takes them."""
+    if given and (workload is not WorkloadName.MIX or choice.openrouter):
+        return (
+            "--route, --route-cap and --prompt-version apply only to the mix workload on the double"
+        )
+    return None
+
+
+def invoice_wiring(
+    readers: Mapping[str, Provider],
+    routes: RouteMap,
+    *,
+    cap: int,
+    call_timeout: timedelta,
+) -> tuple[UsageSink, Handler, Mapping[str, timedelta]]:
+    """The sink, the invoice handler and the ``route_timeouts`` of a worker on the double.
+
+    ``readers`` answers each route of ``routes``. The handler uses ``call_timeout`` for
+    every call, so that is each route's timeout in ``route_timeouts``. With the default
+    routes the sink records the one version ``PROMPT_VERSION``, exactly as before.
+    """
+    if set(readers) != set(routes.routes):
+        msg = "readers must answer exactly the routes of the route map"
+        raise ValueError(msg)
+    providers = dict.fromkeys(routes.routes, PROVIDER)
+    if routes.prompt_versions:
+        versions: str | Mapping[str, str] = {
+            route: routes.prompt_versions.get(route, PROMPT_VERSION) for route in routes.routes
+        }
+    else:
+        versions = PROMPT_VERSION
+    sink = UsageSink([JOB_KIND], providers, prompt_version=versions)
+    handler = invoice_verification_handler(
+        {route: readers[route] for route in routes.routes},
+        [
+            RouteOption(route, frozenset({REQUIRED_CAPABILITY}), estimated_cost_units=index + 1)
+            for index, route in enumerate(routes.routes)
+        ],
+        call_timeout,
+        max_provider_calls_per_attempt=cap,
+        recorder=sink.recorder,
+        route_caps=dict(routes.caps) or None,
+    )
+    return sink, handler, dict.fromkeys(routes.routes, call_timeout)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -180,6 +346,7 @@ def _parser() -> argparse.ArgumentParser:
         "motion; supplier_totals: seconds per item of a part and per input of a combine step "
         f"(0 to {INVOICE_DELAY_MAX:g}; default 0, no wait)",
     )
+    add_route_arguments(parser)
     return parser
 
 
@@ -363,6 +530,7 @@ def build_worker(
     seed: int | None = None,
     pace: ratelimit.RateLimiter | None = None,
     invoice_delay: float = 0.0,
+    routes: RouteMap = DEFAULT_ROUTES,
 ) -> Worker:
     """A worker running one job kind, its provider behind a ``UsageSink``.
 
@@ -374,7 +542,12 @@ def build_worker(
     the per-document retry and, given ``pace``, the cell's shared pace. With an
     ``invoice_delay`` above 0 (the mix only), the handler is ``slowed`` and the worker can
     end that wait on a stop; at 0, the default, both are exactly as without the option.
+    ``routes`` other than the default serve the mix on the double only (``route_refusal``).
+    Every mix worker passes its call timeout per route as ``route_timeouts``.
     """
+    if not routes.default and (workload is not WorkloadName.MIX or choice.openrouter):
+        msg = "only the mix workload on the double serves routes other than the default"
+        raise ValueError(msg)
     if invoice_delay and workload is WorkloadName.EXTRACT:
         msg = "only the mix workload and the supplier_totals workload are slowed"
         raise ValueError(msg)
@@ -400,35 +573,38 @@ def build_worker(
     if pace is not None:
         msg = "only the extract workload is paced"
         raise ValueError(msg)
-    provider: Provider
-    recorder: ProviderCallRecorder
+    sink: UsageSink
+    handler: Handler
+    route_timeouts: Mapping[str, timedelta]
     if choice.openrouter:
         assert budget_file is not None
         assert choice.max_provider_calls is not None
         wired = openrouter_wiring(choice, ROUTE, environ)
         if wiring is not None:
             wiring.append(wired)
-        provider = wired.provider
+        provider: Provider = wired.provider
         sink = UsageSink(
             [JOB_KIND],
             {ROUTE: wired.provider_name},
             {ROUTE: wired.model},
             prompt_version=wired.prompt_version,
         )
-        recorder = BudgetedRecorder(
+        recorder: ProviderCallRecorder = BudgetedRecorder(
             sink.recorder, CallBudget(budget_file, choice.max_provider_calls)
         )
+        handler = invoice_verification_handler(
+            {ROUTE: provider},
+            [RouteOption(ROUTE, frozenset({REQUIRED_CAPABILITY}), estimated_cost_units=1)],
+            call_timeout,
+            max_provider_calls_per_attempt=cap,
+            recorder=recorder,
+        )
+        route_timeouts = {ROUTE: call_timeout}
     else:
-        provider = SeparatorReader()
-        sink = UsageSink([JOB_KIND], {ROUTE: PROVIDER}, prompt_version=PROMPT_VERSION)
-        recorder = sink.recorder
-    handler = invoice_verification_handler(
-        {ROUTE: provider},
-        [RouteOption(ROUTE, frozenset({REQUIRED_CAPABILITY}), estimated_cost_units=1)],
-        call_timeout,
-        max_provider_calls_per_attempt=cap,
-        recorder=recorder,
-    )
+        readers = {route: SeparatorReader() for route in routes.routes}
+        sink, handler, route_timeouts = invoice_wiring(
+            readers, routes, cap=cap, call_timeout=call_timeout
+        )
     connect = functools.partial(connect_supervisor, url, settings)
     if invoice_delay <= 0:
         return Worker(
@@ -436,6 +612,7 @@ def build_worker(
             settings=settings,
             connect=connect,
             usage=sink,
+            route_timeouts=route_timeouts,
         )
     stopping = StopFlag()
     return _SlowMotionWorker(
@@ -444,6 +621,7 @@ def build_worker(
         settings=settings,
         connect=connect,
         usage=sink,
+        route_timeouts=route_timeouts,
     )
 
 
@@ -532,9 +710,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         or workload_refusal(args.workload, choice, args.documents, args.seed)
         or rate_limit_refusal(args.workload, args.rate_limit_per_s, args.rate_limit_file)
         or invoice_delay_refusal(args.workload, args.invoice_delay)
+        or route_refusal(args.workload, choice, route_flags_given(args))
     )
     if refusal is not None:
         return _refuse(refusal)
+    try:
+        routes = route_map(args.route, args.route_cap, args.prompt_version, cap=args.cap)
+    except ValueError as exc:
+        return _refuse(str(exc))
     try:
         settings = WorkerSettings(_env_file=None)
     except ValidationError as exc:
@@ -568,6 +751,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.rate_limit_file is None
         else ratelimit.RateLimiter(args.rate_limit_file, args.rate_limit_per_s),
         invoice_delay=args.invoice_delay,
+        routes=routes,
     )
     if args.invoice_delay > 0:
         logger.info(
