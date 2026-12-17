@@ -117,6 +117,11 @@ COLD_SERVER = "server restart"
 COLD_FIRST_RUN = "first run after the fill"
 READ = "read"
 EXIT_OVER_BUDGET = 4
+# The same limit the shared test-lock scripts use: they start a heavy run only while the
+# 1-minute load is below 8, so a size measured above it ran alongside other heavy work.
+NOISY_LOAD = 8.0
+"""A size whose 1-minute load average was above this before or after it is noisy: other
+work shared the machine, so its figures may be contaminated."""
 # Every tracked page ends with the repository's one line (tests/unit/test_copyright_line.py).
 COPYRIGHT = "<!-- Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE. -->"
 FAILURE_KINDS = ("transient", "permanent", "unclassified")
@@ -612,6 +617,14 @@ def load_average() -> list[float]:
     return [round(value, 2) for value in os.getloadavg()]
 
 
+def noisy(load_before: Sequence[float], load_after: Sequence[float]) -> bool:
+    """Whether the 1-minute load was above ``NOISY_LOAD`` before or after a size.
+
+    It informs only: a noisy size is still measured, recorded and rendered.
+    """
+    return load_before[0] > NOISY_LOAD or load_after[0] > NOISY_LOAD
+
+
 class Server:
     """How the tool reaches the measured schema, and how it empties the server's cache."""
 
@@ -661,16 +674,26 @@ def over_budget(tasks: int, statements: Mapping[str, Mapping[str, Any]]) -> list
 
 
 def measure_size(
-    server: Server, target: str, s: Shape, *, runs: int, warmups: int
+    server: Server,
+    target: str,
+    s: Shape,
+    *,
+    runs: int,
+    warmups: int,
+    load: Callable[[], list[float]] = load_average,
 ) -> dict[str, Any]:
-    """One size: fill the empty, migrated schema ``target`` names, then measure the read on it."""
+    """One size: fill the empty, migrated schema ``target`` names, then measure the read on it.
+
+    ``load`` reads the load averages before and after; the size is ``noisy`` when either
+    1-minute figure is above ``NOISY_LOAD``.
+    """
     if isinstance(runs, bool) or not isinstance(runs, int) or runs < 1:
         msg = "runs must be a positive integer"
         raise ValueError(msg)
     if isinstance(warmups, bool) or not isinstance(warmups, int) or warmups < 0:
         msg = "warmups must be a non-negative integer"
         raise ValueError(msg)
-    load_before = load_average()
+    load_before = load()
     started = time.perf_counter()
     with psycopg.connect(target, autocommit=True) as conn:
         t0 = fill(conn, s)
@@ -711,6 +734,7 @@ def measure_size(
             time_read(conn)
         warm_read = [time_read(conn)[0] for _ in range(runs)]
         _, snapshot = time_read(conn)
+    load_after = load()
     observed = observed_figures(snapshot)
     expected = expected_figures(s)
     if observed != expected:
@@ -723,7 +747,8 @@ def measure_size(
         "fill_s": round(fill_s, 1),
         "tables": sizes,
         "load_before": load_before,
-        "load_after": load_average(),
+        "load_after": load_after,
+        "noisy": noisy(load_before, load_after),
         "statements": statements,
         "read": {"cold": cold[READ], "warm_ms": distribution(warm_read)},
         "figures": observed,
@@ -837,6 +862,15 @@ def validate_record(record: object) -> None:
             load = measurement.get(field)
             if not isinstance(load, list) or len(load) != 3:
                 _fail(f"{field} must hold the three load averages")
+                return
+        # A record made before the flag existed has no "noisy": it is accepted, and shown
+        # as not recorded. A present flag must agree with the loads it is derived from.
+        if "noisy" in measurement:
+            flag = measurement["noisy"]
+            if not isinstance(flag, bool):
+                _fail("noisy must be true or false")
+            elif flag != noisy(measurement["load_before"], measurement["load_after"]):
+                _fail("noisy must agree with the 1-minute load before and after")
         over = measurement.get("over_budget")
         if not isinstance(over, list) or not set(over) <= set(STATEMENTS):
             _fail("over_budget must list statement names")
@@ -870,6 +904,18 @@ def _figures_line(figures: Mapping[str, Any]) -> str:
         f"finished in the window {sum(finished.values())} "
         f"({', '.join(f'{state} {count}' for state, count in finished.items())})"
     )
+
+
+def _noisy_line(measurement: Mapping[str, Any]) -> str:
+    flag = measurement.get("noisy")
+    if flag is None:
+        return "- **Noisy:** not recorded (this run predates the flag)."
+    if flag:
+        return (
+            f"- **Noisy: yes.** The 1-minute load was above {NOISY_LOAD:g} before or after this "
+            "size, so other work shared the machine and these figures may be contaminated."
+        )
+    return f"- **Noisy:** no (1-minute load at most {NOISY_LOAD:g} before and after)."
 
 
 def render_markdown(record: Mapping[str, Any]) -> str:
@@ -926,7 +972,7 @@ def render_markdown(record: Mapping[str, Any]) -> str:
     for measurement in record["measurements"]:
         tables = measurement["tables"]
         lines += [
-            f"## {measurement['tasks']:,} tasks",
+            f"## {measurement['tasks']:,} tasks{' (noisy)' if measurement.get('noisy') else ''}",
             "",
             "- **Rows:** "
             + ", ".join(
@@ -936,6 +982,7 @@ def render_markdown(record: Mapping[str, Any]) -> str:
             + ".",
             f"- **Fill:** {measurement['fill_s']} s. **Load average** (1, 5, 15 min): "
             f"{measurement['load_before']} before, {measurement['load_after']} after.",
+            _noisy_line(measurement),
             "- **The read's figures, checked against the fill:** "
             + _figures_line(measurement.get("figures", {}))
             + ".",

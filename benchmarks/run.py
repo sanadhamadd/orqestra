@@ -181,7 +181,10 @@ from orqestra.domain.states import TERMINAL_TASK_STATES, AttemptState, TaskState
 from orqestra.persistence.jobs import get_job_progress, submit_job
 from orqestra.persistence.lifecycle import complete_attempt, start_attempt
 from orqestra.persistence.migrate import migrate
-from orqestra.persistence.stages import _LOCK_BLOCKED, read_combine_inputs
+from orqestra.persistence.stages import (
+    _LOCK_BLOCKED,  # private on purpose: timing the release's own statement, it cannot drift
+    read_combine_inputs,
+)
 from orqestra.worker.builtin import ECHO, WAIT
 from orqestra.worker.fence import ExitCode
 from orqestra.worker.settings import WorkerSettings
