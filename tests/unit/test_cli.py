@@ -48,6 +48,7 @@ from orqestra.persistence.jobs import (
     SubmissionResult,
 )
 from orqestra.persistence.migrate import MigrationError
+from orqestra.persistence.shared_data import SharedDataTooLargeError
 from orqestra.worker.runtime import connect_supervisor
 from orqestra.workloads.invoice.summary import Anomaly, AnomalyCode, InvoiceJobSummary
 
@@ -510,7 +511,9 @@ class Database:
         self.progress: JobProgress | None = None
         self.stages: tuple[StageProgress, ...] = ()
         self.top_result: JsonValue | None = None
+        self.shared_bytes: int | None = None
         monkeypatch.setattr(psycopg, "connect", self._connect)
+        monkeypatch.setattr(cli, "read_job_for_attempt", self._read_job_for_attempt)
         monkeypatch.setattr(cli, "verify_current", self._verify)
         monkeypatch.setattr(cli, "submit_job", self._submit)
         monkeypatch.setattr(cli, "get_job_stages", self._get_job_stages)
@@ -540,6 +543,12 @@ class Database:
         if self.progress is None:
             return None
         return JobRead(self.result.job, CREATED_AT, self.progress, self.stages)
+
+    def _read_job_for_attempt(
+        self, conn: object, job_id: uuid.UUID
+    ) -> tuple[Job, int | None] | None:
+        assert self.verified == 1, "read before the schema check"
+        return None if self.progress is None else (self.result.job, self.shared_bytes)
 
     def _get_job_result(self, conn: object, job_id: uuid.UUID) -> JobRead | None:
         read = self._get_job_stages(conn, job_id)
@@ -697,7 +706,12 @@ def test_job_submit_reads_standard_input_for_a_dash(
             "TASKS_FILE is not valid JSON: an object repeats a key",
         ),
         ("[" * 100_000 + "]" * 100_000, "TASKS_FILE is nested too deeply"),
-        ({"tasks": TASKS}, "the staged job has unknown fields ['tasks']"),
+        (
+            {"tasks": TASKS, "items": []},
+            "the task list has unknown fields ['items']; allowed: ['shared', 'tasks']",
+        ),
+        ({"tasks": {"SECRET": 1}}, "tasks must be a JSON array"),
+        ({"tasks": TASKS, "shared": ["SECRET"]}, "shared must be a JSON object"),
         (7, "TASKS_FILE must hold a JSON array of tasks, or a staged job's JSON object"),
         ([], "a job submission needs at least one task"),
         (["a"], "task 0 must be a JSON object"),
@@ -2167,6 +2181,110 @@ def test_job_usage_help_says_the_cap_does_not_override_stored_caps(
         main(["job", "usage", "--help"])
     help_text = " ".join(capsys.readouterr().out.split())
     assert "the stored caps are checked instead, and this value is unused" in help_text
+
+
+# --- shared data (P1b-3) -------------------------------------------------------------------
+
+SHARED_DATA: dict[str, Any] = {"rates": {"EUR": 1}, "note": "for every task"}
+
+
+def test_the_task_list_form_carries_shared_data_to_submit_job(
+    job_env: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = Database(job_env)
+    document = {"tasks": TASKS, "shared": SHARED_DATA}
+    argv = ["job", "submit", "--kind", "k", "--max-attempts", "5", tasks_file(tmp_path, document)]
+    out = job_output(capsys, argv, 0)
+    assert "shared" not in json.dumps(out)
+    [submission] = db.submissions
+    assert submission.shared == SHARED_DATA
+    assert [t.task_key for t in submission.tasks] == ["invoice-1", "invoice-2"]
+
+
+def test_the_task_list_object_form_without_shared_data_is_the_array_form(
+    job_env: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = Database(job_env)
+    for document in ({"tasks": TASKS}, TASKS):
+        db.verified = 0  # one schema check per command
+        argv = ["job", "submit", "--kind", "k", "--max-attempts", "5"]
+        job_output(capsys, [*argv, tasks_file(tmp_path, document)], 0)
+    first, second = db.submissions
+    assert first == second
+    assert first.shared is None
+
+
+def test_the_staged_form_carries_shared_data_to_submit_job(
+    job_env: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = Database(job_env)
+    argv = ["job", "submit", "--kind", "supplier_totals", "--max-attempts", "2"]
+    job_output(capsys, [*argv, tasks_file(tmp_path, STAGED | {"shared": SHARED_DATA})], 0)
+    [submission] = db.submissions
+    assert submission.shared == SHARED_DATA
+    assert submission.max_result_bytes == 4096
+
+
+def deep(depth: int) -> dict[str, Any]:
+    value: dict[str, Any] = {"SECRET": 1}
+    for _ in range(depth - 1):
+        value = {"k": value}
+    return value
+
+
+@pytest.mark.parametrize(
+    ("document", "error"),
+    [
+        ({"tasks": TASKS, "shared": "SECRET"}, "shared must be a JSON object"),
+        (STAGED | {"shared": ["SECRET"]}, "shared must be a JSON object"),
+        ({"tasks": TASKS, "shared": deep(65)}, "shared data is nested deeper than 64 levels"),
+        ({"tasks": TASKS, "shared": {"s": "SECRET\u0000"}}, None),
+    ],
+)
+def test_bad_shared_data_is_refused_before_the_database_and_never_quoted(
+    job_env: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    document: object,
+    error: str | None,
+) -> None:
+    Database(job_env, allowed=False)
+    argv = ["job", "submit", "--kind", "supplier_totals", "--max-attempts", "2"]
+    message = job_output(capsys, [*argv, tasks_file(tmp_path, document)], 1)["error"]
+    assert "SECRET" not in message
+    if error is not None:
+        assert message == error
+
+
+def test_shared_data_too_large_as_stored_is_one_fixed_line(
+    job_env: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = Database(job_env)
+
+    def too_large(conn: object, submission: JobSubmission) -> SubmissionResult:
+        db.submissions.append(submission)
+        raise SharedDataTooLargeError
+
+    job_env.setattr(cli, "submit_job", too_large)
+    document = {"tasks": TASKS, "shared": {"s": "SECRET"}}
+    argv = ["job", "submit", "--kind", "k", "--max-attempts", "5", tasks_file(tmp_path, document)]
+    assert job_output(capsys, argv, 1)["error"] == (
+        "shared data is larger than 1048576 bytes as stored"
+    )
+
+
+def test_job_status_prints_the_shared_data_size_only_when_there_is_some(
+    job_env: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = Database(job_env)
+    counts = dict.fromkeys(TaskState, 0) | {TaskState.QUEUED: 1}
+    db.progress = JobProgress(JOB_ID, JobStatus.QUEUED, MappingProxyType(counts))
+    plain = job_output(capsys, ["job", "status", str(JOB_ID)], 0)
+    assert "shared_data_bytes" not in plain
+    db.shared_bytes = 42
+    db.verified = 0  # one schema check per command
+    shared = job_output(capsys, ["job", "status", str(JOB_ID)], 0)
+    assert shared == plain | {"shared_data_bytes": 42}
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

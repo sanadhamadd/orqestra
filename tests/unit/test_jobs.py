@@ -26,6 +26,7 @@ from orqestra.domain.jobs import (
     JobProgress,
     JobStatus,
     JobSubmission,
+    JsonValue,
     Task,
     TaskSpec,
     derive_job_status,
@@ -536,6 +537,62 @@ def test_the_domain_import_scan_catches_what_it_is_meant_to(
     source: str, expected: set[str]
 ) -> None:
     assert outside_imports(source) == expected
+
+
+# --- shared data (P1b-3) -----------------------------------------------------------------
+
+
+def test_a_submission_has_no_shared_data_unless_given_some() -> None:
+    assert JobSubmission("k", (spec("a"),)).shared is None
+    data: dict[str, JsonValue] = {"rates": {"EUR": 1}}
+    carried = JobSubmission("k", (spec("a"),), shared=data)
+    assert carried.shared is data
+    assert carried == JobSubmission("k", (spec("a"),), shared={"rates": {"EUR": 1}})
+    assert carried != JobSubmission("k", (spec("a"),))
+
+
+def nested(depth: int) -> dict[str, Any]:
+    value: dict[str, Any] = {}
+    for _ in range(depth - 1):
+        value = {"k": value}
+    return value
+
+
+@pytest.mark.parametrize(
+    ("shared", "error"),
+    [
+        pytest.param(["SECRET"], TypeError, id="not-an-object"),
+        pytest.param({1: "SECRET"}, TypeError, id="key-not-str"),
+        pytest.param({"n": float("nan")}, ValueError, id="nan"),
+        pytest.param({"n": float("inf")}, ValueError, id="infinity"),
+        pytest.param({"s": "SECRET\x00"}, ValueError, id="nul"),
+        pytest.param({"s": "SECRET\ud800"}, ValueError, id="lone-surrogate"),
+        pytest.param(nested(65), ValueError, id="too-deep"),
+    ],
+)
+def test_shared_data_is_checked_by_check_shared_data_and_never_quoted(
+    shared: object, error: type[Exception]
+) -> None:
+    with pytest.raises(error) as raised:
+        JobSubmission("k", (spec("a"),), shared=shared)  # type: ignore[arg-type]
+    assert "SECRET" not in str(raised.value)
+
+
+def test_shared_data_at_the_depth_limit_is_accepted() -> None:
+    JobSubmission("k", (spec("a"),), shared=nested(64))
+
+
+def test_shared_data_combines_with_stages_and_a_policy() -> None:
+    plan = plan_staged_job([{"n": 1}, {"n": 2}], batch_size=1, fan_in=2, max_attempts=3, params={})
+    submission = JobSubmission(
+        "k",
+        plan,
+        max_result_bytes=10,
+        max_combine_input_bytes=20,
+        routing_policy=ROUTING,
+        shared={"a": 1},
+    )
+    assert submission.shared == {"a": 1}
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

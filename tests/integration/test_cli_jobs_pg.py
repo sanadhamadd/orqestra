@@ -26,6 +26,7 @@ from orqestra.cli import main, summary_document, usage_document
 from orqestra.domain.jobs import AttemptSucceeded
 from orqestra.domain.leases import LeasePolicy
 from orqestra.domain.retry import RetryPolicy
+from orqestra.domain.shared import MAX_SHARED_DATA_BYTES
 from orqestra.domain.states import TaskState
 from orqestra.persistence.jobs import list_tasks
 from orqestra.persistence.lifecycle import claim_next_attempt, complete_attempt
@@ -485,6 +486,61 @@ def test_a_database_error_during_a_read_is_reported_without_its_message(
     out = run(capsys, "job", "usage", str(task.job_id), code=1)
 
     assert out["error"] == "the database request failed (UndefinedTable, SQLSTATE 42P01)"
+
+
+# --- shared data (P1b-3) -------------------------------------------------------------------
+
+
+def shared_size(db: Conn, job_id: str) -> int | None:
+    row = db.execute(
+        "SELECT size_bytes FROM job_shared_data WHERE job_id = %s", (job_id,)
+    ).fetchone()
+    return None if row is None else int(row[0])
+
+
+def test_the_task_list_form_stores_shared_data_and_status_shows_its_size(
+    cli_env: Conn, write_tasks: Callable[[object], str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    shared = {"rates": {"EUR": 1}, "note": "SECRET-CONTENT"}
+    out = submit(capsys, write_tasks({"tasks": TASKS, "shared": shared}), "--max-attempts", "3")
+    size = shared_size(cli_env, out["job_id"])
+    assert size is not None
+    status = run(capsys, "job", "status", out["job_id"])
+    assert status["shared_data_bytes"] == size
+    assert "SECRET-CONTENT" not in json.dumps(status)
+
+
+def test_status_of_a_job_without_shared_data_is_unchanged(
+    cli_env: Conn, write_tasks: Callable[[object], str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = submit(capsys, write_tasks(TASKS), "--max-attempts", "3")
+    status = run(capsys, "job", "status", out["job_id"])
+    assert "shared_data_bytes" not in status
+    assert shared_size(cli_env, out["job_id"]) is None
+
+
+def test_shared_data_over_the_bound_is_refused_and_stores_nothing(
+    cli_env: Conn, write_tasks: Callable[[object], str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    shared = {"s": "SECRET" + "x" * MAX_SHARED_DATA_BYTES}
+    path = write_tasks({"tasks": TASKS, "shared": shared})
+    out = submit(capsys, path, "--max-attempts", "3", code=1)
+    assert out["error"] == f"shared data is larger than {MAX_SHARED_DATA_BYTES} bytes as stored"
+    assert job_count(cli_env) == 0
+
+
+def test_a_replay_with_other_shared_data_is_refused_through_the_cli(
+    cli_env: Conn, write_tasks: Callable[[object], str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    options = ("--max-attempts", "3", "--idempotency-key", "shared-k")
+    first = submit(capsys, write_tasks({"tasks": TASKS, "shared": {"a": 1}}), *options)
+    again = submit(capsys, write_tasks({"tasks": TASKS, "shared": {"a": 1.0}}), *options)
+    assert (again["job_id"], again["created"]) == (first["job_id"], False)
+    refused = submit(capsys, write_tasks(TASKS), *options, code=1)
+    assert refused["error"] == (
+        f"idempotency key is already used by job {first['job_id']} with different content"
+    )
+    assert job_count(cli_env) == 1
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.
