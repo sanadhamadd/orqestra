@@ -1,8 +1,8 @@
 """Migration 0009 (shared job data) against real PostgreSQL.
 
 The upgrade starts from a populated schema at the migration before it. It must keep
-every stored row, add one append-only table, take no lock on ``tasks``, let a plain
-reader of ``jobs`` pass, and fail at once, changing nothing, while another session
+every stored row, add one append-only table, take no lock on ``tasks``, let a plain or
+row-locking reader of ``jobs`` pass, and fail at once, changing nothing, while another session
 writes ``jobs``. The migration is found by name, so these tests hold whatever number
 it has when its batch is initialised.
 """
@@ -146,8 +146,12 @@ def test_fails_at_once_while_a_session_writes_jobs_and_rolls_back(
         "LOCK TABLE tasks IN ACCESS EXCLUSIVE MODE",
         # A plain reader of jobs holds ACCESS SHARE, which SHARE ROW EXCLUSIVE allows.
         "SELECT count(*) FROM jobs",
+        # A row-locking reader holds ROW SHARE, which SHARE ROW EXCLUSIVE allows and
+        # EXCLUSIVE does not: these two cases are the ones that pin the lock's mode.
+        "SELECT id FROM jobs FOR SHARE",
+        "SELECT id FROM jobs FOR KEY SHARE",
     ],
-    ids=["tasks-access-exclusive", "jobs-reader"],
+    ids=["tasks-access-exclusive", "jobs-reader", "jobs-for-share", "jobs-for-key-share"],
 )
 def test_a_session_that_does_not_write_jobs_does_not_stop_the_upgrade(
     schema_url: str, at_previous: Conn, hold: str
