@@ -60,6 +60,12 @@ class JobSubmission:
     reporting, DEC-085), already checked when it was built. It is stored with the job
     and is part of the submission's identity under its key, compared as stored
     (``jsonb`` equality). It is independent of stages: a staged job may carry one.
+
+    ``shared`` is the job's optional shared data: one JSON object every task of the job
+    can read (shared job data, PLAN-P1b). It is checked here by ``check_shared_data``;
+    its size is measured only by the database, as stored. Like the policy, it is part of
+    the submission's identity under its key, compared as stored (``jsonb`` equality),
+    and it combines with stages and a policy.
     """
 
     kind: str
@@ -68,6 +74,7 @@ class JobSubmission:
     max_result_bytes: int | None = None
     max_combine_input_bytes: int | None = None
     routing_policy: RoutingPolicy | None = None
+    shared: Mapping[str, JsonValue] | None = None
 
     def __post_init__(self) -> None:
         if not self.tasks:
@@ -88,6 +95,12 @@ class JobSubmission:
         if policy is not None and not isinstance(policy, RoutingPolicy):
             msg = f"routing_policy must be a RoutingPolicy or None, not {type(policy).__name__}"
             raise TypeError(msg)
+        if self.shared is not None:
+            # orqestra.domain.shared imports JsonValue from this module, so it is
+            # imported here, once this module has finished loading.
+            from orqestra.domain.shared import check_shared_data
+
+            check_shared_data(self.shared)
 
 
 INT4_MAX = 2**31 - 1

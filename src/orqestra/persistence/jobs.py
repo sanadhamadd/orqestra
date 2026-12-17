@@ -191,6 +191,16 @@ def submit_job(conn: Conn, submission: JobSubmission) -> SubmissionResult:
     ``job_routing_policies`` exists (``to_regclass``, which names no relation the
     parser must find): a schema from before 0008 can hold no stored policy, so a
     plain replay still works there, as the old-schema tests require.
+
+    Shared data follows the same rules (PLAN-P1b 2.2). It is stored with
+    ``insert_shared_data`` in the job's transaction; above the schema's size bound that
+    raises ``SharedDataTooLargeError`` (``orqestra.persistence.shared_data``) and the
+    whole submission is rolled back. A job without shared data sends no statement
+    naming ``job_shared_data`` on its insert path. A replay compares shared data by
+    ``jsonb`` equality (``same_shared_data``) after the policy: a different object, or
+    shared data on one side only, is ``IdempotencyConflictError``. A replay with shared
+    data needs the 0009 schema; one without it learns from the same table check whether
+    ``job_shared_data`` exists.
     """
     job_id = uuid.uuid4()
     key = submission.idempotency_key
@@ -220,6 +230,12 @@ def submit_job(conn: Conn, submission: JobSubmission) -> SubmissionResult:
                 cur.execute(_INSERT_JOB_STAGES, (job_id, ordered, [widths[s] for s in ordered]))
             if submission.routing_policy is not None:
                 insert_routing_policy(cur, job_id, submission.routing_policy)
+            if submission.shared is not None:
+                # Imported here: orqestra.persistence.shared_data builds its job read from
+                # this module's _JOB_COLUMNS, so a module-level import would be circular.
+                from orqestra.persistence.shared_data import insert_shared_data
+
+                insert_shared_data(cur, job_id, submission.shared)
             result = SubmissionResult(Job(job_id, submission.kind, key, inserted[0]), True)
         else:
             params: dict[str, object] = {
@@ -242,7 +258,7 @@ def submit_job(conn: Conn, submission: JobSubmission) -> SubmissionResult:
                 raise RuntimeError(msg)
             *columns, same_content = row
             existing = Job(*columns)
-            if not same_content or not _same_policy(cur, existing.id, submission):
+            if not same_content or not _same_extras(cur, existing.id, submission):
                 raise IdempotencyConflictError(key, existing.id)
             result = SubmissionResult(existing, False)
     logger.info(
@@ -252,20 +268,34 @@ def submit_job(conn: Conn, submission: JobSubmission) -> SubmissionResult:
     return result
 
 
-# The policy table's existence, by name only: a schema from before 0008 has none.
-_HAS_POLICY_TABLE = "SELECT to_regclass('job_routing_policies') IS NOT NULL"
+# The tables' existence, by name only: a schema from before 0008 has neither, and one
+# at 0008 has no job_shared_data. to_regclass names no relation the parser must find.
+_HAS_EXTRA_TABLES = (
+    "SELECT to_regclass('job_routing_policies') IS NOT NULL,"
+    " to_regclass('job_shared_data') IS NOT NULL"
+)
 
 
-def _same_policy(cur: Cursor, job_id: uuid.UUID, submission: JobSubmission) -> bool:
-    """Whether a replay's policy equals the stored one (``jsonb`` equality, DEC-085).
+def _same_extras(cur: Cursor, job_id: uuid.UUID, submission: JobSubmission) -> bool:
+    """Whether a replay's policy and shared data equal the stored ones (``jsonb`` equality).
 
-    Without a policy and without the 0008 table, nothing can be stored, so they agree.
+    A side the request lacks is compared only if its table exists: without the table,
+    nothing of that kind can be stored, so the two agree. The table check is one
+    statement, sent whenever the request lacks either (a replay with a policy but no
+    shared data must not name ``job_shared_data`` on a schema at 0008).
     """
-    if submission.routing_policy is None:
-        row = cur.execute(_HAS_POLICY_TABLE).fetchone()
-        if row is None or not row[0]:
-            return True
-    return same_stored_policy(cur, job_id, submission.routing_policy)
+    policy, shared = submission.routing_policy, submission.shared
+    has_policies = has_shared = True
+    if policy is None or shared is None:
+        row = cur.execute(_HAS_EXTRA_TABLES).fetchone()
+        has_policies, has_shared = (False, False) if row is None else (bool(row[0]), bool(row[1]))
+    if (policy is not None or has_policies) and not same_stored_policy(cur, job_id, policy):
+        return False
+    if shared is None and not has_shared:
+        return True
+    from orqestra.persistence.shared_data import same_shared_data  # circular at module level
+
+    return same_shared_data(cur, job_id, shared)
 
 
 def get_job(conn: Conn, job_id: uuid.UUID) -> Job | None:
