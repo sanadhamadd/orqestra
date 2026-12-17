@@ -19,6 +19,7 @@ from typing import Any, cast
 
 import pytest
 
+from orqestra.calls.route_policy import RoutePolicy, RoutingPolicy
 from orqestra.domain.errors import PermanentError, TransientError
 from orqestra.domain.jobs import (
     AttemptCancelled,
@@ -39,6 +40,7 @@ from orqestra.worker.handlers import (
     outcome_of_exception,
     outcome_of_result,
     refuse_missing_stage,
+    refuse_routing_policy,
     run_handler,
     storable_text,
 )
@@ -81,7 +83,9 @@ def test_the_context_carries_no_database_connection_and_is_frozen() -> None:
         "cancellation",
         "stage",
         "inputs",
+        "routing_policy",
     }
+    assert ctx.routing_policy is None  # a plain job's context is unchanged (DEC-090)
     with pytest.raises(dataclasses.FrozenInstanceError):
         ctx.kind = "other"  # type: ignore[misc]
 
@@ -892,6 +896,77 @@ def test_the_refusing_handler_fails_the_task_permanently(stage: int | None, reas
     assert reason in outcome.error_message
     assert "'totals'" in outcome.error_message
     assert issubclass(StageHandlerMissing, PermanentError)
+
+
+# --- routing policies (DEC-090) ---------------------------------------------------
+
+UNAVAILABLE = "orqestra.worker.handlers.RouteUnavailable"
+EXCEEDS = "orqestra.worker.handlers.RoutingPolicyExceedsTiming"
+SECRET_POLICY = RoutingPolicy(
+    (RoutePolicy("reader", 37, max_calls_per_attempt=41, prompt_version="pv-zz9"),), 43, 3
+)
+
+
+def test_a_context_carries_the_routing_policy_it_is_given() -> None:
+    ctx = TaskContext(
+        uuid.uuid4(),
+        uuid.uuid4(),
+        1,
+        "invoice",
+        CancellationSignal(threading.Event()),
+        routing_policy=SECRET_POLICY,
+    )
+    assert ctx.routing_policy is SECRET_POLICY
+
+
+@pytest.mark.parametrize("bad", [{"routes": []}, "policy", 0])
+def test_a_context_refuses_a_routing_policy_that_is_not_one(bad: object) -> None:
+    with pytest.raises(TypeError, match="routing_policy must be a RoutingPolicy or None"):
+        TaskContext(
+            uuid.uuid4(),
+            uuid.uuid4(),
+            1,
+            "invoice",
+            CancellationSignal(threading.Event()),
+            routing_policy=bad,  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize(
+    ("code", "route", "error_type", "words"),
+    [
+        ("route_unavailable", "reader", UNAVAILABLE, "cannot serve route 'reader'"),
+        ("routing_policy_exceeds_timing", "reader", EXCEEDS, "route 'reader'"),
+        ("routing_policy_exceeds_timing", None, EXCEEDS, "the attempt's calls"),
+    ],
+)
+def test_the_refusing_handler_fails_permanently_naming_the_worker_and_the_route(
+    code: str, route: str | None, error_type: str, words: str
+) -> None:
+    handler = refuse_routing_policy(code, "worker-7", route)
+    ctx = TaskContext(
+        uuid.uuid4(),
+        uuid.uuid4(),
+        1,
+        "invoice",
+        CancellationSignal(threading.Event()),
+        routing_policy=SECRET_POLICY,  # even a context with the policy: none of it is quoted
+    )
+    outcome = run_handler(handler, ctx, {"offset": 0, "items": []})
+    assert isinstance(outcome, AttemptFailed)
+    assert outcome.kind is FailureKind.PERMANENT
+    assert outcome.error_type == error_type
+    message = outcome.error_message
+    assert message is not None
+    assert "worker-7" in message
+    assert words in message
+    for value in ("37", "41", "43", "pv-zz9"):  # the policy's timeout, caps and version
+        assert value not in message
+
+
+def test_the_refusing_handler_takes_only_a_refusal_code() -> None:
+    with pytest.raises(ValueError, match="refusal code"):
+        refuse_routing_policy("stage_handler_missing", "worker-7", None)
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

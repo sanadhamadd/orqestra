@@ -42,6 +42,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import NoReturn, cast
 
+from orqestra.calls.route_policy import RoutingPolicy
 from orqestra.domain.errors import PermanentError
 from orqestra.domain.jobs import (
     AttemptCancelled,
@@ -109,6 +110,11 @@ class TaskContext:
     (stage 1 or more): its inputs' ``(task_key, result)`` pairs, in the order its
     payload lists them. The pairs are a tuple, but the results are not deep-frozen,
     so a handler must treat them as read-only, as it does its payload.
+
+    ``routing_policy`` is the job's stored routing policy, set only when the worker
+    read it before the handler started and the policy fits this worker (DEC-090):
+    a worker with a usage sink, for a kind the sink covers. It is ``None`` otherwise,
+    so a plain job's context is unchanged. The policy is frozen.
     """
 
     task_id: uuid.UUID
@@ -118,10 +124,18 @@ class TaskContext:
     cancellation: CancellationSignal
     stage: int | None = None
     inputs: tuple[tuple[str, JsonValue], ...] | None = None
+    routing_policy: RoutingPolicy | None = None
 
     def __post_init__(self) -> None:
         _require_signal(self.cancellation)
         _check_stage_and_inputs(self.stage, self.inputs)
+        policy: object = self.routing_policy  # an untyped caller may pass anything
+        if policy is not None and not isinstance(policy, RoutingPolicy):
+            msg = (
+                "TaskContext.routing_policy must be a RoutingPolicy or None, "
+                f"got {type(policy).__name__}"
+            )
+            raise TypeError(msg)
 
 
 def _check_stage_and_inputs(stage: object, inputs: object) -> None:
@@ -193,6 +207,52 @@ def refuse_missing_stage(context: TaskContext, payload: JsonValue) -> JsonValue:
             f"{context.stage}"
         )
     raise StageHandlerMissing(reason)
+
+
+class RouteUnavailable(PermanentError):  # noqa: N818 - the name is the stored error_type
+    """This worker has no provider or call timeout for a route of the job's routing policy."""
+
+
+class RoutingPolicyExceedsTiming(PermanentError):  # noqa: N818 - the name is the stored error_type
+    """The job's routing policy does not fit this worker's call timeouts or execution time."""
+
+
+ROUTE_UNAVAILABLE = "route_unavailable"
+EXCEEDS_TIMING = "routing_policy_exceeds_timing"
+_REFUSALS: dict[str, type[PermanentError]] = {
+    ROUTE_UNAVAILABLE: RouteUnavailable,
+    EXCEEDS_TIMING: RoutingPolicyExceedsTiming,
+}
+
+
+def refuse_routing_policy(code: str, worker_id: str, route_id: str | None) -> Handler:
+    """The fixed handler for a task whose routing policy this worker cannot serve (DEC-090).
+
+    ``code`` is a refusal code of ``orqestra.worker.usage.RefusalCode``, as its value:
+    ``route_unavailable`` or ``routing_policy_exceeds_timing``. The handler makes no
+    provider call and raises the matching permanent error, so the task fails through
+    the normal completion path, as ``refuse_missing_stage`` does, and the worker keeps
+    running. Its message names the worker and the route (or the attempt's calls as a
+    whole), never a value of the policy.
+    """
+    try:
+        error = _REFUSALS[code]
+    except KeyError:
+        msg = "code must be a routing policy refusal code"
+        raise ValueError(msg) from None
+    what = "the attempt's calls" if route_id is None else f"route {route_id!r}"
+    if error is RouteUnavailable:
+        reason = f"worker {worker_id!r} cannot serve {what} of the job's routing policy"
+    else:
+        reason = (
+            f"worker {worker_id!r} cannot serve {what} of the job's routing policy "
+            "within its timing"
+        )
+
+    def refuse(context: TaskContext, payload: JsonValue) -> JsonValue:
+        raise error(reason)
+
+    return refuse
 
 
 class HandlerCancelled(Exception):  # noqa: N818 - it reports a stop, not an error
