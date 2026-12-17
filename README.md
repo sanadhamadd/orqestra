@@ -40,6 +40,7 @@ recovered, and what a 10-hour test with a real AI model measured.
 - [Performance](#performance)
 - [Quickstart](#quickstart): [Database](#database), [A complete run with a diagnostic worker](#a-complete-run-with-a-diagnostic-worker)
 - [Using Orqestra](#using-orqestra): the full reference, in [docs/usage.md](docs/usage.md)
+- [Fleet health](#fleet-health): alerts and metrics, in [docs/observability.md](docs/observability.md)
 - [Known limitations](#known-limitations), listed in [docs/limitations.md](docs/limitations.md)
 - [Engineering process](#engineering-process)
 - [Licence](#licence)
@@ -93,7 +94,10 @@ summarises the measured throughput; every table, the latency and the measured li
   when a database call stalls or ownership cannot be confirmed, and graceful shutdown on SIGTERM or SIGINT.
 - A CLI: `orqestra version`, `health`, `migrate`, `worker run` (built-in diagnostic handlers and the staged
   `supplier_totals` workload), `job submit` (a task list or a staged job's plan), `job status` (per stage for a
-  staged job), `job result`, `job summary` and `job usage`.
+  staged job), `job result`, `job summary`, `job usage`, `fleet status` and `fleet metrics`.
+- Fleet health from one read-only snapshot: queue depth and age per kind, recovery lag, deadline pressure, failures
+  and revocations, with findings that `orqestra fleet status --check` turns into an exit code and metrics text for a
+  scraper, without a service ([docs/observability.md](docs/observability.md), DEC-085).
 - A synthetic invoice workload: verification rules, a batch handler, a job summary, an append-only provider usage
   ledger with a durable worker usage sink, and a usage report that cross-checks the summary.
 - An OpenRouter adapter, wired only into the benchmark worker behind an opt-in (DEC-071).
@@ -284,7 +288,15 @@ stored result is its payload.
 
 The full reference is in [docs/usage.md](docs/usage.md): submitting jobs, partitioning items into tasks,
 running attempts, retry backoff, task handlers, the worker runtime, the invoice workload, the provider usage
-ledger and report, the OpenRouter adapter, verification and running the benchmarks.
+ledger and report, the OpenRouter adapter, fleet health, verification and running the benchmarks.
+
+## Fleet health
+
+`orqestra fleet status` prints the whole fleet's health as one JSON line from one read-only snapshot: queue depth
+and age per kind, running attempts, recovery lag, and what finished, failed or was revoked recently, with findings
+such as `kind_unclaimed` and `recovery_lagging`. `--check` exits 3 on a finding, for cron or a probe, and
+`orqestra fleet metrics --output orqestra.prom` writes the same figures for Prometheus's node-exporter. What each
+figure means, alerting, scraping and what it cannot see are in [docs/observability.md](docs/observability.md).
 
 ## Known limitations
 
