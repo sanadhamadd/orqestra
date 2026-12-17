@@ -19,7 +19,9 @@ digits by three, so it never produces either, and the reader still reads both
 to the total's digits.
 
 ``python -m benchmarks.faults`` is the benchmark worker of ``benchmarks.worker``
-with this reader in place of ``SeparatorReader``; nothing else differs. Its
+with this reader in place of ``SeparatorReader``, one per route; nothing else differs,
+the route flags (``--route``, ``--route-cap``, ``--prompt-version``) and the
+``route_timeouts`` that let it serve a routing policy's job included. Its
 fault table lives in the run schema its ``ORQESTRA_DATABASE_URL`` selects
 (``create_fault_table``). Like the double, it never touches a network.
 """
@@ -42,10 +44,12 @@ from benchmarks.worker import (
     DATABASE_URL_ENV,
     DEFAULT_CALL_TIMEOUT,
     DEFAULT_CAP,
-    PROMPT_VERSION,
-    PROVIDER,
-    ROUTE,
+    DEFAULT_ROUTES,
+    RouteMap,
+    add_route_arguments,
+    invoice_wiring,
     parse_duration,
+    route_map,
 )
 from orqestra.calls.provider import (
     ProviderRequest,
@@ -53,15 +57,13 @@ from orqestra.calls.provider import (
     ProviderTransientError,
     TransientCode,
 )
-from orqestra.calls.routing import RouteOption
 from orqestra.logging import configure_logging
 from orqestra.worker.handlers import HandlerRegistry
 from orqestra.worker.runtime import Worker, connect_supervisor
 from orqestra.worker.settings import WorkerSettings
 from orqestra.worker.shutdown import run_until_signalled
-from orqestra.worker.usage import UsageSink, check_provider_call_budget
-from orqestra.workloads.invoice.handler import JOB_KIND, invoice_verification_handler
-from orqestra.workloads.invoice.verify import REQUIRED_CAPABILITY
+from orqestra.worker.usage import check_provider_call_budget
+from orqestra.workloads.invoice.handler import JOB_KIND
 
 FAULT_TABLE = "bench_provider_faults"
 _CREATE = (
@@ -125,22 +127,28 @@ class FaultingReader:
 
 
 def build_worker(
-    url: str, settings: WorkerSettings, *, cap: int, call_timeout: timedelta
+    url: str,
+    settings: WorkerSettings,
+    *,
+    cap: int,
+    call_timeout: timedelta,
+    routes: RouteMap = DEFAULT_ROUTES,
 ) -> Worker:
-    """``benchmarks.worker.build_worker`` with ``FaultingReader`` as the route's provider."""
-    sink = UsageSink([JOB_KIND], {ROUTE: PROVIDER}, prompt_version=PROMPT_VERSION)
-    handler = invoice_verification_handler(
-        {ROUTE: FaultingReader(url)},
-        [RouteOption(ROUTE, frozenset({REQUIRED_CAPABILITY}), estimated_cost_units=1)],
-        call_timeout,
-        max_provider_calls_per_attempt=cap,
-        recorder=sink.recorder,
+    """``benchmarks.worker.build_worker`` with a ``FaultingReader`` as each route's provider.
+
+    The readers share the fault table, so a call is "first" once per raw string across
+    every route and process.
+    """
+    readers = {route: FaultingReader(url) for route in routes.routes}
+    sink, handler, route_timeouts = invoice_wiring(
+        readers, routes, cap=cap, call_timeout=call_timeout
     )
     return Worker(
         registry=HandlerRegistry({JOB_KIND: handler}),
         settings=settings,
         connect=functools.partial(connect_supervisor, url, settings),
         usage=sink,
+        route_timeouts=route_timeouts,
     )
 
 
@@ -155,7 +163,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--call-timeout", type=parse_duration, default=parse_duration(DEFAULT_CALL_TIMEOUT)
     )
+    add_route_arguments(parser)
     args = parser.parse_args(argv)
+    try:
+        routes = route_map(args.route, args.route_cap, args.prompt_version, cap=args.cap)
+    except ValueError as exc:
+        return _refuse(str(exc))
     try:
         settings = WorkerSettings(_env_file=None)
     except ValidationError as exc:
@@ -173,7 +186,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not url:
         return _refuse(f"{DATABASE_URL_ENV} is not set")
     configure_logging("INFO")
-    run_until_signalled(build_worker(url, settings, cap=args.cap, call_timeout=args.call_timeout))
+    run_until_signalled(
+        build_worker(url, settings, cap=args.cap, call_timeout=args.call_timeout, routes=routes)
+    )
     return 0
 
 
