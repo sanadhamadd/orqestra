@@ -1265,11 +1265,14 @@ def test_d5_s_victim_order_is_shuffled_by_the_seed() -> None:
         (uuid.uuid4(), f"w-{index}", 0 if index < 4 else 1, f"k{index}") for index in range(7)
     ]
     in_order = [row for row in owners if row[2] == 0]
+    # Four candidates, so an order that differs from the input order is possible.
+    assert len(in_order) == 4
 
     def order(seed: int) -> list[tuple[Any, ...]]:
         return _staged_drill(kill=True, seed=seed)._choose(D5_PARTS)(list(owners))
 
     assert order(3) == order(3)
+    assert sorted(order(3)) == sorted(in_order)
     orders = [order(seed) for seed in range(20)]
     assert any(chosen != in_order for chosen in orders), "the victims came oldest first"
     assert len({tuple(chosen) for chosen in orders}) > 1, "every seed gave one fixed order"
