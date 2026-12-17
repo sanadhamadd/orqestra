@@ -863,6 +863,49 @@ on `5742f76`. Items/s (makespan), median [min, max]:
 **What the figures decide** (DEC-084): `MAX_STAGE_WIDTH` stays 1,000; no partial index for N8; no
 chunked outputs at these sizes.
 
+### Shared job data: the load and the bound
+
+Measured on `e9c1ec5` by `benchmarks/shared_load.py` (P1b-6), file `shared_load.json`, before anything submits
+shared data (PLAN-P1b S4). A worker whose kind accepts shared data reads a job's text once, in one supervisor
+statement (`read_shared_text`) under the operation guard. A read slower than `db_operation_timeout` ends the worker
+(exit 4), and since a failed load caches nothing, every worker that claims the job ends the same way.
+
+**Method.**
+- **The data:** each size was stored through `submit_job` at exactly its size as the schema measures it
+  (`size_bytes`, the `jsonb` text). It is seeded pseudo-random strings shaped like a reference table, which TOAST
+  compresses only to about 56% at 1 MiB (587,812 bytes on disk). A repetitive object would compress further and read
+  faster.
+- **The timings:** client-timed (`time.perf_counter`) on an autocommit connection, 30 timed runs after 3 discarded
+  warm-ups. The cold reads are one each after 3 restarts of a dedicated `postgres:16.15` container (the pinned
+  digest), which empties `shared_buffers` but not the operating system's page cache.
+- **Where:** the same Apple M3 (8 cores, 8 GiB), with Docker's VM at 8 CPUs and 3.8 GiB, `shared_buffers` 128 MB.
+  The 1-minute load was 3.15 to 4.82 during the run, so no size was noisy (above 8).
+
+| Shared data | Stored on disk | Guarded read p50 (ms) | p99 | Cold reads (ms) | Miss p99 (ms) | Hit p50 (ms) | p99 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 KiB | 1,194 B | 0.36 | 1.80 | 7.85, 6.08, 6.39 | 0.89 | 0.01 | 0.01 |
+| 64 KiB | 36,799 B | 1.75 | 7.93 | 6.03, 10.91, 7.11 | 5.32 | 0.62 | 3.12 |
+| 256 KiB | 147,004 B | 2.43 | 16.26 | 9.41, 7.93, 8.39 | 25.41 | 1.29 | 1.40 |
+| 1 MiB | 587,812 B | 10.20 | 19.46 | 47.19, 26.49, 40.39 | 67.27 | 5.42 | 5.89 |
+
+*Guarded read* is the statement under the guard. *Miss* is a claim's cache miss: the read, `SharedCache.put`, which
+checks the text with a parse, and `get`, the attempt's own parse. *Hit* is `get` alone, the parse every attempt pays.
+
+**The bound: 1 MiB fits.**
+- Measured: the worst guarded read at 1 MiB was 47.19 ms, a cold read. The warm p99 was 19.46 ms.
+- Derived (3 x worst): 141.57 ms, against the 2,000 ms `db_operation_timeout` the check uses. That is also the
+  smallest `db_operation_timeout` that keeps a 3x margin here; usage.md's example worker uses 800 ms.
+- So the 1 MiB bound (`MAX_SHARED_DATA_BYTES`) stands, measured on this machine, no longer provisional. A server
+  under heavier load, or a slower disk than this one's page cache, would narrow the margin, which is why the margin
+  is three times.
+
+**Reported, not judged.**
+- **The miss path at 1 MiB** runs before the lease check, outside the guard: p99 67.27 ms, against usage.md's example
+  lease of 4,000 ms. It happens once per job per worker; a hit costs one parse, 5.42 ms at 1 MiB (p50).
+- **A combine step's memory:** a child process held 10 inputs totalling 10 MiB (P1-7's largest measured input load,
+  not a limit), plus 1 MiB of shared data and its parsed copies. Its peak RSS was 92.7 MiB, 32.2 MiB above the same
+  process after it had imported and connected.
+
 ## Real-model benchmark
 
 **Method.** One campaign, `20261117T014319Z-63ade1a`, ran on 17 November 2026 from 01:43 to 11:40 UTC on commit
