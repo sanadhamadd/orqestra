@@ -329,4 +329,20 @@ def test_the_application_role_submits_and_runs_a_staged_job(
     assert cli(app_url, "job", "result", job_id)["result"] == flat(document)
 
 
+def test_a_staged_job_with_shared_data_stores_it_and_status_shows_only_its_size(
+    cli_env: Conn, write: Callable[[object], str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    shared = {"fx": {"EUR": "1.08"}, "secret_note": "SECRET-CONTENT"}
+    job_id = submit(capsys, write(staged(4, shared=shared)))
+    row = cli_env.execute(
+        "SELECT data::text, size_bytes FROM job_shared_data WHERE job_id = %s", (job_id,)
+    ).fetchone()
+    assert row is not None
+    assert json.loads(row[0]) == shared
+    out = run(capsys, "job", "status", job_id)
+    assert out["shared_data_bytes"] == row[1]
+    assert "SECRET-CONTENT" not in json.dumps(out)
+    assert [stage["stage"] for stage in out["stages"]] == [0, 1]
+
+
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.
