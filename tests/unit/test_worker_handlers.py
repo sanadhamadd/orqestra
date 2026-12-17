@@ -34,6 +34,7 @@ from orqestra.worker.handlers import (
     ControlPlaneSignal,
     HandlerCancelled,
     HandlerRegistry,
+    SharedDataNotAccepted,
     StagedHandlers,
     StageHandlerMissing,
     TaskContext,
@@ -41,6 +42,7 @@ from orqestra.worker.handlers import (
     outcome_of_result,
     refuse_missing_stage,
     refuse_routing_policy,
+    refuse_unaccepted_shared,
     run_handler,
     storable_text,
 )
@@ -84,8 +86,10 @@ def test_the_context_carries_no_database_connection_and_is_frozen() -> None:
         "stage",
         "inputs",
         "routing_policy",
+        "shared",
     }
     assert ctx.routing_policy is None  # a plain job's context is unchanged (DEC-090)
+    assert ctx.shared is None  # and so is a job's without shared data (PLAN-P1b)
     with pytest.raises(dataclasses.FrozenInstanceError):
         ctx.kind = "other"  # type: ignore[misc]
 
@@ -967,6 +971,83 @@ def test_the_refusing_handler_fails_permanently_naming_the_worker_and_the_route(
 def test_the_refusing_handler_takes_only_a_refusal_code() -> None:
     with pytest.raises(ValueError, match="refusal code"):
         refuse_routing_policy("stage_handler_missing", "worker-7", None)
+
+
+# --- shared data (PLAN-P1b 2.3, R2) ----------------------------------------------------
+
+
+def test_no_kind_accepts_shared_data_by_default() -> None:
+    registry = HandlerRegistry({"invoice": echo})
+    assert registry.accepts_shared("invoice") is False
+    assert repr(registry) == "HandlerRegistry(kinds=['invoice'])"  # unchanged
+
+
+def test_uses_shared_names_the_kinds_that_accept_it() -> None:
+    registry = HandlerRegistry({"invoice": echo, "report": echo}, uses_shared=["report"])
+    assert registry.accepts_shared("report") is True
+    assert registry.accepts_shared("invoice") is False
+    assert repr(registry) == "HandlerRegistry(kinds=['invoice', 'report'], uses_shared=['report'])"
+
+
+def test_accepts_shared_raises_for_a_kind_the_registry_does_not_hold() -> None:
+    with pytest.raises(KeyError):
+        HandlerRegistry({"invoice": echo}).accepts_shared("report")
+
+
+def test_uses_shared_must_name_registered_kinds() -> None:
+    with pytest.raises(ValueError, match=r"without a registered handler: \['report'\]"):
+        HandlerRegistry({"invoice": echo}, uses_shared=("invoice", "report"))
+
+
+@pytest.mark.parametrize("given", ["invoice", b"invoice", 3, None])
+def test_uses_shared_must_be_an_iterable_of_kinds(given: object) -> None:
+    with pytest.raises(TypeError, match="uses_shared must be an iterable of job kinds"):
+        HandlerRegistry({"invoice": echo}, uses_shared=given)  # type: ignore[arg-type]
+
+
+def test_uses_shared_kinds_are_checked_as_claim_kinds() -> None:
+    with pytest.raises((TypeError, ValueError)) as raised:
+        HandlerRegistry({"invoice": echo}, uses_shared=[""])
+    with pytest.raises(type(raised.value)):
+        check_job_kinds([""])
+
+
+def shared_context(shared: object) -> TaskContext:
+    return TaskContext(
+        uuid.uuid4(),
+        uuid.uuid4(),
+        1,
+        "invoice",
+        CancellationSignal(threading.Event()),
+        shared=shared,  # type: ignore[arg-type]
+    )
+
+
+def test_a_context_takes_a_dict_of_shared_data() -> None:
+    data: dict[str, JsonValue] = {"rates": [1, 2]}
+    assert shared_context(data).shared is data
+
+
+@pytest.mark.parametrize("shared", [["sk-secret"], "sk-secret", 7, OrderedDict(a="sk-secret")])
+def test_a_context_refuses_shared_data_that_is_not_a_dict(shared: object) -> None:
+    with pytest.raises(TypeError) as raised:
+        shared_context(shared)
+    message = str(raised.value)
+    assert message == (f"TaskContext.shared must be a dict or None, got {type(shared).__name__}")
+    assert "sk-secret" not in message
+
+
+def test_the_refusing_handler_fails_permanently_naming_the_kind_only() -> None:
+    ctx = context()
+    with pytest.raises(SharedDataNotAccepted) as raised:
+        refuse_unaccepted_shared(ctx, {"secret": "sk-secret"})
+    assert str(raised.value) == (
+        "job kind 'invoice' does not accept shared data; this task's job has some"
+    )
+    outcome = run_handler(refuse_unaccepted_shared, ctx, None)
+    assert isinstance(outcome, AttemptFailed)
+    assert outcome.kind is FailureKind.PERMANENT
+    assert outcome.error_type == "orqestra.worker.handlers.SharedDataNotAccepted"
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

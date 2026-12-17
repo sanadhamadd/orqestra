@@ -1,4 +1,6 @@
 import contextlib
+import json
+import logging
 import re
 import threading
 import time
@@ -25,6 +27,7 @@ from orqestra.domain.jobs import (
 )
 from orqestra.domain.leases import RevocationReason
 from orqestra.domain.policy import FailureKind
+from orqestra.domain.shared import MAX_SHARED_DATA_BYTES
 from orqestra.domain.states import AttemptState
 from orqestra.persistence.lifecycle import (
     AttemptFinishedError,
@@ -36,6 +39,7 @@ from orqestra.persistence.lifecycle import (
     NotFoundError,
     StaleAttemptError,
 )
+from orqestra.persistence.migrate import MigrationError, load_migrations, verify_current
 from orqestra.persistence.stages import (
     CombineInputRow,
     CombineInputsInvalid,
@@ -64,6 +68,7 @@ from orqestra.worker.runtime import (
     supervisor_conninfo,
 )
 from orqestra.worker.settings import WorkerSettings
+from orqestra.worker.shared_cache import ENTRY_OVERHEAD_BYTES
 from orqestra.worker.usage import UsageSink
 
 pytestmark = pytest.mark.unit
@@ -1064,7 +1069,7 @@ def answered_late(harness: Harness) -> Callable[..., Attempt]:
 def test_the_fence_is_armed_from_the_clock_read_before_the_claim(harness: Harness) -> None:
     harness.monkeypatch.setattr(runtime, "claim_next_attempt", answered_late(harness))
     harness.monkeypatch.setattr(runtime, "get_task", lambda *a, **k: ClaimedTask)
-    harness.monkeypatch.setattr(runtime, "get_job", lambda *a, **k: ClaimedJob)
+    harness.monkeypatch.setattr(runtime, "read_job_for_attempt", lambda *a, **k: (ClaimedJob, None))
     harness.worker._claim()
     assert harness.worker._schedule.running is not None
     # Never later than the real lease end: from 100.0, not from the answer at 102.0.
@@ -1122,7 +1127,7 @@ def test_a_claimed_lease_too_short_to_run_is_held_until_it_ends(harness: Harness
         kind = "k"
 
     harness.monkeypatch.setattr(runtime, "get_task", lambda *a, **k: Task)
-    harness.monkeypatch.setattr(runtime, "get_job", lambda *a, **k: Job)
+    harness.monkeypatch.setattr(runtime, "read_job_for_attempt", lambda *a, **k: (Job, None))
     harness.worker._claim()
     assert harness.worker._schedule.running is None
     assert harness.deadline() is None
@@ -1672,7 +1677,9 @@ def test_a_claim_that_returns_after_its_abort_is_honoured(harness: Harness) -> N
     # The abort fires, but the claim's answer arrived: it is a valid claim.
     harness.monkeypatch.setattr(runtime, "claim_next_attempt", stalls_then(harness, attempt))
     harness.monkeypatch.setattr(runtime, "get_task", lambda *a, **k: ClaimedTask())
-    harness.monkeypatch.setattr(runtime, "get_job", lambda *a, **k: ClaimedJob())
+    harness.monkeypatch.setattr(
+        runtime, "read_job_for_attempt", lambda *a, **k: (ClaimedJob(), None)
+    )
     first = harness.conn
     harness.conn = FakeConn(pid=99)  # what the next call connects to
     harness.worker._conn = first  # type: ignore[assignment]
@@ -1705,7 +1712,9 @@ def test_a_read_of_a_claimed_task_past_its_bound_still_ends_the_process(
 ) -> None:
     harness.monkeypatch.setattr(runtime, "claim_next_attempt", lambda *a, **k: attempt())
     harness.monkeypatch.setattr(runtime, "get_task", stalls_then(harness, ClaimedTask))
-    harness.monkeypatch.setattr(runtime, "get_job", lambda *a, **k: ClaimedJob())
+    harness.monkeypatch.setattr(
+        runtime, "read_job_for_attempt", lambda *a, **k: (ClaimedJob(), None)
+    )
     harness.worker._claim()
     (expiry,) = harness.expiries  # not an idle call: DEC-045's fail-fast, as before
     assert expiry.context["operation"] == "read_task"
@@ -2019,7 +2028,7 @@ def staged_claim(harness: Harness, payload: JsonValue, stage: int = 1) -> list[A
     harness.worker._registry = HandlerRegistry({"k": StagedHandlers(part, combine)})
     harness.monkeypatch.setattr(runtime, "claim_next_attempt", lambda *a, **k: attempt())
     harness.monkeypatch.setattr(runtime, "get_task", lambda *a, **k: Task)
-    harness.monkeypatch.setattr(runtime, "get_job", lambda *a, **k: ClaimedJob)
+    harness.monkeypatch.setattr(runtime, "read_job_for_attempt", lambda *a, **k: (ClaimedJob, None))
     return reads
 
 
@@ -2295,7 +2304,9 @@ def claimed(harness: Harness, policy: Callable[..., Any]) -> list[Any]:
 
     harness.monkeypatch.setattr(runtime, "claim_next_attempt", lambda *a, **k: attempt())
     harness.monkeypatch.setattr(runtime, "get_task", lambda *a, **k: ClaimedTask())
-    harness.monkeypatch.setattr(runtime, "get_job", lambda *a, **k: ClaimedJob())
+    harness.monkeypatch.setattr(
+        runtime, "read_job_for_attempt", lambda *a, **k: (ClaimedJob(), None)
+    )
     harness.monkeypatch.setattr(runtime, "read_routing_policy", read)
     harness.worker._claim()
     return reads
@@ -2432,6 +2443,327 @@ def test_a_stored_policy_that_does_not_check_is_a_defect(harness: Harness) -> No
     with pytest.raises(Terminated) as ended:
         claimed(harness, raising(ValueError("label")))
     assert (ended.value.code, ended.value.event) == (ExitCode.DEFECT, "routing_policy_unreadable")
+
+
+# --- shared data on the claim path (PLAN-P1b 2.3, R1) -------------------------------------
+
+CANARY = "sk-test-SHARED-CANARY"  # secret-shaped: must reach no log line or message
+SHARED: dict[str, JsonValue] = {"key": CANARY, "rows": [1, 2, {"n": 1.5}]}
+SHARED_TEXT = json.dumps(SHARED)
+SHARED_SIZE = len(SHARED_TEXT.encode())
+
+
+def shared_worker(
+    harness: Harness,
+    *,
+    accepts: bool = True,
+    staged: bool = False,
+    usage: UsageSink | None = None,
+    route_timeouts: dict[str, timedelta] | None = None,
+    cache_bytes: int | None = None,
+) -> Worker:
+    """Rebuild the harness's worker; kind ``k`` accepts shared data when ``accepts``."""
+    handler = harness.worker._registry["k"]
+    if staged:
+
+        def part(ctx: TaskContext, payload: JsonValue) -> JsonValue:
+            harness.contexts.append(ctx)
+            return 0
+
+        def combine(ctx: TaskContext, payload: JsonValue) -> JsonValue:
+            harness.contexts.append(ctx)
+            return 1
+
+        handler = StagedHandlers(part, combine)
+    settings = SETTINGS
+    if cache_bytes is not None:
+        settings = SETTINGS.model_copy(update={"shared_cache_bytes": cache_bytes})
+    harness.worker = Worker(
+        registry=HandlerRegistry({"k": handler}, uses_shared=("k",) if accepts else ()),
+        settings=settings,
+        connect=harness.worker._connect,
+        worker_id="worker-1",
+        clock=harness.clock,
+        watchdog=harness.watchdog,
+        terminate=terminate,
+        usage=usage,
+        route_timeouts=route_timeouts,
+    )
+    return harness.worker
+
+
+def operations(harness: Harness, worker: Worker) -> list[str]:
+    """The names of the database operations ``worker`` sends from now on, in order."""
+    sent: list[str] = []
+    call = worker._call
+
+    def recorded(operation: str, fn: Callable[[Any], Any], context: Any) -> Any:
+        sent.append(operation)
+        return call(operation, fn, context)
+
+    harness.monkeypatch.setattr(worker, "_call", recorded)
+    return sent
+
+
+def shared_claim(
+    harness: Harness,
+    size: int | None,
+    *,
+    text: Callable[..., Any] = lambda *a: SHARED_TEXT,
+    stage: int | None = None,
+    payload: JsonValue = None,
+    policy: RoutingPolicy | None = None,
+) -> list[str]:
+    """Claim one task of kind ``k`` whose job has shared data of ``size`` bytes (``None``:
+    none) and whose text read is ``text``; the database operations the claim sent."""
+
+    class Task:
+        job_id = ClaimedTask.job_id
+
+    Task.payload = payload  # type: ignore[attr-defined]
+    Task.stage = stage  # type: ignore[attr-defined]
+    harness.monkeypatch.setattr(runtime, "claim_next_attempt", lambda *a, **k: attempt())
+    harness.monkeypatch.setattr(runtime, "get_task", lambda *a, **k: Task)
+    harness.monkeypatch.setattr(runtime, "read_job_for_attempt", lambda *a, **k: (ClaimedJob, size))
+    harness.monkeypatch.setattr(runtime, "read_shared_text", text)
+    harness.monkeypatch.setattr(runtime, "read_routing_policy", lambda *a: policy)
+    harness.monkeypatch.setattr(
+        runtime, "read_combine_inputs", lambda *a: (input_row("a"), input_row("b"))
+    )
+    sent = operations(harness, harness.worker)
+    harness.worker._claim()
+    return [operation for operation in sent if operation.startswith("read_")]
+
+
+def refused(harness: Harness) -> AttemptFailed:
+    """The permanent failure of the attempt just claimed; its registered handler never ran."""
+    running = running_of(harness.worker)
+    assert running.done.wait(10)
+    assert harness.contexts == []
+    (outcome,) = running.outcome
+    assert isinstance(outcome, AttemptFailed)
+    assert outcome.kind is FailureKind.PERMANENT
+    return outcome
+
+
+NOT_ACCEPTED = "orqestra.worker.handlers.SharedDataNotAccepted"
+
+
+def test_a_kind_that_accepts_shared_data_gets_it_once(harness: Harness) -> None:
+    shared_worker(harness)
+    assert shared_claim(harness, SHARED_SIZE) == ["read_task", "read_job", "read_shared"]
+    ctx = started_context(harness)
+    assert ctx.shared == SHARED
+    assert ClaimedTask.job_id in harness.worker._shared_cache
+
+
+def test_a_kind_that_accepts_shared_data_gets_none_for_a_job_without_any(
+    harness: Harness,
+) -> None:
+    shared_worker(harness)
+    sent = shared_claim(harness, None, text=raising(AssertionError("read")))
+    assert sent == ["read_task", "read_job"]
+    assert started_context(harness).shared is None
+
+
+def test_a_job_with_shared_data_its_kind_does_not_accept_fails_without_reading_it(
+    harness: Harness,
+) -> None:
+    shared_worker(harness, accepts=False)
+    sent = shared_claim(harness, SHARED_SIZE, text=raising(AssertionError("read")))
+    assert sent == ["read_task", "read_job"]  # neither its policy, its inputs nor its data
+    outcome = refused(harness)
+    assert outcome.error_type == NOT_ACCEPTED
+    message = outcome.error_message or ""
+    assert "'k'" in message
+    assert CANARY not in message
+    assert str(SHARED_SIZE) not in message
+    assert len(harness.worker._shared_cache) == 0
+
+
+def test_a_plain_job_on_a_kind_without_shared_data_reads_as_before(harness: Harness) -> None:
+    shared_worker(harness, accepts=False)
+    sent = shared_claim(harness, None, text=raising(AssertionError("read")))
+    assert sent == ["read_task", "read_job"]
+    assert started_context(harness).shared is None
+
+
+def test_the_claim_reads_in_order_task_job_policy_inputs_shared(harness: Harness) -> None:
+    shared_worker(harness, staged=True, usage=sink(), route_timeouts=TIMEOUTS)
+    sent = shared_claim(
+        harness, SHARED_SIZE, stage=1, payload={"inputs": ["a", "b"]}, policy=FITTING
+    )
+    assert sent == ["read_task", "read_job", "read_policy", "read_inputs", "read_shared"]
+    assert running_of(harness.worker).done.wait(10)
+    (ctx,) = harness.contexts
+    assert ctx.routing_policy == FITTING
+    assert ctx.inputs == (("a", {"secret": "a"}), ("b", {"secret": "b"}))
+    assert ctx.shared == SHARED
+
+
+def test_shared_data_refusal_comes_before_the_routing_refusal(harness: Harness) -> None:
+    shared_worker(harness, accepts=False, usage=sink())  # no route timeouts: unservable
+    assert shared_claim(harness, SHARED_SIZE, policy=FITTING) == ["read_task", "read_job"]
+    assert refused(harness).error_type == NOT_ACCEPTED
+
+
+def test_shared_data_refusal_comes_before_a_missing_stage(harness: Harness) -> None:
+    shared_worker(harness, accepts=False)  # a plain kind, given a stage-1 task
+    shared_claim(harness, SHARED_SIZE, stage=1, payload={"inputs": ["a"]})
+    assert refused(harness).error_type == NOT_ACCEPTED
+
+
+def test_the_routing_refusal_comes_before_a_missing_stage(harness: Harness) -> None:
+    shared_worker(harness, usage=sink())  # a plain kind, no route timeouts
+    shared_claim(harness, None, stage=1, payload={"inputs": ["a"]}, policy=FITTING)
+    assert refused(harness).error_type == "orqestra.worker.handlers.RouteUnavailable"
+
+
+def test_a_second_attempt_of_the_job_reads_no_shared_text(harness: Harness) -> None:
+    worker = shared_worker(harness)
+    reads: list[uuid.UUID] = []
+
+    def read(conn: Any, job_id: uuid.UUID) -> str:
+        reads.append(job_id)
+        return SHARED_TEXT
+
+    harness.monkeypatch.setattr(runtime, "read_shared_text", read)
+    job = ClaimedTask.job_id
+    assert worker._load_shared(job, {}) == SHARED
+    assert worker._load_shared(job, {}) == SHARED
+    assert reads == [job]
+
+
+def test_an_evicted_job_is_read_again(harness: Harness) -> None:
+    worker = shared_worker(harness, cache_bytes=SHARED_SIZE + ENTRY_OVERHEAD_BYTES)
+    reads: list[uuid.UUID] = []
+
+    def read(conn: Any, job_id: uuid.UUID) -> str:
+        reads.append(job_id)
+        return SHARED_TEXT
+
+    harness.monkeypatch.setattr(runtime, "read_shared_text", read)
+    first, second = uuid.UUID(int=11), uuid.UUID(int=12)
+    for job in (first, second, first):
+        worker._load_shared(job, {})
+    assert reads == [first, second, first]  # the one-entry cache evicted ``first``
+
+
+def test_each_attempt_gets_its_own_copy_of_the_shared_data(harness: Harness) -> None:
+    worker = shared_worker(harness)
+    harness.monkeypatch.setattr(runtime, "read_shared_text", lambda *a: SHARED_TEXT)
+    job = ClaimedTask.job_id
+    mine = worker._load_shared(job, {})
+    assert isinstance(mine, dict)
+    mine["added"] = True
+    rows = mine["rows"]
+    assert isinstance(rows, list)
+    rows.append("changed")
+    assert (
+        worker._load_shared(job, {}) == SHARED
+    )  # the next attempt, or a retry, sees the stored data
+
+
+def test_a_failed_shared_read_holds_the_attempt_and_caches_nothing(harness: Harness) -> None:
+    shared_worker(harness)
+    shared_claim(harness, SHARED_SIZE, text=raising(psycopg.OperationalError("lost")))
+    assert harness.worker._schedule.running is None
+    assert harness.deadline() is None
+    assert harness.worker._schedule.claim_due == 100.0 + 30.0
+    assert len(harness.worker._shared_cache) == 0  # the next claim reads it again (S9)
+
+
+def test_a_shared_read_past_its_bound_ends_the_process(harness: Harness) -> None:
+    shared_worker(harness)
+    shared_claim(harness, SHARED_SIZE, text=stalls_then(harness, lambda: SHARED_TEXT))
+    (expiry,) = harness.expiries
+    assert expiry.guard is Guard.OPERATION
+    assert expiry.context["operation"] == "read_shared"
+
+
+def capture_terminations(harness: Harness) -> list[str]:
+    """The messages the worker ends the process with, from now on."""
+    messages: list[str] = []
+
+    def ended(code: ExitCode, event: str, message: str, context: Any) -> NoReturn:
+        messages.append(message)
+        raise Terminated(code, event)
+
+    harness.worker._terminate = ended
+    return messages
+
+
+@pytest.mark.parametrize(
+    ("size", "text"),
+    [
+        (MAX_SHARED_DATA_BYTES + 1, SHARED_TEXT),  # over the schema's bound
+        (SHARED_SIZE, None),  # the job read saw it, the text read did not
+    ],
+)
+def test_shared_data_the_schema_cannot_hold_is_a_defect(
+    harness: Harness, size: int, text: str | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    shared_worker(harness)
+    messages = capture_terminations(harness)
+    with pytest.raises(Terminated) as ended:
+        shared_claim(harness, size, text=lambda *a: text)
+    assert (ended.value.code, ended.value.event) == (ExitCode.DEFECT, "shared_data_invalid")
+    (message,) = messages
+    assert str(ClaimedTask.job_id) in message
+    assert CANARY not in message
+    assert CANARY not in caplog.text
+
+
+def test_shared_data_reaches_no_log_line(
+    harness: Harness, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    shared_worker(harness)
+    shared_claim(harness, SHARED_SIZE)
+    started_context(harness)
+    harness.contexts.clear()
+    shared_worker(harness, accepts=False)
+    shared_claim(harness, SHARED_SIZE)
+    refused(harness)
+    assert caplog.records  # the claims did log
+    assert CANARY not in caplog.text
+
+
+def test_the_worker_needs_the_shared_data_migration() -> None:
+    """N3: ``worker run`` checks the history with ``verify_current`` (pinned in test_cli),
+    and a history through 0008 is behind, naming 0009 as pending."""
+    migrations = load_migrations()
+    labels = [migration.label for migration in migrations]
+    assert "0009_job_shared_data" in labels
+    through_0008 = [(m.version, m.name, m.checksum) for m in migrations if m.version <= 8]
+
+    class Result:
+        def __init__(self, rows: list[tuple[Any, ...]]) -> None:
+            self.rows = rows
+
+        def fetchone(self) -> tuple[Any, ...] | None:
+            return self.rows[0] if self.rows else None
+
+        def fetchall(self) -> list[tuple[Any, ...]]:
+            return self.rows
+
+    class Conn:
+        def transaction(self) -> contextlib.AbstractContextManager[None]:
+            return contextlib.nullcontext()
+
+        def execute(self, query: Any, params: Any = None) -> Result:
+            text = str(query)
+            if "current_schema" in text:
+                return Result([("orq",)])
+            if "EXISTS" in text:
+                return Result([(True,)])
+            if "SET TRANSACTION" in text:
+                return Result([])
+            return Result(through_0008)
+
+    with pytest.raises(MigrationError, match="pending migrations: 0009_job_shared_data"):
+        verify_current(Conn(), migrations)  # type: ignore[arg-type]
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

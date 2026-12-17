@@ -312,7 +312,7 @@ def claimable(h: Harness) -> None:
     """The next claim returns ``attempt()``, whose task and job can be read."""
     h.monkeypatch.setattr(runtime, "claim_next_attempt", lambda *a, **k: attempt())
     h.monkeypatch.setattr(runtime, "get_task", lambda *a, **k: FakeTask)
-    h.monkeypatch.setattr(runtime, "get_job", lambda *a, **k: FakeJob)
+    h.monkeypatch.setattr(runtime, "read_job_for_attempt", lambda *a, **k: (FakeJob, None))
 
 
 def frozen_for(h: Harness, seconds: float) -> Callable[..., NoReturn]:
@@ -384,12 +384,12 @@ def test_a_freeze_across_the_lease_before_the_handler_starts_is_refused(
     caplog.set_level(logging.INFO)
     claimable(h)
 
-    def read_job_then_freeze(*args: Any, **kwargs: Any) -> type[FakeJob]:
+    def read_job_then_freeze(*args: Any, **kwargs: Any) -> tuple[type[FakeJob], None]:
         # Frozen just as the job was read: resumed past the lease, before the handler starts.
         h.clock.now = 100.0 + 30.0
-        return FakeJob
+        return FakeJob, None
 
-    h.monkeypatch.setattr(runtime, "get_job", read_job_then_freeze)
+    h.monkeypatch.setattr(runtime, "read_job_for_attempt", read_job_then_freeze)
     h.worker._claim()
     assert h.watchdog.check() is None  # nothing is armed: no handler, no call in flight
     assert h.expiries == []

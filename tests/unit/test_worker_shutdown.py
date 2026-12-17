@@ -81,7 +81,7 @@ def claims(h: Harness, *results: Callable[[], Any]) -> list[int]:
 
     h.monkeypatch.setattr(runtime, "claim_next_attempt", claim)
     h.monkeypatch.setattr(runtime, "get_task", lambda *a, **k: Task)
-    h.monkeypatch.setattr(runtime, "get_job", lambda *a, **k: Job)
+    h.monkeypatch.setattr(runtime, "read_job_for_attempt", lambda *a, **k: (Job, None))
     return calls
 
 
@@ -334,9 +334,9 @@ def test_a_stop_while_the_claimed_task_is_read_leaves_it_unstarted(
 
     def read_job_then_stop(*args: Any, **kwargs: Any) -> Any:
         h.worker.request_stop()
-        return Job
+        return Job, None
 
-    h.monkeypatch.setattr(runtime, "get_job", read_job_then_stop)
+    h.monkeypatch.setattr(runtime, "read_job_for_attempt", read_job_then_stop)
     h.worker.run()
     assert h.contexts == []
     assert "stopped_with_unstarted_claim" in events(caplog)
