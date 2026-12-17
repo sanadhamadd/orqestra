@@ -94,12 +94,17 @@ summarises the measured throughput; every table, the latency and the measured li
   when a database call stalls or ownership cannot be confirmed, and graceful shutdown on SIGTERM or SIGINT.
 - A CLI: `orqestra version`, `health`, `migrate`, `worker run` (built-in diagnostic handlers and the staged
   `supplier_totals` workload), `job submit` (a task list or a staged job's plan), `job status` (per stage for a
-  staged job), `job result`, `job summary`, `job usage`, `fleet status` and `fleet metrics`.
+  staged job, or with a routing policy), `job result`, `job routing`, `job summary`, `job usage` (per route with
+  `--by-route`), `fleet status` and `fleet metrics`.
 - Fleet health from one read-only snapshot: queue depth and age per kind, recovery lag, deadline pressure, failures
   and revocations, with findings that `orqestra fleet status --check` turns into an exit code and metrics text for a
   scraper, without a service ([docs/observability.md](docs/observability.md), DEC-091).
 - A synthetic invoice workload: verification rules, a batch handler, a job summary, an append-only provider usage
   ledger with a durable worker usage sink, and a usage report that cross-checks the summary.
+- Routing policy, caps and reporting: an invoice job can carry a stored policy of per-route call caps and timeouts,
+  checked against a stated fleet at submission and by each worker at claim, enforced per route and reported per
+  route ([docs/usage.md](docs/usage.md#routing-policy-caps-and-reporting), DEC-085 to DEC-090). It changes no
+  routing decision: the cheapest eligible route is still chosen.
 - An OpenRouter adapter, wired only into the benchmark worker behind an opt-in (DEC-071).
 - A benchmark harness in `benchmarks/`: synthetic workloads, ladders with a correctness gate, claim cost against queue
   depth, failure drills d1–d4, an end-to-end demonstration and a generator for every published table.
@@ -109,7 +114,8 @@ summarises the measured throughput; every table, the latency and the measured li
 **What's next**
 
 - Registering the invoice handler, with its usage sink and a provider, in a packaged worker.
-- Prices, currencies and cost accounting in the package; today they live in the benchmarks.
+- Prices, currencies and cost accounting in the package; today they live in the benchmarks, and the package only
+  prints a price-ceiling estimate before a routing policy job is stored.
 - A load lane in CI.
 
 ## Architecture
