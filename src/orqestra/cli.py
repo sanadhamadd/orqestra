@@ -94,6 +94,7 @@ from orqestra.persistence.jobs import (
 )
 from orqestra.persistence.migrate import MigrationError, migrate, verify_current
 from orqestra.persistence.routing_policies import read_routing_policy
+from orqestra.persistence.shared_data import SharedDataTooLargeError, read_job_for_attempt
 from orqestra.persistence.snapshots import job_batch_snapshot
 from orqestra.worker import builtin
 from orqestra.worker.handlers import HandlerRegistry
@@ -464,6 +465,9 @@ _TASK_FIELDS = frozenset({"task_key", "payload", "max_attempts"})
 _STAGED_FIELDS = frozenset(
     {"items", "batch_size", "fan_in", "params", "max_result_bytes", "max_combine_input_bytes"}
 )
+# Optional in either object form: the job's shared data (PLAN-P1b 2.2).
+_SHARED_FIELD = "shared"
+_TASK_LIST_FIELDS = frozenset({"tasks", _SHARED_FIELD})
 
 
 _NOT_FINITE = "a number that is not finite (NaN, Infinity or out of range) is not valid JSON"
@@ -598,16 +602,47 @@ def _submission(args: argparse.Namespace) -> JobSubmission:
         msg = f"invalid --kind: {exc}"
         raise _Refused(msg) from None
     document = _read_tasks_file(args.tasks_file)
-    if isinstance(document, dict):
+    shared = None
+    if isinstance(document, dict) and "tasks" in document:
+        # The task-list form with shared data: {"tasks": [...], "shared": {...}}.
+        unknown = sorted(set(document) - _TASK_LIST_FIELDS)
+        if unknown:
+            msg = (
+                f"the task list has unknown fields {unknown}; allowed: {sorted(_TASK_LIST_FIELDS)}"
+            )
+            raise _Refused(msg)
+        shared = _shared(document)
+        document = document["tasks"]
+        if not isinstance(document, list):
+            msg = "tasks must be a JSON array"
+            raise _Refused(msg)
+    elif isinstance(document, dict):
         return _staged_submission(args, document)
     if not isinstance(document, list):
         msg = "TASKS_FILE must hold a JSON array of tasks, or a staged job's JSON object"
         raise _Refused(msg)
     tasks = tuple(_task(i, item, args.max_attempts) for i, item in enumerate(document))
     try:
-        return JobSubmission(args.kind, tasks, args.idempotency_key)
-    except ValueError as exc:
+        return JobSubmission(args.kind, tasks, args.idempotency_key, shared=shared)
+    except (TypeError, ValueError) as exc:
         raise _Refused(str(exc)) from None
+
+
+def _shared(document: dict[str, Any]) -> dict[str, Any] | None:
+    """The document's ``shared`` object, or ``None``; refusals name the field, not its value.
+
+    Its full check (``check_shared_data``) runs when the submission is built.
+    """
+    if _SHARED_FIELD not in document:
+        return None
+    shared = document[_SHARED_FIELD]
+    if not isinstance(shared, dict):
+        msg = "shared must be a JSON object"
+        raise _Refused(msg)
+    if not _all_encodable(shared):
+        msg = "shared holds a string or key that cannot be encoded as UTF-8"
+        raise _Refused(msg)
+    return shared
 
 
 def _whole_number(document: dict[str, Any], field: str) -> int:
@@ -624,9 +659,10 @@ def _staged_submission(args: argparse.Namespace, document: dict[str, Any]) -> Jo
     Messages name a field, never its value. Every task's retry limit is
     ``--max-attempts``, which a staged job requires.
     """
-    unknown = sorted(set(document) - _STAGED_FIELDS)
+    unknown = sorted(set(document) - _STAGED_FIELDS - {_SHARED_FIELD})
     if unknown:
-        msg = f"the staged job has unknown fields {unknown}; allowed: {sorted(_STAGED_FIELDS)}"
+        allowed = sorted(_STAGED_FIELDS | {_SHARED_FIELD})
+        msg = f"the staged job has unknown fields {unknown}; allowed: {allowed}"
         raise _Refused(msg)
     missing = sorted(_STAGED_FIELDS - set(document))
     if missing:
@@ -645,6 +681,7 @@ def _staged_submission(args: argparse.Namespace, document: dict[str, Any]) -> Jo
     batch_size, fan_in = _whole_number(document, "batch_size"), _whole_number(document, "fan_in")
     result_bytes = _whole_number(document, "max_result_bytes")
     input_bytes = _whole_number(document, "max_combine_input_bytes")
+    shared = _shared(document)
     try:
         tasks = plan_staged_job(
             items,
@@ -659,6 +696,7 @@ def _staged_submission(args: argparse.Namespace, document: dict[str, Any]) -> Jo
             args.idempotency_key,
             max_result_bytes=result_bytes,
             max_combine_input_bytes=input_bytes,
+            shared=shared,
         )
     except (TypeError, ValueError) as exc:
         raise _Refused(str(exc)) from None
@@ -863,6 +901,10 @@ def _submit(
         result = submit_job(conn, submission)
     except IdempotencyConflictError as exc:
         raise _Refused(str(exc)) from None
+    except SharedDataTooLargeError as exc:
+        # The size is the database's measure; neither it nor the data is printed.
+        msg = f"shared data is larger than {exc.size_limit} bytes as stored"
+        raise _Refused(msg) from None
     document: dict[str, object] = {
         "job_id": str(result.job.id),
         "kind": result.job.kind,
@@ -919,7 +961,14 @@ def _status_document(read: JobRead) -> dict[str, object]:
 
 
 def _status(conn: psycopg.Connection[TupleRow], job_id: uuid.UUID) -> dict[str, object]:
-    return _status_document(_read_job(job_id, lambda: get_job_stages(conn, job_id)))
+    document = _status_document(_read_job(job_id, lambda: get_job_stages(conn, job_id)))
+    # Shared data is written with its job and never changes (append-only, and the job
+    # cannot be deleted under it), so this second read agrees with the first. Only its
+    # size is printed, never its content.
+    read = read_job_for_attempt(conn, job_id)
+    if read is not None and read[1] is not None:
+        document["shared_data_bytes"] = read[1]
+    return document
 
 
 class _NotSucceeded(_Refused):
