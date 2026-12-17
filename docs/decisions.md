@@ -102,6 +102,7 @@ per-job-kind policy (DEC-034, DEC-040, DEC-053). No inbound API or framework is 
 | [DEC-088](#dec-088--routing-policy-caps-and-reporting-per-route-call-caps-bind-inside-the-attempt-cap-with-no-failover) | Routing policy, caps and reporting: per-route call caps bind inside the attempt cap, with no failover | Proposed |
 | [DEC-089](#dec-089--routing-policy-caps-and-reporting-usage-and-the-call-budget-by-route-read-in-the-usage-reports-one-snapshot) | Routing policy, caps and reporting: usage and the call budget by route, read in the usage report's one snapshot | Proposed |
 | [DEC-090](#dec-090--routing-policy-caps-and-reporting-one-refusing-handler-for-a-task-this-worker-cannot-serve-and-the-policy-read-before-the-handler-starts) | Routing policy, caps and reporting: one refusing handler for a task this worker cannot serve, and the policy read before the handler starts | Proposed |
+| [DEC-091](#dec-091--fleet-health-is-a-read-only-command-with-text-metrics-and-no-service) | Fleet health is a read-only command with text metrics and no service | Proposed |
 
 ## Repository foundation
 
@@ -2487,5 +2488,31 @@ These entries record P2's decisions: routing policy, caps and reporting, approve
     - an unnamed route with no call, no intent and no failover;
     - equal caps giving identical results and ledger rows.
   - `tests/unit/test_invoice_handler.py`: the cap minimum as a table (the handler's route cap set or not × the policy's set or not, the attempt's minimum, an unnamed route at 0), and the handler under a policy.
+
+## Fleet health
+
+### DEC-091 — Fleet health is a read-only command with text metrics and no service
+- **Status:** Proposed · keeps DEC-054 and DEC-062 (no Orqestra-owned service, no inbound API) · adds two commands to the CLI of DEC-064 and DEC-066
+- **WHAT:**
+  - **One read.** `read_fleet_snapshot` reads aggregates only (counts and ages, never a payload, result, shared data, error message or worker id) in one `REPEATABLE READ, READ ONLY` transaction with a local statement timeout. Its first statement takes the instant once, and every later statement is bound to it.
+  - **Six findings.** `assess` turns the snapshot into findings with closed codes and two severities: `kind_unclaimed` and `recovery_lagging` (error); `queue_aging`, `deadline_pressure`, `failures_rising` and `revocations_rising` (warning). The thresholds are fixed defaults: 15 minutes unclaimed, 5 minutes of recovery lag, 30 minutes of queue age, half of a kind's running attempts near their deadline, 20% failed and 10% revoked over at least 10 finished. The claim look-back is never shorter than the unclaimed threshold.
+  - **Two commands.** `orqestra fleet status` prints the health as one JSON line; with `--check` it exits 3 on a finding at or above `--severity` (default `error`), and 1 when the read did not happen. `orqestra fleet metrics` prints the same figures as OpenMetrics text, or replaces `--output` atomically for a scraper such as node-exporter's textfile collector.
+- **WHY:**
+  - The operator could ask about one job but not about the fleet, and `docs/limitations.md` listed an unclaimed kind and lagging recovery as silent.
+  - Every worker and every operator reads the same database, so any one process can report for the whole fleet, including when no worker is running. An exit code serves cron, probes and CI; a file serves any scraper. Neither needs a port.
+  - The read is cheap enough to run every minute: as an indication, 431 ms cold and 285 ms warm at 1,000,000 tasks on one machine and one fleet shape ([benchmarks/results/fleet_read.md](../benchmarks/results/fleet_read.md)).
+- **RUNNER-UP:** A `/metrics` HTTP endpoint in each worker, or a workers table with idle heartbeats so idle workers show too.
+- **WHY NOT:** An endpoint is an inbound service, against DEC-054 and DEC-062; each worker sees only itself, so queue-wide figures would be repeated per worker, and an idle or stopped fleet would expose nothing. A workers table needs a migration and a write in the worker runtime; it is kept as a follow-up.
+- **TRADE-OFFS:**
+  - Nothing runs the read unless cron, a probe or a scraper does, and a stopped scraper leaves a stale file that says nothing.
+  - Workers are seen only through their attempts, so an idle worker is invisible, and `kind_unclaimed` cannot tell a kind no worker supports from a fleet with no worker running.
+  - Windowed figures are gauges of one read, not counters, and no history is kept.
+  - The thresholds have no flags yet; whether they should is an open question.
+  - It runs as `orqestra_app`; a read-only monitoring role is an open question.
+- **PROOF:**
+  - `tests/unit/test_fleet_health.py` and `tests/unit/test_fleet_metrics.py`: every finding at its threshold and just past it, a busy kind never unclaimed, transient failures and a cancellation's grace never counted, odd kind names through a strict OpenMetrics parser, and 500 generated snapshots judged deterministically.
+  - `tests/unit/test_fleet_snapshot_sql.py` and `tests/integration/test_fleet_snapshot_pg.py`: one instant, no forbidden column, the read-only transaction, recovery lag exact for a lease ended 300 s earlier, running tasks equal to running attempts under concurrent completions, and a completion committed during the read.
+  - `tests/unit/test_cli.py` and `tests/integration/test_cli_fleet_pg.py`: the exit codes, the claim look-back, the connect timeout, the atomic file and its mode, an unreachable database as exit 1 without the URL, and the JSON and metrics text agreeing for two kinds.
+  - `benchmarks/fleet_read.py`: the read at 10,000, 100,000 and 1,000,000 tasks, cold and warm, per statement.
 
 <!-- Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE. -->

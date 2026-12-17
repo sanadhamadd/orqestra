@@ -12,7 +12,10 @@ usage report, with the call budget check on request (DEC-066). With a routing
 policy, ``job submit`` checks it against the operator's fleet file and prints its
 worst case and, on request, a price estimate before anything is stored; ``job
 routing`` prints a job's stored policy, and ``job usage --by-route`` its usage per
-route (routing policy, caps and reporting, DEC-085 to DEC-089).
+route (routing policy, caps and reporting, DEC-085 to DEC-089). ``fleet status``
+prints the fleet's health from one read-only snapshot, and with ``--check`` exits
+3 on a finding; ``fleet metrics`` prints the same figures as OpenMetrics text, or
+replaces a file with them atomically (PLAN-X1).
 """
 
 import argparse
@@ -20,15 +23,18 @@ import dataclasses
 import functools
 import json
 import math
+import os
 import re
+import stat
 import sys
+import tempfile
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, NoReturn, cast
 
 import psycopg
 from psycopg.conninfo import conninfo_to_dict
@@ -43,6 +49,8 @@ from orqestra.aggregation.budget import (
     check_policy_call_budget,
     read_job_call_budget,
 )
+from orqestra.aggregation.fleet import FleetHealth, FleetThresholds, Severity, assess
+from orqestra.aggregation.fleet_metrics import render_openmetrics
 from orqestra.aggregation.invoice import WrongJobKindError, summarize_invoice_job
 from orqestra.aggregation.usage import (
     JobUsageReport,
@@ -75,6 +83,7 @@ from orqestra.domain.kinds import check_job_kinds
 from orqestra.domain.stages import plan_staged_job
 from orqestra.domain.states import TaskState
 from orqestra.logging import configure_logging
+from orqestra.persistence.fleet import read_fleet_snapshot
 from orqestra.persistence.jobs import (
     IdempotencyConflictError,
     JobRead,
@@ -85,6 +94,7 @@ from orqestra.persistence.jobs import (
 )
 from orqestra.persistence.migrate import MigrationError, migrate, verify_current
 from orqestra.persistence.routing_policies import read_routing_policy
+from orqestra.persistence.shared_data import SharedDataTooLargeError, read_job_for_attempt
 from orqestra.persistence.snapshots import job_batch_snapshot
 from orqestra.worker import builtin
 from orqestra.worker.handlers import HandlerRegistry
@@ -99,6 +109,64 @@ from orqestra.workloads.invoice.verify import check_call_cap
 
 class _Refused(Exception):  # noqa: N818 - a refusal to start, with a message safe to print
     """Startup refused; the message names no secret."""
+
+
+EXIT_FINDINGS = 3
+"""``fleet status --check``: a finding at or above the chosen severity."""
+FLEET_WINDOW = timedelta(minutes=15)
+FLEET_TIMEOUT = timedelta(seconds=5)
+# Two different shares, easy to confuse. This one is the read's: an attempt is near
+# its deadline when its remaining time is at most 10% of its own span (PLAN-X1 §10,
+# row 7). FleetThresholds.deadline_share (50%) is assess's: a kind is under deadline
+# pressure when more than half of its running attempts are near their deadline.
+FLEET_DEADLINE_MARGIN_SHARE = 0.1
+
+_DURATION = re.compile(r"PT(?=\d)(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?")
+
+
+def iso_duration(text: str) -> timedelta:
+    """A positive ISO 8601 time duration, such as ``PT15M``, ``PT1H30M`` or ``PT0.5S``.
+
+    Only the time part (hours, minutes, seconds) is accepted: a day is not always
+    24 hours, and a window or a timeout needs no more. The refusal never repeats
+    the text given.
+    """
+    match = _DURATION.fullmatch(text)
+    if match is None or not any(match.groups()):
+        msg = "must be an ISO 8601 duration such as PT15M, PT1H30M or PT5S"
+        raise argparse.ArgumentTypeError(msg)
+    hours, minutes, seconds = match.groups()
+    try:
+        value = timedelta(
+            hours=int(hours or 0), minutes=int(minutes or 0), seconds=float(seconds or 0)
+        )
+    except (OverflowError, ValueError):
+        msg = "is too long"
+        raise argparse.ArgumentTypeError(msg) from None
+    if value <= timedelta(0):
+        msg = "must be longer than zero"
+        raise argparse.ArgumentTypeError(msg)
+    return value
+
+
+def _fleet_read_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--window",
+        type=iso_duration,
+        default=FLEET_WINDOW,
+        metavar="DURATION",
+        help=(
+            "how far back finished work, failures and workers are counted (default PT15M); "
+            "claims are looked back over at least the unclaimed threshold, 15 minutes"
+        ),
+    )
+    parser.add_argument(
+        "--timeout",
+        type=iso_duration,
+        default=FLEET_TIMEOUT,
+        metavar="DURATION",
+        help="the connect timeout and each statement's timeout (default PT5S)",
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -205,6 +273,36 @@ def _build_parser() -> argparse.ArgumentParser:
         "--by-route",
         action="store_true",
         help="add the usage per route and model, from the same snapshot",
+    )
+    fleet = sub.add_parser("fleet", help="read the fleet's health or its metrics")
+    fleet_actions = fleet.add_subparsers(dest="fleet_command", required=True)
+    fleet_status = fleet_actions.add_parser(
+        "status", help="print the fleet's health as JSON from one read-only snapshot"
+    )
+    _fleet_read_arguments(fleet_status)
+    fleet_status.add_argument(
+        "--check",
+        action="store_true",
+        help=f"exit {EXIT_FINDINGS} if a finding is at or above --severity",
+    )
+    fleet_status.add_argument(
+        "--severity",
+        choices=[Severity.ERROR.value, Severity.WARNING.value],
+        help="with --check: the least serious finding that fails the check (default error)",
+    )
+    fleet_metrics = fleet_actions.add_parser(
+        "metrics", help="print the fleet's figures as OpenMetrics text"
+    )
+    _fleet_read_arguments(fleet_metrics)
+    fleet_metrics.add_argument(
+        "--output",
+        type=Path,
+        metavar="PATH",
+        help=(
+            "replace PATH with the text atomically instead of printing it; a refused "
+            "run leaves PATH as it was. Node-exporter's textfile collector reads only "
+            "*.prom files"
+        ),
     )
     return parser
 
@@ -367,6 +465,9 @@ _TASK_FIELDS = frozenset({"task_key", "payload", "max_attempts"})
 _STAGED_FIELDS = frozenset(
     {"items", "batch_size", "fan_in", "params", "max_result_bytes", "max_combine_input_bytes"}
 )
+# Optional in either object form: the job's shared data (PLAN-P1b 2.2).
+_SHARED_FIELD = "shared"
+_TASK_LIST_FIELDS = frozenset({"tasks", _SHARED_FIELD})
 
 
 _NOT_FINITE = "a number that is not finite (NaN, Infinity or out of range) is not valid JSON"
@@ -501,16 +602,47 @@ def _submission(args: argparse.Namespace) -> JobSubmission:
         msg = f"invalid --kind: {exc}"
         raise _Refused(msg) from None
     document = _read_tasks_file(args.tasks_file)
-    if isinstance(document, dict):
+    shared = None
+    if isinstance(document, dict) and "tasks" in document:
+        # The task-list form with shared data: {"tasks": [...], "shared": {...}}.
+        unknown = sorted(set(document) - _TASK_LIST_FIELDS)
+        if unknown:
+            msg = (
+                f"the task list has unknown fields {unknown}; allowed: {sorted(_TASK_LIST_FIELDS)}"
+            )
+            raise _Refused(msg)
+        shared = _shared(document)
+        document = document["tasks"]
+        if not isinstance(document, list):
+            msg = "tasks must be a JSON array"
+            raise _Refused(msg)
+    elif isinstance(document, dict):
         return _staged_submission(args, document)
     if not isinstance(document, list):
         msg = "TASKS_FILE must hold a JSON array of tasks, or a staged job's JSON object"
         raise _Refused(msg)
     tasks = tuple(_task(i, item, args.max_attempts) for i, item in enumerate(document))
     try:
-        return JobSubmission(args.kind, tasks, args.idempotency_key)
-    except ValueError as exc:
+        return JobSubmission(args.kind, tasks, args.idempotency_key, shared=shared)
+    except (TypeError, ValueError) as exc:
         raise _Refused(str(exc)) from None
+
+
+def _shared(document: dict[str, Any]) -> dict[str, Any] | None:
+    """The document's ``shared`` object, or ``None``; refusals name the field, not its value.
+
+    Its full check (``check_shared_data``) runs when the submission is built.
+    """
+    if _SHARED_FIELD not in document:
+        return None
+    shared = document[_SHARED_FIELD]
+    if not isinstance(shared, dict):
+        msg = "shared must be a JSON object"
+        raise _Refused(msg)
+    if not _all_encodable(shared):
+        msg = "shared holds a string or key that cannot be encoded as UTF-8"
+        raise _Refused(msg)
+    return shared
 
 
 def _whole_number(document: dict[str, Any], field: str) -> int:
@@ -527,9 +659,10 @@ def _staged_submission(args: argparse.Namespace, document: dict[str, Any]) -> Jo
     Messages name a field, never its value. Every task's retry limit is
     ``--max-attempts``, which a staged job requires.
     """
-    unknown = sorted(set(document) - _STAGED_FIELDS)
+    unknown = sorted(set(document) - _STAGED_FIELDS - {_SHARED_FIELD})
     if unknown:
-        msg = f"the staged job has unknown fields {unknown}; allowed: {sorted(_STAGED_FIELDS)}"
+        allowed = sorted(_STAGED_FIELDS | {_SHARED_FIELD})
+        msg = f"the staged job has unknown fields {unknown}; allowed: {allowed}"
         raise _Refused(msg)
     missing = sorted(_STAGED_FIELDS - set(document))
     if missing:
@@ -548,6 +681,7 @@ def _staged_submission(args: argparse.Namespace, document: dict[str, Any]) -> Jo
     batch_size, fan_in = _whole_number(document, "batch_size"), _whole_number(document, "fan_in")
     result_bytes = _whole_number(document, "max_result_bytes")
     input_bytes = _whole_number(document, "max_combine_input_bytes")
+    shared = _shared(document)
     try:
         tasks = plan_staged_job(
             items,
@@ -562,6 +696,7 @@ def _staged_submission(args: argparse.Namespace, document: dict[str, Any]) -> Jo
             args.idempotency_key,
             max_result_bytes=result_bytes,
             max_combine_input_bytes=input_bytes,
+            shared=shared,
         )
     except (TypeError, ValueError) as exc:
         raise _Refused(str(exc)) from None
@@ -766,6 +901,10 @@ def _submit(
         result = submit_job(conn, submission)
     except IdempotencyConflictError as exc:
         raise _Refused(str(exc)) from None
+    except SharedDataTooLargeError as exc:
+        # The size is the database's measure; neither it nor the data is printed.
+        msg = f"shared data is larger than {exc.size_limit} bytes as stored"
+        raise _Refused(msg) from None
     document: dict[str, object] = {
         "job_id": str(result.job.id),
         "kind": result.job.kind,
@@ -822,7 +961,14 @@ def _status_document(read: JobRead) -> dict[str, object]:
 
 
 def _status(conn: psycopg.Connection[TupleRow], job_id: uuid.UUID) -> dict[str, object]:
-    return _status_document(_read_job(job_id, lambda: get_job_stages(conn, job_id)))
+    document = _status_document(_read_job(job_id, lambda: get_job_stages(conn, job_id)))
+    # Shared data is written with its job and never changes (append-only, and the job
+    # cannot be deleted under it), so this second read agrees with the first. Only its
+    # size is printed, never its content.
+    read = read_job_for_attempt(conn, job_id)
+    if read is not None and read[1] is not None:
+        document["shared_data_bytes"] = read[1]
+    return document
 
 
 class _NotSucceeded(_Refused):
@@ -1116,11 +1262,20 @@ def _checked_cap(cap: int | None) -> int | None:
 
 
 def _on_current_schema(
-    dsn: str, action: Callable[[psycopg.Connection[TupleRow]], dict[str, object]]
+    dsn: str,
+    action: Callable[[psycopg.Connection[TupleRow]], dict[str, object]],
+    *,
+    connect_timeout: int | None = None,
 ) -> dict[str, object]:
-    """Run ``action`` on an autocommit connection once the schema is checked to be current."""
+    """Run ``action`` on an autocommit connection once the schema is checked to be current.
+
+    ``connect_timeout``, when given, bounds the connection attempt in seconds.
+    """
+    options: dict[str, Any] = (
+        {} if connect_timeout is None else {"connect_timeout": connect_timeout}
+    )
     try:
-        with psycopg.connect(dsn, autocommit=True) as conn:
+        with psycopg.connect(dsn, autocommit=True, **options) as conn:
             try:
                 verify_current(conn)
             except MigrationError as exc:
@@ -1181,9 +1336,119 @@ def _job(args: argparse.Namespace) -> int:
     return 0
 
 
+def _fleet_connect_timeout(dsn: str, timeout: timedelta) -> int | None:
+    """``--timeout`` in whole seconds (at least 1), unless the URL sets its own.
+
+    Without one, a host that drops packets would hold the command at connect,
+    before any statement timeout applies.
+    """
+    if conninfo_to_dict(dsn).get("connect_timeout"):
+        return None
+    return max(1, math.ceil(timeout.total_seconds()))
+
+
+def _fleet_health(conn: psycopg.Connection[TupleRow], args: argparse.Namespace) -> FleetHealth:
+    thresholds = FleetThresholds()
+    try:
+        snapshot = read_fleet_snapshot(
+            conn,
+            window=args.window,
+            # The read looks back over max(window, claim_lookback): never shorter
+            # than the unclaimed threshold, so a short --window cannot misfire.
+            claim_lookback=timedelta(seconds=thresholds.unclaimed_after_s),
+            deadline_margin_share=FLEET_DEADLINE_MARGIN_SHARE,
+            timeout=args.timeout,
+        )
+        return assess(snapshot, thresholds)
+    except ValueError:
+        # A snapshot or an assessment that breaks its own invariants; the message
+        # could quote a kind, so it is not repeated.
+        msg = "the fleet read gave an inconsistent snapshot"
+        raise _Refused(msg) from None
+
+
+def write_atomically(path: Path, text: str) -> None:
+    """Replace ``path`` with ``text``, so a reader sees the old file or the new, never part.
+
+    The text goes to a unique temporary file in ``path``'s directory, named so a
+    collector that reads ``*.prom`` never reads it, and then replaces ``path``. Two
+    overlapping writers never interleave: the last to finish wins. ``path`` keeps
+    its mode; a new file gets the mode the umask allows (0644 under umask 022). On
+    any failure the temporary file is removed and ``path`` is left as it was.
+    """
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        umask = os.umask(0)
+        os.umask(umask)
+        mode = 0o666 & ~umask
+    with tempfile.NamedTemporaryFile(
+        "w",
+        encoding="utf-8",
+        dir=path.parent,
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        delete=False,
+    ) as handle:
+        temporary = Path(handle.name)
+        try:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+    try:
+        temporary.chmod(mode)
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _fleet(args: argparse.Namespace) -> int:
+    """``fleet status`` or ``fleet metrics``: exit 0, 1 on a refusal, 3 on a failed check."""
+    try:
+        settings = Settings()
+    except ValidationError as exc:
+        print(json.dumps({"status": "error", "errors": _settings_errors(exc)}, default=str))
+        return 1
+    configure_logging(settings.log_level)
+    try:
+        dsn, _ = _connection_string(settings)
+        output = _on_current_schema(
+            dsn,
+            lambda conn: {"health": _fleet_health(conn, args)},
+            connect_timeout=_fleet_connect_timeout(dsn, args.timeout),
+        )
+        health = cast(FleetHealth, output["health"])
+        if args.fleet_command == "metrics":
+            text = render_openmetrics(health)
+            if args.output is None:
+                sys.stdout.write(text)
+                return 0
+            try:
+                write_atomically(args.output, text)
+            except OSError as exc:
+                msg = f"cannot write --output: {exc.strerror or type(exc).__name__}"
+                raise _Refused(msg) from None
+            return 0
+    except _Refused as exc:
+        return _error(str(exc))
+    print(json.dumps({"status": "ok", **health.as_dict()}))
+    severity = Severity(args.severity or Severity.ERROR.value)
+    if args.check and health.has_findings_at(severity):
+        return EXIT_FINDINGS
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the CLI; returns the process exit code."""
-    args = _build_parser().parse_args(argv)
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    fleet_status = args.command == "fleet" and args.fleet_command == "status"
+    if fleet_status and args.severity is not None and not args.check:
+        parser.error("--severity applies only with --check")
     if args.command == "version":
         print(__version__)
         return 0
@@ -1195,6 +1460,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _worker_run(args.kinds)
     if args.command == "job":
         return _job(args)
+    if args.command == "fleet":
+        return _fleet(args)
     return 2  # pragma: no cover - argparse rejects unknown commands first
 
 
