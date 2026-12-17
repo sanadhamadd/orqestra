@@ -1288,6 +1288,55 @@ flowchart LR
   if the connection is already inside a transaction. A database error propagates and no
   partial report is returned.
 
+## Fleet health
+
+`orqestra fleet status` and `orqestra fleet metrics` report on the whole fleet from one read-only snapshot of
+aggregates: queue depth and age per kind, running attempts, recovery lag, and what finished, failed or was revoked
+in a recent window, plus a short list of findings (DEC-091). They need no service: any host that can reach the
+database can run them. What each figure and finding means, how to alert on them and how to scrape the metrics are
+in [docs/observability.md](observability.md).
+
+```bash
+uv run orqestra fleet status
+# {"status": "ok", "healthy": false, "read_at": "…", "window_seconds": 900.0, "claim_lookback_seconds": 900.0, "deadline_margin_share": 0.1,
+#  "findings": [{"code": "kind_unclaimed", "severity": "error", "kind": "report.render", "value": 2400.0, "threshold": 900.0}],
+#  "queues": [{"kind": "invoice_verification", "queued": 12, "eligible": 10, "delayed": 2, "blocked": 4, "oldest_eligible_age_seconds": 1260.5, "claimed_in_window": true}, …],
+#  "running": [{"kind": "invoice_verification", "running": 2, "expired_unrevoked": 0, "near_deadline": 1, "cancel_requested": 0}],
+#  "recovery_lag_seconds": null, "finished_in_window": […], "failed_in_window": […], "revoked_in_window": [], "workers_seen_in_window": 2, "read_seconds": 0.012}
+uv run orqestra fleet status --check                      # exit 3 on an error finding
+uv run orqestra fleet status --check --severity warning   # exit 3 on any finding
+uv run orqestra fleet metrics
+# # TYPE orqestra_tasks gauge
+# # HELP orqestra_tasks Live tasks by job kind and state, as of the read.
+# orqestra_tasks{kind="invoice_verification",state="blocked"} 4
+# orqestra_tasks{kind="invoice_verification",state="queued"} 12
+# …
+# orqestra_fleet_healthy 0
+# …
+# # EOF
+uv run orqestra fleet metrics --output /var/lib/node_exporter/textfile/orqestra.prom
+```
+
+The JSON is printed as one line; it is wrapped above for reading.
+
+| Flag | Commands | Default | Meaning |
+| --- | --- | --- | --- |
+| `--window DURATION` | both | `PT15M` | How far back finished, failed and revoked attempts and seen workers are counted. Claims are looked back over at least 15 minutes whatever the window, so a short window cannot report a kind as unclaimed. |
+| `--timeout DURATION` | both | `PT5S` | Each statement's timeout, and the connect timeout unless `ORQESTRA_DATABASE_URL` sets its own `connect_timeout`. |
+| `--check` | `status` | off | Exit 3 when a finding is at or above `--severity`. |
+| `--severity error\|warning` | `status` | `error` | With `--check` only: the least serious finding that fails the check. |
+| `--output PATH` | `metrics` | stdout | Replace `PATH` with the text atomically (a temporary file in the same directory, then a rename). Name it `*.prom` for node-exporter's textfile collector. |
+
+A duration is an ISO 8601 time: `PT15M`, `PT1H30M`, `PT90S` or `PT0.5S`. Only hours, minutes and seconds are
+accepted, and it must be longer than zero.
+
+Exit codes: 0 when the read succeeded (and, with `--check`, no finding reached `--severity`); 3 when `--check`
+found one; 1 when the read did not happen (no database URL, the database unreachable or timed out, the schema not
+current, or `--output` not writable), with `{"status": "error", "error": "…"}` on stdout as for the job commands,
+and nothing from the database URL printed; 2 when the command line is refused, such as a bad duration or
+`--severity` without `--check`. `fleet metrics` has no check: its findings are figures. A refused run leaves an
+`--output` file as it was.
+
 ## Verification
 
 ```sh
