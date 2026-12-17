@@ -865,8 +865,8 @@ chunked outputs at these sizes.
 
 ### Shared job data: the load and the bound
 
-Measured on `e9c1ec5` by `benchmarks/shared_load.py` (P1b-6), file `shared_load.json`, before anything submits
-shared data (PLAN-P1b S4). A worker whose kind accepts shared data reads a job's text once, in one supervisor
+Measured on `e9c1ec5` by `benchmarks/shared_load.py` (P1b-6), file `shared_load/shared_load.json`, before anything
+submits shared data (PLAN-P1b S4). A worker whose kind accepts shared data reads a job's text once, in one supervisor
 statement (`read_shared_text`) under the operation guard. A read slower than `db_operation_timeout` ends the worker
 (exit 4), and since a failed load caches nothing, every worker that claims the job ends the same way.
 

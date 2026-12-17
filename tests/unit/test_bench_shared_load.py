@@ -8,8 +8,9 @@ from typing import Any
 
 import pytest
 
-from benchmarks import shared_load
+from benchmarks import report, shared_load
 from benchmarks.fleet_read import COLD_FIRST_RUN, COLD_SERVER
+from benchmarks.result import RESULTS_DIR, ROOT
 from benchmarks.shared_load import (
     MARGIN,
     SIZES,
@@ -293,6 +294,29 @@ def test_the_childs_line_is_parsed_and_checked() -> None:
         parse_child_line(json.dumps({"peak_bytes": 1}))
     with pytest.raises(ValueError, match="non-negative integer"):
         parse_child_line(line.replace("60000000", "-1"))
+
+
+# --- where the record lives -------------------------------------------------------------
+
+
+def test_the_report_ignores_a_shared_load_record_in_its_own_directory(tmp_path: Path) -> None:
+    (tmp_path / "shared_load").mkdir()
+    (tmp_path / "shared_load" / "shared_load.json").write_text(json.dumps(record()), "utf-8")
+    report.render(tmp_path)  # no ReportError: the directory is not read
+
+
+def test_the_report_refuses_a_shared_load_record_at_the_top_level(tmp_path: Path) -> None:
+    (tmp_path / "shared_load.json").write_text(json.dumps(record()), "utf-8")
+    with pytest.raises(report.ReportError, match=r"^shared_load\.json: "):
+        report.render(tmp_path)
+
+
+def test_the_committed_record_is_valid_where_the_report_does_not_read_it() -> None:
+    validate_record(json.loads((ROOT / shared_load.RECORD).read_text(encoding="utf-8")))
+    assert shared_load.RECORD.parent.parent == Path("benchmarks/results")
+    for path in RESULTS_DIR.glob("*.json"):
+        assert json.loads(path.read_text(encoding="utf-8")).get("kind") != "shared_load", path
+    report.render(RESULTS_DIR)  # what --check reads: the committed tree renders
 
 
 # --- the command --------------------------------------------------------------------

@@ -40,8 +40,12 @@ after it had imported and connected. The figure is reported, not judged.
 The figures depend on the machine and the server; they are recorded, never
 asserted. Run against the benchmark database (``benchmarks.database``)::
 
-    uv run python -m benchmarks.shared_load --out benchmarks/results/shared_load.json \\
+    uv run python -m benchmarks.shared_load --out benchmarks/results/shared_load/shared_load.json \\
         [--markdown build/bench/shared_load.md] [--container orqestra-bench-pg]
+
+The committed record lives in its own directory, ``RECORD``: ``benchmarks.report``
+reads every top-level ``benchmarks/results/*.json`` as a benchmark cell, and would
+refuse this record there.
 """
 
 import argparse
@@ -105,6 +109,8 @@ Conn = psycopg.Connection[TupleRow]
 
 FORMAT = 1
 RESULT_KIND = "shared_load"
+# The committed record, outside the top level that benchmarks.report reads as cells.
+RECORD = Path("benchmarks/results/shared_load/shared_load.json")
 SIZES = (1_024, 65_536, 262_144, MAX_SHARED_DATA_BYTES)
 DEFAULT_RUNS = 30
 DEFAULT_WARMUPS = 3
