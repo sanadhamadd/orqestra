@@ -30,6 +30,7 @@ from orqestra.domain.jobs import (
 from orqestra.domain.kinds import check_job_kinds
 from orqestra.domain.policy import FailureKind
 from orqestra.worker.handlers import (
+    PROMPT_VERSION_DIFFERS,
     CancellationSignal,
     ControlPlaneSignal,
     HandlerCancelled,
@@ -44,6 +45,7 @@ from orqestra.worker.handlers import (
     run_handler,
     storable_text,
 )
+from orqestra.worker.usage import RefusalDetail
 
 pytestmark = pytest.mark.unit
 
@@ -967,6 +969,59 @@ def test_the_refusing_handler_fails_permanently_naming_the_worker_and_the_route(
 def test_the_refusing_handler_takes_only_a_refusal_code() -> None:
     with pytest.raises(ValueError, match="refusal code"):
         refuse_routing_policy("stage_handler_missing", "worker-7", None)
+
+
+def refused_message(handler: Any) -> str:
+    ctx = TaskContext(
+        uuid.uuid4(),
+        uuid.uuid4(),
+        1,
+        "invoice",
+        CancellationSignal(threading.Event()),
+        routing_policy=SECRET_POLICY,
+    )
+    outcome = run_handler(handler, ctx, {"offset": 0, "items": []})
+    assert isinstance(outcome, AttemptFailed)
+    assert outcome.kind is FailureKind.PERMANENT
+    assert outcome.error_type == UNAVAILABLE
+    assert outcome.error_message is not None
+    return outcome.error_message
+
+
+def test_a_prompt_version_refusal_says_why_and_quotes_no_version() -> None:
+    """PV-1: the reason is said, but neither the policy's version nor the worker's is quoted."""
+    handler = refuse_routing_policy(
+        "route_unavailable", "worker-7", "reader", "prompt_version_differs"
+    )
+    message = refused_message(handler)
+    assert message == (
+        "worker 'worker-7' cannot serve route 'reader' of the job's routing policy: "
+        "the prompt version differs"
+    )
+    for value in ("37", "41", "43", "pv-zz9"):
+        assert value not in message
+
+
+def test_a_refusal_without_a_detail_keeps_its_message() -> None:
+    message = refused_message(refuse_routing_policy("route_unavailable", "worker-7", "reader"))
+    assert message == "worker 'worker-7' cannot serve route 'reader' of the job's routing policy"
+
+
+@pytest.mark.parametrize(
+    ("code", "detail"),
+    [
+        ("route_unavailable", "prompt_version_mismatch"),  # not a detail value
+        ("route_unavailable", "the prompt version differs"),  # the text, not the value
+        ("routing_policy_exceeds_timing", "prompt_version_differs"),  # only route_unavailable
+    ],
+)
+def test_the_refusing_handler_takes_only_a_route_unavailable_detail(code: str, detail: str) -> None:
+    with pytest.raises(ValueError, match="refusal detail"):
+        refuse_routing_policy(code, "worker-7", "reader", detail)
+
+
+def test_the_handler_detail_value_is_the_usage_modules() -> None:
+    assert {d.value for d in RefusalDetail} == {PROMPT_VERSION_DIFFERS}
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.
