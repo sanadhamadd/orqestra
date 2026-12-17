@@ -1,0 +1,350 @@
+{
+  "cell": {
+    "batch": null,
+    "profile": "echo",
+    "repetition": 1,
+    "seed": 20261107,
+    "size": 10000,
+    "workers": 1
+  },
+  "claim_gap": {
+    "max": 0.029825925827026367,
+    "n": 9999,
+    "p50": 0.002309083938598633,
+    "p95": 0.008901834487915039,
+    "p99": 0.010619878768920898
+  },
+  "contention": {
+    "by_state": {
+      "active/IO": {
+        "max": 1,
+        "mean": 0.0392156862745098
+      },
+      "active/none": {
+        "max": 1,
+        "mean": 0.1568627450980392
+      },
+      "idle in transaction/Client": {
+        "max": 1,
+        "mean": 0.5686274509803921
+      },
+      "idle in transaction/none": {
+        "max": 1,
+        "mean": 0.0392156862745098
+      },
+      "idle/Client": {
+        "max": 2,
+        "mean": 1.1764705882352942
+      },
+      "idle/none": {
+        "max": 1,
+        "mean": 0.0196078431372549
+      }
+    },
+    "sample_errors": 0,
+    "samples": 51,
+    "window_s": 50.48578387500311
+  },
+  "database_stats": {
+    "checkpoints": {
+      "count": 0,
+      "events": [],
+      "longest_ms": null,
+      "lost_samples": 0,
+      "requested": 0,
+      "samples": 51,
+      "source": "pg_stat_bgwriter",
+      "sync_ms": 0.0,
+      "timed": 0,
+      "write_ms": 0.0
+    },
+    "commits": {
+      "estimate_commits": 40050.23355787401,
+      "expected_idle_rate_per_s": 20.5,
+      "idle_rate_per_s": 17.416930680648573,
+      "idle_seconds": 3.54634483299742,
+      "idle_window_s": 2.0095389159978367,
+      "job_commits": 40050.23355787401,
+      "method": "xact_commit delta from just before the submission to STATS_SETTLE after the wait, less idle_rate_per_s x idle_seconds (the submission and the settle); the harness's reads roll back and never commit; it includes the submit command's own few commits (its schema check and the submission), fixed per job; each end may be off by up to about 1 s of idle claims, because counters are published at most once a second; that uncertainty (uncertainty_commits) uses the larger of the measured idle rate and the rate the settings imply (expected_idle_rate_per_s: workers x (1/poll_interval + 1/recovery_interval), an upper estimate, not a floor, since each call takes time), and a figure is kept only at twice that uncertainty or more",
+      "uncertainty_commits": 113.3549750618767,
+      "xact_commit_delta": 40112.0
+    },
+    "commits_per_task": 4.005023355787401,
+    "database": {
+      "blks_hit": 1728989.0,
+      "blks_read": 3.0,
+      "deadlocks": 0.0,
+      "temp_bytes": 0.0,
+      "tup_fetched": 15883244.0,
+      "tup_inserted": 20032.0,
+      "tup_updated": 30145.0,
+      "xact_commit": 40112.0,
+      "xact_rollback": 395.0
+    },
+    "tables": {
+      "attempts": {
+        "idx_scan": 30029.0,
+        "n_dead_tup": 8473.0,
+        "n_tup_upd": 10000.0,
+        "seq_scan": 0.0
+      },
+      "provider_calls": {
+        "idx_scan": 0.0,
+        "n_dead_tup": 0.0,
+        "n_tup_upd": 0.0,
+        "seq_scan": 0.0
+      },
+      "tasks": {
+        "idx_scan": 61751.0,
+        "n_dead_tup": 16946.0,
+        "n_tup_upd": 20000.0,
+        "seq_scan": 155.0
+      }
+    }
+  },
+  "drill": null,
+  "environment": {
+    "compose_project": "not_measured",
+    "cores": 8,
+    "cpu_model": "Apple M3",
+    "docker": {
+      "container": "orqestra-bench-d",
+      "image": "postgres:16.15",
+      "image_id": "sha256:f9a7b9ebf6f56201f949db745e47bc423c0f0f8294bafe991cc10bf74b029657",
+      "vm_cpus": 8,
+      "vm_memory_bytes": 4108828672
+    },
+    "git_dirty": false,
+    "git_sha": "5742f7689e56aa65be15062f835647464c440eef",
+    "memory_bytes": 8589934592,
+    "note": "P1-7 N4: plain-job overhead after the stage guard; same session as 46f5bc7's rerun, run after it",
+    "platform": "macOS-26.4-arm64-arm-64bit",
+    "postgres": {
+      "fsync": "on",
+      "max_connections": "100",
+      "shared_buffers": "128MB",
+      "synchronous_commit": "on",
+      "version": "PostgreSQL 16.15 (Debian 16.15-1.pgdg13+2) on aarch64-unknown-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit",
+      "work_mem": "4MB"
+    },
+    "python": "3.12.12",
+    "uv_lock_sha256": "843119c60748bc464789268bf124cc18fbe3839bda8e1708320ddb552c139742"
+  },
+  "failures": {
+    "attempts_by_state": {
+      "succeeded": 10000
+    },
+    "exits_while_running": [],
+    "extra_attempts_per_task": 0.0,
+    "failed_tasks": 0,
+    "replacements": 0,
+    "worker_exit_codes": [
+      0
+    ]
+  },
+  "format": 1,
+  "gate": [
+    {
+      "detail": {
+        "job_status": "succeeded",
+        "unfinished_tasks": 0
+      },
+      "name": "terminal",
+      "passed": true
+    },
+    {
+      "detail": {
+        "violations": 0
+      },
+      "name": "one_succeeded_attempt",
+      "passed": true
+    },
+    {
+      "detail": {
+        "violations": 0
+      },
+      "name": "no_double_running",
+      "passed": true
+    },
+    {
+      "detail": {
+        "running": 0
+      },
+      "name": "nothing_running",
+      "passed": true
+    },
+    {
+      "detail": {
+        "failed": []
+      },
+      "name": "failed_tasks",
+      "passed": true
+    },
+    {
+      "detail": {
+        "exit_codes": [
+          0
+        ]
+      },
+      "name": "worker_exits",
+      "passed": true
+    },
+    {
+      "detail": {
+        "mismatches": 0
+      },
+      "name": "results_exact",
+      "passed": true
+    }
+  ],
+  "idle_claim_rate": {
+    "commits": 35.0,
+    "formula": "pg_stat_database xact_commit delta over an idle window after the finished job; the harness's reads roll back and never commit",
+    "per_s": 17.416930680648573,
+    "window_s": 2.0095389159978367
+  },
+  "ladder": "overhead",
+  "latency": {
+    "end_to_end_s": {
+      "max": 50.78652095794678,
+      "n": 10000,
+      "p50": 31.85341501235962,
+      "p95": 48.770829916000366,
+      "p99": 50.42174005508423
+    },
+    "queue_wait_s": {
+      "max": 50.78539490699768,
+      "n": 10000,
+      "p50": 31.85235595703125,
+      "p95": 48.76972508430481,
+      "p99": 50.42019510269165
+    },
+    "service_s": {
+      "max": 0.016160011291503906,
+      "n": 10000,
+      "p50": 0.001207113265991211,
+      "p95": 0.0028030872344970703,
+      "p99": 0.003896951675415039
+    }
+  },
+  "provider": null,
+  "recorded_at": "20261216T152517Z",
+  "resources": {
+    "database": {
+      "cpu_percent": {
+        "max": 53.98,
+        "n": 26,
+        "p50": 20.31,
+        "p95": 52.66,
+        "p99": 53.98
+      },
+      "memory_bytes_max": 205520896.0,
+      "samples": 26,
+      "window_s": 51.26415575000283
+    },
+    "harness": {
+      "process_maxrss_bytes": 64012288,
+      "scope": "cell",
+      "sys_s": 0.256432,
+      "user_s": 0.14911599999999997
+    },
+    "sysload": {
+      "cpu_count": 8,
+      "errors": 0,
+      "interval_s": 1.0,
+      "methods": {
+        "db_connections": "pg_stat_activity rows of the run's database, the sampler's own connection excluded",
+        "db_connections_active": "the same rows whose state is 'active'",
+        "load_1m": "the one-minute load average (os.getloadavg)",
+        "machine_memory_used_bytes": "Linux: MemTotal - MemAvailable (/proc/meminfo); macOS: (pages active + wired down + occupied by compressor) x page size (vm_stat)",
+        "worker_cpu_cores": "sum over the worker processes of the growth of their cumulative CPU time (ps time) since the previous sample, divided by the wall time between the samples",
+        "worker_rss_bytes": "sum of the worker processes' resident set size (ps rss, KiB x 1024)"
+      },
+      "metrics": {
+        "db_connections": {
+          "mean": 4.0,
+          "n": 51,
+          "peak": 4.0
+        },
+        "db_connections_active": {
+          "mean": 0.4117647058823529,
+          "n": 51,
+          "peak": 2.0
+        },
+        "load_1m": {
+          "mean": 5.436839384191177,
+          "n": 51,
+          "peak": 6.208984375
+        },
+        "machine_memory_used_bytes": {
+          "mean": 6752926137.725491,
+          "n": 51,
+          "peak": 6805700608.0
+        },
+        "worker_cpu_cores": {
+          "mean": 0.23394033154722543,
+          "n": 50,
+          "peak": 0.30935073714775946
+        },
+        "worker_rss_bytes": {
+          "mean": 33336942.43137255,
+          "n": 51,
+          "peak": 53248000.0
+        }
+      },
+      "samples": 51
+    },
+    "workers": [
+      {
+        "cpu_utilization": 0.23938032711606125,
+        "exit_code": 0,
+        "killed": false,
+        "maxrss_bytes": 53329920,
+        "pid": 87441,
+        "sys_s": 3.8572509999999998,
+        "user_s": 8.300043
+      }
+    ]
+  },
+  "run_id": "8d815db41941",
+  "status": "complete",
+  "throughput": {
+    "makespan_items_per_s": 196.90263895572588,
+    "makespan_tasks_per_s": 196.90263895572588,
+    "processing_items_per_s": 198.7256440617927,
+    "steady": {
+      "completions": 8000,
+      "items_per_s": 229.03871912734394,
+      "seconds": 34.92422604560852
+    }
+  },
+  "timing": {
+    "items": 10000,
+    "makespan_s": 50.78652095794678,
+    "processing_s": 50.320631980895996,
+    "stop_after_s": 3600.0,
+    "submission": {
+      "file_bytes": 658892,
+      "seconds": 0.7341904580098344,
+      "tasks": 10000
+    },
+    "tasks": 10000,
+    "wait_ended": "finished",
+    "waited_s": 50.48480320800445
+  },
+  "usage": null,
+  "worker_settings": {
+    "ORQESTRA_WORKER_DB_OPERATION_TIMEOUT": "PT1S",
+    "ORQESTRA_WORKER_EXECUTION_TIMEOUT": "PT2M",
+    "ORQESTRA_WORKER_FENCE_MARGIN": "PT2S",
+    "ORQESTRA_WORKER_HEARTBEAT_INTERVAL": "PT2S",
+    "ORQESTRA_WORKER_LEASE": "PT10S",
+    "ORQESTRA_WORKER_LOCK_TIMEOUT": "PT0.5S",
+    "ORQESTRA_WORKER_POLL_INTERVAL": "PT0.05S",
+    "ORQESTRA_WORKER_RECOVERY_BATCH_LIMIT": "10",
+    "ORQESTRA_WORKER_RECOVERY_INTERVAL": "PT2S",
+    "ORQESTRA_WORKER_RETRY_BASE_DELAY": "PT0.5S",
+    "ORQESTRA_WORKER_RETRY_MAX_DELAY": "PT5S",
+    "ORQESTRA_WORKER_SHUTDOWN_TIMEOUT": "PT5S"
+  }
+}

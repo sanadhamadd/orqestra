@@ -1,0 +1,754 @@
+{
+  "barrier": [
+    {
+      "cancelled": 202,
+      "cascade_s": 0.02212587499525398,
+      "fan_in": 2,
+      "job_tasks": 402,
+      "release_s": 0.012229917003423907,
+      "width": 100
+    },
+    {
+      "cancelled": 202,
+      "cascade_s": 0.018479582999134436,
+      "fan_in": 2,
+      "job_tasks": 402,
+      "release_s": 0.007996333006303757,
+      "width": 100
+    },
+    {
+      "cancelled": 202,
+      "cascade_s": 0.015958666990627535,
+      "fan_in": 2,
+      "job_tasks": 402,
+      "release_s": 0.00800933298887685,
+      "width": 100
+    },
+    {
+      "cancelled": 202,
+      "cascade_s": 0.017119583004387096,
+      "fan_in": 2,
+      "job_tasks": 402,
+      "release_s": 0.006336125006782822,
+      "width": 100
+    },
+    {
+      "cancelled": 202,
+      "cascade_s": 0.014653499994892627,
+      "fan_in": 2,
+      "job_tasks": 402,
+      "release_s": 0.006608541996683925,
+      "width": 100
+    },
+    {
+      "cancelled": 1001,
+      "cascade_s": 0.04582408399437554,
+      "fan_in": 2,
+      "job_tasks": 2001,
+      "release_s": 0.022809708010754548,
+      "width": 500
+    },
+    {
+      "cancelled": 1001,
+      "cascade_s": 0.03797379200113937,
+      "fan_in": 2,
+      "job_tasks": 2001,
+      "release_s": 0.018628082994837314,
+      "width": 500
+    },
+    {
+      "cancelled": 1001,
+      "cascade_s": 0.04370841701165773,
+      "fan_in": 2,
+      "job_tasks": 2001,
+      "release_s": 0.016437999991467223,
+      "width": 500
+    },
+    {
+      "cancelled": 1001,
+      "cascade_s": 0.03750908399524633,
+      "fan_in": 2,
+      "job_tasks": 2001,
+      "release_s": 0.020082832998014055,
+      "width": 500
+    },
+    {
+      "cancelled": 1001,
+      "cascade_s": 0.06246983399614692,
+      "fan_in": 2,
+      "job_tasks": 2001,
+      "release_s": 0.02028066699858755,
+      "width": 500
+    },
+    {
+      "cancelled": 2001,
+      "cascade_s": 0.07557437500508968,
+      "fan_in": 2,
+      "job_tasks": 4001,
+      "release_s": 0.05631354199431371,
+      "width": 1000
+    },
+    {
+      "cancelled": 2001,
+      "cascade_s": 0.07255870800872799,
+      "fan_in": 2,
+      "job_tasks": 4001,
+      "release_s": 0.05272204100037925,
+      "width": 1000
+    },
+    {
+      "cancelled": 2001,
+      "cascade_s": 0.08288783300668001,
+      "fan_in": 2,
+      "job_tasks": 4001,
+      "release_s": 0.05499295900517609,
+      "width": 1000
+    },
+    {
+      "cancelled": 2001,
+      "cascade_s": 0.08955358300590888,
+      "fan_in": 2,
+      "job_tasks": 4001,
+      "release_s": 0.04014216699579265,
+      "width": 1000
+    },
+    {
+      "cancelled": 2001,
+      "cascade_s": 0.07400162500562146,
+      "fan_in": 2,
+      "job_tasks": 4001,
+      "release_s": 0.04117537500860635,
+      "width": 1000
+    }
+  ],
+  "environment": {
+    "compose_project": "not_measured",
+    "cores": 8,
+    "cpu_model": "Apple M3",
+    "docker": "not_measured",
+    "git_dirty": false,
+    "git_sha": "5742f7689e56aa65be15062f835647464c440eef",
+    "memory_bytes": 8589934592,
+    "note": "P1-7: R12, N2, R16, N8 and input load; one PostgreSQL 16.15 container, default settings",
+    "platform": "macOS-26.4-arm64-arm-64bit",
+    "postgres": {
+      "fsync": "on",
+      "max_connections": "100",
+      "shared_buffers": "128MB",
+      "synchronous_commit": "on",
+      "version": "PostgreSQL 16.15 (Debian 16.15-1.pgdg13+2) on aarch64-unknown-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit",
+      "work_mem": "4MB"
+    },
+    "python": "3.12.12",
+    "uv_lock_sha256": "843119c60748bc464789268bf124cc18fbe3839bda8e1708320ddb552c139742"
+  },
+  "format": 1,
+  "inputs": [
+    {
+      "input_bytes": 10240,
+      "inputs": 10,
+      "seconds": [
+        0.0006263749965000898,
+        0.000504916999489069,
+        0.0004892920114798471,
+        0.00044675001117866486,
+        0.0004155829956289381
+      ]
+    },
+    {
+      "input_bytes": 163840,
+      "inputs": 10,
+      "seconds": [
+        0.005700458001228981,
+        0.002711209002882242,
+        0.0074322500004200265,
+        0.004679082994698547,
+        0.008392332994844764
+      ]
+    },
+    {
+      "input_bytes": 2621440,
+      "inputs": 10,
+      "seconds": [
+        0.03515362499456387,
+        0.05561008299991954,
+        0.03761204099282622,
+        0.03547824999259319,
+        0.0268179999984568
+      ]
+    },
+    {
+      "input_bytes": 10485760,
+      "inputs": 10,
+      "seconds": [
+        0.1026854160008952,
+        0.10104154198779725,
+        0.14468187499733176,
+        0.14099833399814088,
+        0.128911000007065
+      ]
+    }
+  ],
+  "kind": "staged_figures",
+  "load_at_end": [
+    5.43701171875,
+    6.98876953125,
+    5.70166015625
+  ],
+  "load_at_start": [
+    4.11474609375,
+    3.7001953125,
+    3.6103515625
+  ],
+  "lookup": [
+    {
+      "blocked": 100,
+      "execution_ms": 0.158,
+      "job_tasks": 1111,
+      "parts": 1000,
+      "plan_nodes": [
+        "LockRows",
+        "Sort",
+        "Bitmap Heap Scan",
+        "Bitmap Index Scan (tasks_job_task_key_unique)"
+      ],
+      "seconds": [
+        0.0005234999989625067,
+        0.00047074999019969255,
+        0.00045520799176301807,
+        0.0004319589934311807,
+        0.0004290409997338429
+      ],
+      "shared_buffers": 138
+    },
+    {
+      "blocked": 1000,
+      "execution_ms": 1.631,
+      "job_tasks": 11111,
+      "parts": 10000,
+      "plan_nodes": [
+        "LockRows",
+        "Sort",
+        "Bitmap Heap Scan",
+        "Bitmap Index Scan (tasks_job_task_key_unique)"
+      ],
+      "seconds": [
+        0.0027752080059144646,
+        0.0024399999965680763,
+        0.0020804579980904236,
+        0.0021436670067487285,
+        0.0028449579986045137
+      ],
+      "shared_buffers": 1363
+    }
+  ],
+  "recorded_at": "20261216T150620Z",
+  "run_id": "83c8885a569b",
+  "settings": {
+    "barrier_fan_in": 2,
+    "fan_in": 10,
+    "worker_settings": {
+      "ORQESTRA_WORKER_DB_OPERATION_TIMEOUT": "PT1S",
+      "ORQESTRA_WORKER_EXECUTION_TIMEOUT": "PT2M",
+      "ORQESTRA_WORKER_FENCE_MARGIN": "PT2S",
+      "ORQESTRA_WORKER_HEARTBEAT_INTERVAL": "PT2S",
+      "ORQESTRA_WORKER_LEASE": "PT10S",
+      "ORQESTRA_WORKER_LOCK_TIMEOUT": "PT0.5S",
+      "ORQESTRA_WORKER_POLL_INTERVAL": "PT0.05S",
+      "ORQESTRA_WORKER_RECOVERY_BATCH_LIMIT": "10",
+      "ORQESTRA_WORKER_RECOVERY_INTERVAL": "PT2S",
+      "ORQESTRA_WORKER_RETRY_BASE_DELAY": "PT0.5S",
+      "ORQESTRA_WORKER_RETRY_MAX_DELAY": "PT5S",
+      "ORQESTRA_WORKER_SHUTDOWN_TIMEOUT": "PT5S"
+    },
+    "workers": 4
+  },
+  "throughput": [
+    {
+      "attempt_ms": {
+        "max": 6.197,
+        "min": 1.9469999999999998,
+        "p50": 2.99
+      },
+      "completions": 100,
+      "completions_per_s": 419.9845445687599,
+      "finished": true,
+      "job": "plain",
+      "job_status": "succeeded",
+      "lock_timeout_retries": 0,
+      "parts": 100,
+      "repetition": 1,
+      "seconds": 0.5540265829913551,
+      "snapshot_held_s": null,
+      "workers": 4
+    },
+    {
+      "attempt_ms": {
+        "max": 22.406,
+        "min": 2.26,
+        "p50": 3.735
+      },
+      "completions": 100,
+      "completions_per_s": 298.4228353153583,
+      "finished": true,
+      "job": "staged",
+      "job_status": "succeeded",
+      "lock_timeout_retries": 0,
+      "parts": 100,
+      "repetition": 1,
+      "seconds": 0.7494764159928309,
+      "snapshot_held_s": null,
+      "workers": 4
+    },
+    {
+      "attempt_ms": {
+        "max": 10.947000000000001,
+        "min": 2.095,
+        "p50": 3.781
+      },
+      "completions": 100,
+      "completions_per_s": 288.56697639522133,
+      "finished": true,
+      "job": "staged+snapshot",
+      "job_status": "succeeded",
+      "lock_timeout_retries": 0,
+      "parts": 100,
+      "repetition": 1,
+      "seconds": 0.8836485420033569,
+      "snapshot_held_s": 0.7640708330000052,
+      "workers": 4
+    },
+    {
+      "attempt_ms": {
+        "max": 24.864,
+        "min": 1.592,
+        "p50": 2.911
+      },
+      "completions": 1000,
+      "completions_per_s": 415.5167241326296,
+      "finished": true,
+      "job": "plain",
+      "job_status": "succeeded",
+      "lock_timeout_retries": 0,
+      "parts": 1000,
+      "repetition": 1,
+      "seconds": 2.853271958010737,
+      "snapshot_held_s": null,
+      "workers": 4
+    },
+    {
+      "attempt_ms": {
+        "max": 13.294,
+        "min": 1.896,
+        "p50": 3.2039999999999997
+      },
+      "completions": 1000,
+      "completions_per_s": 359.9496934308461,
+      "finished": true,
+      "job": "staged",
+      "job_status": "succeeded",
+      "lock_timeout_retries": 0,
+      "parts": 1000,
+      "repetition": 1,
+      "seconds": 3.7086772920010844,
+      "snapshot_held_s": null,
+      "workers": 4
+    },
+    {
+      "attempt_ms": {
+        "max": 24.451,
+        "min": 1.931,
+        "p50": 3.356
+      },
+      "completions": 1000,
+      "completions_per_s": 335.99632823212505,
+      "finished": true,
+      "job": "staged+snapshot",
+      "job_status": "succeeded",
+      "lock_timeout_retries": 0,
+      "parts": 1000,
+      "repetition": 1,
+      "seconds": 3.927498541001114,
+      "snapshot_held_s": 3.3936351250013104,
+      "workers": 4
+    },
+    {
+      "attempt_ms": {
+        "max": 112.021,
+        "min": 1.55,
+        "p50": 2.835
+      },
+      "completions": 10000,
+      "completions_per_s": 325.36322493000705,
+      "finished": true,
+      "job": "plain",
+      "job_status": "succeeded",
+      "lock_timeout_retries": 0,
+      "parts": 10000,
+      "repetition": 1,
+      "seconds": 31.141056874999776,
+      "snapshot_held_s": null,
+      "workers": 4
+    },
+    {
+      "attempt_ms": {
+        "max": 58.158,
+        "min": 2.097,
+        "p50": 3.649
+      },
+      "completions": 10000,
+      "completions_per_s": 245.69464965748816,
+      "finished": true,
+      "job": "staged",
+      "job_status": "succeeded",
+      "lock_timeout_retries": 0,
+      "parts": 10000,
+      "repetition": 1,
+      "seconds": 46.30004691699287,
+      "snapshot_held_s": null,
+      "workers": 4
+    },
+    {
+      "attempt_ms": {
+        "max": 48.979,
+        "min": 3.194,
+        "p50": 5.307
+      },
+      "completions": 10000,
+      "completions_per_s": 190.1131973901032,
+      "finished": true,
+      "job": "staged+snapshot",
+      "job_status": "succeeded",
+      "lock_timeout_retries": 0,
+      "parts": 10000,
+      "repetition": 1,
+      "seconds": 58.1175874590117,
+      "snapshot_held_s": 53.153401000003214,
+      "workers": 4
+    },
+    {
+      "attempt_ms": {
+        "max": 9.805,
+        "min": 3.328,
+        "p50": 4.724
+      },
+      "completions": 100,
+      "completions_per_s": 285.2318364366557,
+      "finished": true,
+      "job": "plain",
+      "job_status": "succeeded",
+      "lock_timeout_retries": 0,
+      "parts": 100,
+      "repetition": 2,
+      "seconds": 1.0507411250000587,
+      "snapshot_held_s": null,
+      "workers": 4
+    },
+    {
+      "attempt_ms": {
+        "max": 64.979,
+        "min": 3.227,
+        "p50": 5.193
+      },
+      "completions": 100,
+      "completions_per_s": 165.64299297011138,
+      "finished": true,
+      "job": "staged",
+      "job_status": "succeeded",
+      "lock_timeout_retries": 0,
+      "parts": 100,
+      "repetition": 2,
+      "seconds": 1.4626123750058468,
+      "snapshot_held_s": null,
+      "workers": 4
+    },
+    {
+      "attempt_ms": {
+        "max": 7.738,
+        "min": 3.234,
+        "p50": 4.422
+      },
+      "completions": 100,
+      "completions_per_s": 267.57427861974486,
+      "finished": true,
+      "job": "staged+snapshot",
+      "job_status": "succeeded",
+      "lock_timeout_retries": 0,
+      "parts": 100,
+      "repetition": 2,
+      "seconds": 1.2827362090029055,
+      "snapshot_held_s": 0.9543323340039933,
+      "workers": 4
+    },
+    {
+      "attempt_ms": {
+        "max": 29.513,
+        "min": 2.242,
+        "p50": 3.692
+      },
+      "completions": 1000,
+      "completions_per_s": 332.89069966634366,
+      "finished": true,
+      "job": "plain",
+      "job_status": "succeeded",
+      "lock_timeout_retries": 0,
+      "parts": 1000,
+      "repetition": 2,
+      "seconds": 3.507489750001696,
+      "snapshot_held_s": null,
+      "workers": 4
+    },
+    {
+      "attempt_ms": {
+        "max": 18.746,
+        "min": 2.765,
+        "p50": 4.32
+      },
+      "completions": 1000,
+      "completions_per_s": 259.4405217037563,
+      "finished": true,
+      "job": "staged",
+      "job_status": "succeeded",
+      "lock_timeout_retries": 0,
+      "parts": 1000,
+      "repetition": 2,
+      "seconds": 5.022356499990565,
+      "snapshot_held_s": null,
+      "workers": 4
+    },
+    {
+      "attempt_ms": {
+        "max": 15.925000000000002,
+        "min": 2.79,
+        "p50": 4.1739999999999995
+      },
+      "completions": 1000,
+      "completions_per_s": 274.1642924038945,
+      "finished": true,
+      "job": "staged+snapshot",
+      "job_status": "succeeded",
+      "lock_timeout_retries": 0,
+      "parts": 1000,
+      "repetition": 2,
+      "seconds": 4.8876547910040244,
+      "snapshot_held_s": 4.141939332999755,
+      "workers": 4
+    },
+    {
+      "attempt_ms": {
+        "max": 629.289,
+        "min": 2.399,
+        "p50": 4.764
+      },
+      "completions": 10000,
+      "completions_per_s": 183.98344958480914,
+      "finished": true,
+      "job": "plain",
+      "job_status": "succeeded",
+      "lock_timeout_retries": 0,
+      "parts": 10000,
+      "repetition": 2,
+      "seconds": 55.10801383299986,
+      "snapshot_held_s": null,
+      "workers": 4
+    },
+    {
+      "attempt_ms": {
+        "max": 56.524,
+        "min": 2.878,
+        "p50": 5.12
+      },
+      "completions": 10000,
+      "completions_per_s": 167.70171606818226,
+      "finished": true,
+      "job": "staged",
+      "job_status": "succeeded",
+      "lock_timeout_retries": 0,
+      "parts": 10000,
+      "repetition": 2,
+      "seconds": 66.17161275001126,
+      "snapshot_held_s": null,
+      "workers": 4
+    },
+    {
+      "attempt_ms": {
+        "max": 77.331,
+        "min": 2.7590000000000003,
+        "p50": 4.683
+      },
+      "completions": 10000,
+      "completions_per_s": 175.28561212925953,
+      "finished": true,
+      "job": "staged+snapshot",
+      "job_status": "succeeded",
+      "lock_timeout_retries": 0,
+      "parts": 10000,
+      "repetition": 2,
+      "seconds": 62.12266858300427,
+      "snapshot_held_s": 57.43604095799674,
+      "workers": 4
+    },
+    {
+      "attempt_ms": {
+        "max": 6.6129999999999995,
+        "min": 2.2889999999999997,
+        "p50": 3.236
+      },
+      "completions": 100,
+      "completions_per_s": 334.022533160087,
+      "finished": true,
+      "job": "plain",
+      "job_status": "succeeded",
+      "lock_timeout_retries": 0,
+      "parts": 100,
+      "repetition": 3,
+      "seconds": 0.8705582919938024,
+      "snapshot_held_s": null,
+      "workers": 4
+    },
+    {
+      "attempt_ms": {
+        "max": 7.204000000000001,
+        "min": 2.713,
+        "p50": 3.811
+      },
+      "completions": 100,
+      "completions_per_s": 321.46071750032144,
+      "finished": true,
+      "job": "staged",
+      "job_status": "succeeded",
+      "lock_timeout_retries": 0,
+      "parts": 100,
+      "repetition": 3,
+      "seconds": 0.8722298750071786,
+      "snapshot_held_s": null,
+      "workers": 4
+    },
+    {
+      "attempt_ms": {
+        "max": 10.735,
+        "min": 2.899,
+        "p50": 4.208
+      },
+      "completions": 100,
+      "completions_per_s": 290.91670763743633,
+      "finished": true,
+      "job": "staged+snapshot",
+      "job_status": "succeeded",
+      "lock_timeout_retries": 0,
+      "parts": 100,
+      "repetition": 3,
+      "seconds": 0.875469291000627,
+      "snapshot_held_s": 0.7565746249892982,
+      "workers": 4
+    },
+    {
+      "attempt_ms": {
+        "max": 16.287,
+        "min": 2.353,
+        "p50": 3.6510000000000002
+      },
+      "completions": 1000,
+      "completions_per_s": 337.7382278807636,
+      "finished": true,
+      "job": "plain",
+      "job_status": "succeeded",
+      "lock_timeout_retries": 0,
+      "parts": 1000,
+      "repetition": 3,
+      "seconds": 3.5867117080051685,
+      "snapshot_held_s": null,
+      "workers": 4
+    },
+    {
+      "attempt_ms": {
+        "max": 22.669999999999998,
+        "min": 2.7039999999999997,
+        "p50": 4.09
+      },
+      "completions": 1000,
+      "completions_per_s": 274.00833642962755,
+      "finished": true,
+      "job": "staged",
+      "job_status": "succeeded",
+      "lock_timeout_retries": 0,
+      "parts": 1000,
+      "repetition": 3,
+      "seconds": 4.733630583999911,
+      "snapshot_held_s": null,
+      "workers": 4
+    },
+    {
+      "attempt_ms": {
+        "max": 17.363,
+        "min": 2.7079999999999997,
+        "p50": 4.133
+      },
+      "completions": 1000,
+      "completions_per_s": 276.8855908738509,
+      "finished": true,
+      "job": "staged+snapshot",
+      "job_status": "succeeded",
+      "lock_timeout_retries": 0,
+      "parts": 1000,
+      "repetition": 3,
+      "seconds": 4.599102084001061,
+      "snapshot_held_s": 4.070567834001849,
+      "workers": 4
+    },
+    {
+      "attempt_ms": {
+        "max": 57.084,
+        "min": 2.241,
+        "p50": 3.754
+      },
+      "completions": 10000,
+      "completions_per_s": 257.5235438968581,
+      "finished": true,
+      "job": "plain",
+      "job_status": "succeeded",
+      "lock_timeout_retries": 0,
+      "parts": 10000,
+      "repetition": 3,
+      "seconds": 39.46823912499531,
+      "snapshot_held_s": null,
+      "workers": 4
+    },
+    {
+      "attempt_ms": {
+        "max": 82.342,
+        "min": 2.9659999999999997,
+        "p50": 4.672
+      },
+      "completions": 10000,
+      "completions_per_s": 185.7198278592631,
+      "finished": true,
+      "job": "staged",
+      "job_status": "succeeded",
+      "lock_timeout_retries": 0,
+      "parts": 10000,
+      "repetition": 3,
+      "seconds": 59.59588295899448,
+      "snapshot_held_s": null,
+      "workers": 4
+    },
+    {
+      "attempt_ms": {
+        "max": 57.565,
+        "min": 2.857,
+        "p50": 4.8260000000000005
+      },
+      "completions": 10000,
+      "completions_per_s": 173.44346114335733,
+      "finished": true,
+      "job": "staged+snapshot",
+      "job_status": "succeeded",
+      "lock_timeout_retries": 0,
+      "parts": 10000,
+      "repetition": 3,
+      "seconds": 63.046055625003646,
+      "snapshot_held_s": 58.32236879199627,
+      "workers": 4
+    }
+  ]
+}

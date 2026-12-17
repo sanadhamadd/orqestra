@@ -256,6 +256,13 @@
   `max_attempts` workers, before recovery fails the task and the stages above are cancelled.
 - A staged task's success is measured before it is written, in one more bounded read; one
   over `max_result_bytes` fails for good as `ResultTooLarge`, and its handler's work is lost.
+- The staged-job figures (DEC-084, `performance.md`) are measurements on one machine, not
+  defaults or guarantees. There, with four workers and a 1 s `db_operation_timeout`: a release of
+  a 1,000-task stage took at most 56 ms and a cascade over 2,001 tasks at most 90 ms; 10 MiB of
+  combine inputs loaded in at most 145 ms; a 10,000-part stage ran at about 72 % of a plain job's
+  completions per second, with no `lock_timeout` retry. Nothing above four workers on one stage,
+  above 10 MiB of inputs, or with a snapshot held for hours was measured. A deployment that goes
+  past those should measure its own bounds.
 - A job whose started tasks were all requeued reads as `queued`; one failed task makes a
   whole job `failed` (the per-state counts give the detail).
 - Idempotency keys are global (not scoped per job kind or client) and never expire.

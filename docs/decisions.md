@@ -90,6 +90,17 @@ per-job-kind policy (DEC-034, DEC-040, DEC-053). No inbound API or framework is 
 | [DEC-076](#dec-076--the-kill-drill-never-keeps-a-worker-stopped-past-half-its-operation-bound) | The kill drill never keeps a worker stopped past half its operation bound | Accepted, 2026-11-23 |
 | [DEC-077](#dec-077--a-staged-job-is-planned-as-a-tree-of-combine-stages-over-the-parts-that-partition-makes) | A staged job is planned as a tree of combine stages over the parts that partition makes | Proposed |
 | [DEC-078](#dec-078--a-blocked-task-state-a-stage-on-every-staged-task-and-a-database-guard-that-only-the-stage-barrier-can-pass) | A blocked task state, a stage on every staged task, and a database guard that only the stage barrier can pass | Proposed |
+| [DEC-079](#dec-079--a-staged-job-is-checked-whole-when-its-submission-is-built-and-stored-in-one-transaction) | A staged job is checked whole when its submission is built, and stored in one transaction | Proposed |
+| [DEC-080](#dec-080--the-stage-barrier-runs-in-every-terminal-write-of-a-staged-task-under-one-lock-order) | The stage barrier runs in every terminal write of a staged task, under one lock order | Proposed |
+| [DEC-081](#dec-081--a-completion-waiting-for-a-stages-counter-past-lock_timeout-is-retried-whole) | A completion waiting for a stage's counter past `lock_timeout` is retried whole | Proposed |
+| [DEC-082](#dec-082--the-engine-itself-requests-a-cascades-cancellations) | The engine itself requests a cascade's cancellations | Proposed |
+| [DEC-083](#dec-083--a-staged-kind-runs-one-handler-per-stage-a-combine-tasks-inputs-are-read-before-it-starts-and-a-staged-outcome-is-fixed-before-its-first-write) | A staged kind runs one handler per stage; a combine task's inputs are read before it starts, and a staged outcome is fixed before its first write | Proposed |
+| [DEC-084](#dec-084--the-staged-job-measurements-keep-max_stage_width-at-1000-add-no-index-for-blocked-tasks-and-need-no-chunked-outputs) | The staged-job measurements keep `MAX_STAGE_WIDTH` at 1,000, add no index for blocked tasks, and need no chunked outputs | Proposed |
+| [DEC-085](#dec-085--routing-policy-caps-and-reporting-a-job-may-carry-a-stored-policy-of-per-route-caps-stored-with-the-job-in-its-own-transaction-and-no-routing-decision-changes) | Routing policy, caps and reporting: a job may carry a stored policy of per-route caps, stored with the job in its own transaction, and no routing decision changes | Proposed |
+| [DEC-086](#dec-086--routing-policy-caps-and-reporting-the-policy-fleet-and-price-documents-a-canonical-text-with-its-hash-as-a-label-and-one-exact-slowest-first-timing-rule) | Routing policy, caps and reporting: the policy, fleet and price documents, a canonical text with its hash as a label, and one exact slowest-first timing rule | Proposed |
+| [DEC-087](#dec-087--routing-policy-caps-and-reporting-one-append-only-policy-row-per-job-in-migration-0008-its-label-checked-on-read) | Routing policy, caps and reporting: one append-only policy row per job in migration 0008, its label checked on read | Proposed |
+| [DEC-088](#dec-088--routing-policy-caps-and-reporting-per-route-call-caps-bind-inside-the-attempt-cap-with-no-failover) | Routing policy, caps and reporting: per-route call caps bind inside the attempt cap, with no failover | Proposed |
+| [DEC-089](#dec-089--routing-policy-caps-and-reporting-usage-and-the-call-budget-by-route-read-in-the-usage-reports-one-snapshot) | Routing policy, caps and reporting: usage and the call budget by route, read in the usage report's one snapshot | Proposed |
 | [DEC-091](#dec-091--fleet-health-is-a-read-only-command-with-text-metrics-and-no-service) | Fleet health is a read-only command with text metrics and no service | Proposed |
 
 ## Repository foundation
@@ -1442,7 +1453,7 @@ recorded on PR #17.
 ## Provider call recording
 
 ### DEC-057 — Every invoice provider call is numbered under a required per-attempt cap and recorded before and after it is made
-- **Status:** Accepted (maintainer, 2026-11-07; was Proposed) · the design was agreed in a design review. It amends DEC-055's handler signature and its "no cap" trade-off.
+- **Status:** Accepted (maintainer, 2026-11-07; was Proposed) · the design was agreed in a design review. It amends DEC-055's handler signature and its "no cap" trade-off. · *Amended by DEC-085 and DEC-088 (Proposed):* a stored routing policy's per-route caps bind inside the per-attempt cap, with no failover.
 - **WHAT:**
   - **Records.** `orqestra.calls.recording` is pure: it imports only `dataclasses`, `enum`, `typing`, `uuid` and `orqestra.calls.provider`. A `ProviderCallIntent` holds `attempt_id`, `call_seq` (0 to `MAX_CALL_SEQ = 2**31 - 1`), the absolute `item_index` (0 to `MAX_CALL_SEQ`), `route_id`, `capability`, `field_kind` and `estimated_cost_units` (0 to `MAX_COST_UNITS = 2**63 - 1`). These are the usage ledger's `INTEGER` and `BIGINT` ranges (`orqestra.persistence.provider_usage`). `route_id` and `capability` are only checked to be strings. On the verification path, `route_id` comes from a checked `RouteOption`, which uses the ledger's identifier pattern, and `capability` is the constant `interpret_amount`, so the ledger accepts every intent made there once a durable recorder adds the provider. An intent built directly can carry a `route_id` the ledger refuses; a durable recorder then raises in `record_intent`, before the call. A `ProviderCallResult` holds `attempt_id`, `call_seq`, `outcome` (`answered` or `failed`, the ledger's values), `failure_code` (set exactly when failed) and the provider's own `usage`. Its numbering and outcome fit the ledger, but `usage` is bounded only by `ProviderUsage` (up to 64 characters, any number of decimal places), which is looser than the ledger's amount range (below `1E+20`, at most 18 decimal places). Both are frozen and keyword-only, and both refuse a wrong type or value without quoting it. Neither carries a raw string, a request id, the reply's value, a prompt or `reported_cost_units`.
   - **What a durable recorder adds.** A record does not name the provider, job, task or prompt version; the ledger's intent requires the provider. A durable recorder adds those from its own wiring, so `orqestra.calls` never depends on the worker.
@@ -1500,7 +1511,7 @@ recorded on PR #17.
 ## Provider usage sink
 
 ### DEC-059 — The worker writes each provider call's intent before the call and its result after it, through its supervisor, and closes those kinds at T3
-- **Status:** Accepted (maintainer, 2026-11-06; was Proposed) · its architecture was agreed in a design review. Later corrections made while verifying the implementation (wording, the exit code of a refused usage record, and test evidence) change no architecture and do not supersede that design. It is the durable recorder DEC-057 and DEC-058 left open. No migration.
+- **Status:** Accepted (maintainer, 2026-11-06; was Proposed) · its architecture was agreed in a design review. Later corrections made while verifying the implementation (wording, the exit code of a refused usage record, and test evidence) change no architecture and do not supersede that design. It is the durable recorder DEC-057 and DEC-058 left open. No migration. · *Amended by DEC-085 and DEC-088 (Proposed):* `prompt_version` may be a map from route id to version.
 - **WHAT:**
   - **Sink.** `orqestra.worker.usage.UsageSink(kinds, provider_for_route, model_for_route=None, prompt_version=None)` is checked at construction against the ledger's identifier and text rules and does no I/O. `sink.recorder` is a `ProviderCallRecorder` for handler factories; `Worker(usage=sink)` binds the sink to one worker, and every sink kind must be a registered kind.
   - **The T3 contract.** Every handler registered for a sink kind must record every provider call through `sink.recorder`. Otherwise both the worker's closure and recovery's would claim `complete` for fewer calls than were made (DEC-058's over-claim). This change documents the contract and enforces nothing; checking it at registration is a required future step. Every worker of a fleet must use the same kind-to-tier map.
@@ -1674,7 +1685,7 @@ recorded on PR #17.
 ## Provider call budget
 
 ### DEC-065 — A job's provider calls are checked against a provable bound, cap × Σ `max_attempts`, assumed by the operator and read in one snapshot with the usage report
-- **Status:** Accepted (maintainer, 2026-11-07; was Proposed) · it adds a read-only check over the usage report of DEC-061, within DEC-062: no price, no currency and no enforcement. No migration and no new dependency.
+- **Status:** Accepted (maintainer, 2026-11-07; was Proposed) · it adds a read-only check over the usage report of DEC-061, within DEC-062: no price, no currency and no enforcement. No migration and no new dependency. · *Amended by DEC-085 and DEC-089 (Proposed):* a job with a stored routing policy is checked against its stored bounds, with `cap_source = "job"` and `over_bound` per route; other jobs keep `cap_source = "operator"`.
 - **WHAT:**
   - **Bound.** `call_bound(max_attempts_total, cap)` in `orqestra.aggregation.budget` returns `cap × max_attempts_total`, the most provider calls a job's attempts can make. Every attempt is held to `cap` calls (DEC-057), and a task starts at most `max_attempts` attempts (DEC-019; `tasks_attempt_count_range`). The bound can be computed before submission, from the task file. `cap` follows the per-attempt cap's own rule (`check_call_cap`: an integer, not a boolean, from 0 to `MAX_CALL_SEQ`), and `max_attempts_total` must be a non-negative integer.
   - **Check.** `check_call_budget(report, max_attempts_total=…, cap=…)` returns a `CallBudgetCheck`: `cap`, `max_attempts_total`, `bound`, the report's `calls` and `finality`, a verdict, `unknown_reason` and `cap_source = "operator"`.
@@ -2269,6 +2280,169 @@ entries; until then a staged plan cannot be submitted.
   - `tests/unit/test_worker_shutdown.py`: a staged success completed while draining is measured, written, and the worker stops (B-C2).
   - `tests/integration/test_worker_runtime.py`, on PostgreSQL: a three-stage job run to its top with each combine's inputs in payload order; an oversized part failing as `ResultTooLarge` and cancelling the stages above; the refusing handler in both directions, the worker going on; a missing input and inputs over the bound ending the worker (exit 7), with recovery revoking the attempt against `max_attempts`; through `pg_proxy`, a stalled load ended by the operation guard and a cut load held until recovery requeues it.
   - `tests/integration/test_worker_process.py`: two worker processes running a three-stage job to its top.
+
+### DEC-084 — The staged-job measurements keep `MAX_STAGE_WIDTH` at 1,000, add no index for blocked tasks, and need no chunked outputs
+- **Status:** Proposed · settles the provisional `MAX_STAGE_WIDTH` of DEC-077 · builds on DEC-080, DEC-081 and DEC-083
+- **WHAT:**
+  - **`MAX_STAGE_WIDTH` stays 1,000, now confirmed rather than provisional.** No lower value is proposed. The code keeps the constant, so the docstring's "provisional" is dropped together with this note when the decision is accepted.
+  - **No partial index on `(job_id, stage) WHERE state = 'blocked'` (N8).** A release keeps finding blocked tasks through `tasks_job_task_key_unique`.
+  - **No chunked outputs.** Results stay in `tasks.result`, and a combine task's inputs are read in one statement (DEC-083). The conditional `task_outputs` table of the plan is not built.
+  - **Size bounds are measurements, not defaults.** The figures below are on one machine. `limitations.md` gives them as such, and Orqestra still sets no default for `max_result_bytes`, `max_combine_input_bytes`, `fan_in` or the worker's bounds (DEC-034).
+- **WHY:** measured on `5742f76`, on an Apple M3 with 8 GB, PostgreSQL 16.15 in Docker with default settings, the 1-minute load between 4.1 and 7.0, four workers, `db_operation_timeout` 1 s and `lock_timeout` 0.5 s (`docs/performance.md`, Staged jobs; `benchmarks/results/staged/20261216T150620Z-5742f76-staged-figures.json`):
+  - **R16.** Releasing a stage of 1,000 tasks took 52.7 ms (median of 5, max 56.3). Cascading over the 2,001 tasks above a failed part took 75.6 ms (max 89.6). That is about 11 times inside the 1 s operation bound, on a loaded machine. So the width does not need to be lower. A higher one isn't proposed either: the bound is what makes these transactions safe, and nothing here asks for wider stages.
+  - **R12.** At 10,000 parts, stage 0 ran at 185.7 completions/s, against 257.5 for a plain job of the same tasks (72 %). No completion was retried after `lock_timeout` at any width. The counter row costs throughput, but at four workers it never made a completion wait 0.5 s.
+  - **N2.** A REPEATABLE READ snapshot held across a 10,000-part stage (up to 58 s) left throughput inside the runs' spread (175.3 against 185.7) and caused no retry.
+  - **N8.** Finding 1,000 blocked tasks in a job of 11,111 took 2.44 ms through the existing index: a small part of the release it serves.
+  - **Inputs.** Loading 10 inputs of 10 MiB in all took 128.9 ms (max 144.7). The load grows with the bytes, and at this size it is far inside the operation bound, so nothing calls for reading inputs in chunks.
+  - **N4.** The `overhead` ladder, run in the same session just before migration 0007 (`46f5bc7`) and on `5742f76`, moved between −8 % and +12 % by worker count, each median inside the other's range. On a shared machine, the guard's `WHEN` clause costs plain jobs less than the runs can resolve.
+  - **R7.** Drill d5 killed a worker during a part and one during a combine step. The answer was byte-identical to an uninterrupted run's, and every stage's counters equalled its task count (`benchmarks/results/drills/20261216T150751Z-5742f76-...`).
+- **RUNNER-UP:** Lower `MAX_STAGE_WIDTH` to 500, halving the largest release. **WHY NOT:** the release at 1,000 already fits its bound with a wide margin, and a lower width forces deeper plans (more combine stages, so more barrier transactions) for the same job.
+- **TRADE-OFFS:**
+  - **One machine, one session.** The figures don't cover a slower disk, a remote server, more workers on one stage, or a snapshot held for hours. More workers on one stage are the likeliest to show `lock_timeout` retries (R12), and none were measured above four.
+  - **Not measured:** inputs above 10 MiB, which `max_combine_input_bytes` allows. A job that sets a larger bound runs outside these figures; a read slower than `db_operation_timeout` stalls the job at that stage (DEC-083).
+  - **Not separated:** the staged and plain throughput figures use different handlers (a part and `echo`), and a staged success pays one more read (DEC-083), so the 28 % gap is not the counter's alone.
+- **PROOF:** `python -m benchmarks.run staged-figures` and `python -m benchmarks.drills d5`, their files under `benchmarks/results/`, and the tables `python -m benchmarks.report` renders from them. The integration lane runs d5 at 240 items (`test_d5_kills_a_part_and_a_combine_step_and_the_answer_is_unchanged`).
+
+## Routing policy, caps and reporting
+
+These entries record P2's decisions: routing policy, caps and reporting, approved by the owner as caps and reporting only (FINAL-AUDIT-P2 G1). No routing decision changes: `choose_route` still makes the one choice of DEC-055, and nothing escalates or fails over. DEC-086 to DEC-089 are the decisions P2-1 to P2-4 made in their pull requests, committed here as P2-5 was asked to.
+
+### DEC-085 — Routing policy, caps and reporting: a job may carry a stored policy of per-route caps, stored with the job in its own transaction, and no routing decision changes
+- **Status:** Proposed · it amends DEC-057 (per-route caps inside the attempt cap), DEC-059 (a prompt version per route) and DEC-065 (`cap_source = "job"`). It builds on DEC-025 (idempotent submission) and DEC-055 (routing), and it adds no migration: 0008 is DEC-087's.
+- **WHAT:**
+  - **The scope.** A job may be submitted with a routing policy (DEC-086). It caps each route's calls inside the attempt cap (DEC-088), and the job's usage and call budget are reported by route (DEC-089). `choose_route` still picks the cheapest eligible route, and a route that is used up never sends an invoice to another one.
+  - **Stored with its job.** `JobSubmission.routing_policy` is an optional, already checked `RoutingPolicy`. `submit_job` writes it with `insert_routing_policy` on the job's own cursor, after the job's tasks (and a staged job's rows), in one transaction. So a job never exists without the policy it was submitted with, and a failure after the policy's insert leaves neither.
+  - **A job without a policy is stored exactly as before.** `submit_job` sends the same statements it sent before 0008, and none names `job_routing_policies` (AUDIT-P1b R3, the P1-3 lesson). `--max-provider-calls-per-attempt` and `cap_source = "operator"` stay for such jobs.
+  - **Replay (DEC-025).** Once today's content comparison finds the content equal, `same_stored_policy` compares the policies by `jsonb` equality on the same cursor. A different policy, or a policy on one side only, is `IdempotencyConflictError`, and nothing is stored. The SHA-256 is a label and never the comparison (FINAL-AUDIT-P2 H2). The comparison runs only when the key is already taken. A replay with a policy needs the 0008 schema. A replay without one first asks whether `job_routing_policies` exists (`to_regclass`): a schema from before 0008 can hold no stored policy, so a plain replay still works there, as the old-schema migration tests require (`test_a_plain_job_replays_and_conflicts_on_a_0006_schema`).
+  - **Independent of stages.** A staged job (DEC-079) may carry a policy. Its plan, bounds and stage rows are stored as they would be without one.
+  - *Amends DEC-057:* a policy's route caps bind inside the per-attempt cap (DEC-088).
+  - *Amends DEC-059:* the sink may record a prompt version per route.
+  - *Amends DEC-065:* a job with a stored policy is checked against the stored bounds, with `cap_source = "job"`. A job without one is checked as before, with `cap_source = "operator"`.
+- **WHY:**
+  - R0 measured the cheap reader as exact on the 100-document sample, and routing by kind cost four times as much for no gain. So a batch that changed routing would add risk for nothing measured. Caps and reports per route are what an operator can use today (G1).
+  - A cap that lives only in each worker's wiring proves nothing about a job (DEC-065's trade-off). A cap stored with the job is what every worker at this version enforces, and what the budget check reads.
+  - Writing the policy in the job's transaction is the same rule as the job and its tasks (DEC-025): there is no state in which a job has run without its policy.
+- **RUNNER-UP:** the escalation design of PLAN-P2's first draft: a stronger model for a hard invoice, and failover when a route is used up.
+- **WHY NOT:** the owner ruled it out on 15 Dec (G1, option 1). It changes routing decisions that DEC-055 fixes, it needs paid calls to justify, and failover would make every route's bound the attempt cap (DEC-088).
+- **TRADE-OFFS:**
+  - An older worker that ignores the policy can run a policy job with its own cap. Only the ledger shows it (`over_bound`, DEC-089), so migration 0008 needs the stop-migrate-start order.
+  - A replay without a policy sends one more statement than before (the `to_regclass` check, then the comparison where the table exists). Only a first submission's statements are unchanged.
+- **VERIFICATION:**
+  - `tests/integration/test_routing_policies_pg.py`:
+    - a submission stores its policy;
+    - a job without one stores no row;
+    - the same policy replays;
+    - another policy, a stored-only policy and a sent-only policy each conflict with nothing stored;
+    - a fault injected after the policy insert leaves no job, task or policy;
+    - a staged job with a policy has the same stage rows, bounds and tasks as one without.
+  - `tests/integration/test_job_submission.py` captures the statements `submit_job` sends. A plain job and a staged job send exactly their statements from before 0008, each checked against its SHA-256 at `6cca7a4`. A replay adds only the table check and the policy comparison, and a replay with a policy only the comparison.
+  - `tests/unit/test_jobs.py` covers the field and its refusals, which never quote a value.
+  - The old-schema migration tests run unchanged.
+
+### DEC-086 — Routing policy, caps and reporting: the policy, fleet and price documents, a canonical text with its hash as a label, and one exact slowest-first timing rule
+- **Status:** Proposed · recorded by P2-1 (#135); committed here by P2-5. Pure code in `orqestra.calls.route_policy`, with no I/O.
+- **WHAT:**
+  - **The policy document, version 1.** `parse_policy` reads `{"version", "routes", "max_calls_per_attempt", "retries_per_call"}`. Each route has a `route_id` and a `timeout_s`, and may have its own `max_calls_per_attempt` and a `prompt_version`.
+    - The parse is strict: unknown keys are refused (so `escalate_on` is), and so are duplicate keys, NaN and Infinity. Fractions are read as `Decimal`.
+    - Each refusal is a closed `PolicyErrorCode` at a schema location, and it quotes no value.
+    - A route's cap is 1 to `MAX_CALL_SEQ` and at most the attempt cap. The attempt cap may be 0, for parity with `check_call_cap`.
+  - **The canonical text and the label.** `canonical_policy_text` is the one text of a policy, and `policy_sha256` hashes it. The hash labels a stored policy and is never compared for identity (H2, DEC-085).
+  - **Sizing and bounds:**
+    - `worst_case_calls` is items × calls per item × (1 + retries);
+    - `cap_shortfalls` lists the routes whose cap is below that;
+    - `route_bound`, `route_bounds` and `job_bound` give the most calls a job's attempts can make, per route and in all. A route outside the policy has the bound 0, so DEC-089 flags an older worker's calls on it.
+  - **The fleet file (G4).** `parse_fleet` reads the operator's routes (provider, model and `timeout_ms`, in the document's key order) and the worker's timing settings. `fleet_problems` returns the closed reasons `route_missing`, `cap_below_worst_case` (with the value needed) and `route_timeout_above_policy`.
+  - **The timing rule.** `worst_case_call_time(policy, route_timeouts, handoff_bound)` spends the attempt's calls on the slowest routes first, each up to its cap. It returns whole microseconds. It is the one rule for both the worker's claim-time check (DEC-088) and the submission check (P2-6), as ruled on 15 Dec, and `policy_fits_worker` takes `kind` keyword-only.
+  - **The price file and the estimate (G5).** `parse_prices` reads decimal-text per-call ceilings in USD. `estimate` computes Σ `bound_r × ceiling_r` in a decimal context sized from its figures, with `Inexact` trapped, so a figure is exact or raises. It is labelled `"estimate, not a charge"` and never stored (DEC-062).
+- **WHY:**
+  - A strict, closed document can be stored and compared once and read back the same, and refusing unknown keys keeps escalation out of version 1.
+  - One canonical text gives one stored form. Comparing it with `jsonb` equality instead of the hash keeps identity in the database's own terms.
+  - Slowest first is the exact worst case: no order of the attempt's calls takes longer. For one route it equals today's rule, so a one-route policy times out exactly as today.
+- **RUNNER-UP:** time a policy as the sum of every route's cap × its timeout.
+- **WHY NOT:** the attempt cap binds all routes together, so the sum overstates the worst case whenever the route caps add up to more than the attempt cap. It would refuse workers that fit.
+- **TRADE-OFFS:**
+  - The estimate overcounts when the route caps add up to more than the attempt cap (PLAN-P2's 60 and 10 under 60 is charged as 70 calls). An exact, dearest-first form is a recorded follow-up, and until then `--max-estimated-spend` may refuse a job that would fit.
+  - The per-route bounds overcount routes without a cap of their own (H3).
+  - Version 1's canonical form is frozen for stored policies (DEC-087).
+- **VERIFICATION:** `tests/unit/test_calls_route_policy.py`:
+  - each refusal code at its location, with no value quoted;
+  - the canonical text and hash;
+  - sizing, shortfalls and bounds;
+  - the fleet's problem codes;
+  - the timing rule, three ways: equal to today's for one route, equal to a brute-force maximum, and never above the plain sum;
+  - the estimate, against an integer oracle and a property test (forcing a 28-digit context fails both).
+
+  `tests/unit/test_provider_boundaries.py` pins the module's imports to the standard library, `orqestra.calls.recording` and `orqestra.domain`.
+
+### DEC-087 — Routing policy, caps and reporting: one append-only policy row per job in migration 0008, its label checked on read
+- **Status:** Proposed · recorded by P2-2 (#138); its plan's §5 and the plan review settled A1 to A5 (the label checked on read, the stored text, the locks, the application role, and 0007's missing grants); committed here by P2-5. Migration 0008.
+- **WHAT:**
+  - **The table.** `job_routing_policies(job_id, policy jsonb, policy_sha256, recorded_at)`:
+    - one row per job, keyed on `job_id`, with the foreign key `job_routing_policies_job_fk` to `jobs`;
+    - `policy` must be a JSON object, and `policy_sha256` 64 lowercase hex digits.
+  - **Append-only.** The triggers `job_routing_policies_immutable` and `job_routing_policies_immutable_truncate` reuse 0005's `provider_usage_refuse_change()` to refuse UPDATE, DELETE and TRUNCATE. A job with a policy can't be deleted.
+  - **The lock.** The migration takes `SHARE ROW EXCLUSIVE` on `jobs` first, with `NOWAIT`, as 0002 to 0005 do. So it fails at once rather than queueing behind a worker. It takes no lock on `tasks` and adds no trigger that reads it (DEC-036).
+  - **The writes and reads** (`persistence/routing_policies.py`):
+    - `insert_routing_policy` writes the canonical text as `%s::jsonb` on the caller's cursor and opens no transaction, so `submit_job` can write in the job's own transaction (DEC-085);
+    - `same_stored_policy` compares by `jsonb` equality;
+    - `read_routing_policy` reads and parses a job's policy in one statement. It recomputes the hash and refuses a row whose label doesn't match, naming only the job. It is a reviewed read: it returns no instant, so none feeds lease, deadline or retry arithmetic (DEC-067).
+  - **The canonical form is frozen** for stored policies. Changing it needs a new policy version.
+  - **The application role.** `docs/database-roles.md` grants `SELECT, INSERT` on `job_routing_policies` (no UPDATE). It also adds 0007's missing grants: `SELECT, INSERT` on `staged_jobs`, and `SELECT, INSERT, UPDATE` on `job_stages`, for the barrier.
+- **WHY:**
+  - A policy that could change after submission would make the job's bounds and its ledger describe different rules.
+  - The foreign key and NOWAIT follow the rollout rules every migration since 0002 has kept.
+  - Checking the label on read catches a row written outside `insert_routing_policy`.
+- **RUNNER-UP:** a `policy jsonb` column on `jobs`.
+- **WHY NOT:** an `ALTER TABLE` of `jobs` takes a stronger lock on the busiest table, and the column would have to be immutable after insert, which the table's own trigger gives for free. A plain job would also send a statement naming the column (the P1-3 lesson).
+- **TRADE-OFF:** stored text can't be compared byte for byte, because `jsonb` re-renders it. Tests compare the parsed read, `policy = canonical::jsonb`, and the recomputed hash instead.
+- **VERIFICATION:**
+  - `tests/integration/test_routing_policies_pg.py`:
+    - the round trip and the label refused on read;
+    - `jsonb` equality;
+    - a second policy, and a policy without its job, refused;
+    - UPDATE, DELETE and TRUNCATE refused;
+    - the column checks;
+    - the insert joining the caller's transaction.
+  - `tests/integration/test_migration_0008.py`: a populated 0007 schema upgraded with every row kept; the migration failing at once, and rolling back, while a session writes `jobs`; a session that doesn't write `jobs` not stopping it; and no trigger on the new table reading `tasks`.
+  - `tests/integration/test_database_roles_pg.py`: `test_the_documented_roles_run_orqestra_and_refuse_everything_else` runs the documented SQL, including the grants on `job_routing_policies`, `staged_jobs` and `job_stages` (A4 and A5 of the plan review).
+
+### DEC-088 — Routing policy, caps and reporting: per-route call caps bind inside the attempt cap, with no failover
+- **Status:** Proposed · recorded by P2-3 (#139); committed here by P2-5 · amends DEC-057 through DEC-085.
+- **WHAT:**
+  - **Two caps.** `ProviderCalls` takes optional `route_caps` beside the attempt `cap`, and refuses a call once either the route's cap or the attempt's cap is used up. Without `route_caps`, every route shares the attempt cap, exactly as before.
+  - **No failover.** An invoice whose chosen route has too few calls left goes to `needs_review` (`provider_call_cap_reached`). Another route is never tried.
+  - **A prompt version per route.** `UsageSink`'s `prompt_version` may be one version, or a map from route id to version (amends DEC-059).
+  - **The claim-time fit.** `policy_fits_worker` takes the task's kind, keyword-only, so a worker refuses only policies on kinds its sink covers. It times a policy with DEC-086's slowest-first `worst_case_call_time`, using the worker's own call timeouts. `check_route_budget` generalises `check_provider_call_budget` to a policy: the policy's worst-case call time, with two handoffs per call, must fit in `execution_timeout - fence_margin`.
+- **WHY:**
+  - DEC-055 keeps routing to `choose_route`'s single cheapest choice, and the batch excludes failover (DEC-085).
+  - A cap that fell back to another route would make one route's bound depend on the others' use, which breaks DEC-089's per-route bounds.
+  - One timing rule means the claim-time check and the submission check can't disagree.
+- **RUNNER-UP:** when a route is used up, fail over to the next eligible route.
+- **WHY NOT:**
+  - It changes routing decisions, which is the escalation design this batch leaves out.
+  - Every route's bound would become the attempt cap, so per-route caps would bound nothing.
+- **TRADE-OFF:** an invoice that a second route could have read goes to review instead. That is the same outcome as today's single cap when it runs out.
+- **VERIFICATION:**
+  - `tests/unit/test_invoice_verify.py`: `test_h4_an_exhausted_cheap_route_never_moves_the_invoice_to_another_route`, mutation-checked against a failover; each cap binding its own way.
+  - `tests/unit/test_invoice_handler.py`: a one-route policy gives today's results and records byte for byte.
+  - `tests/unit/test_worker_usage.py`: one route gives exactly today's budget.
+  - `tests/integration/test_worker_usage_pg.py`: the ledger rows per route never exceed the route's cap across a retry.
+
+### DEC-089 — Routing policy, caps and reporting: usage and the call budget by route, read in the usage report's one snapshot
+- **Status:** Proposed · recorded by P2-4 (#140), whose notes drafted it as "DEC-084" before P1-7 took that number; committed here by P2-5 · amends DEC-065 through DEC-085.
+- **WHAT:**
+  - **One snapshot.** `report_job_route_usage` returns a job's `JobUsageReport` and its `RouteUsageReport` (usage by route and model) from one snapshot. The figures by route must add up to the job's (`route_sum_mismatches`). A disagreement is refused as a defect, never returned.
+  - **Partial token sums.** Each route's token sums carry `answered_without_tokens`, the answered calls that recorded no token count. The sums are partial while it is above 0.
+  - **The budget by route.** A job with a stored policy is checked against the stored job bound and each route's bound (`check_policy_call_budget`, `check_route_budgets`, `cap_source = "job"`), with `over_bound` per route. A route the policy doesn't name has the bound 0. Any other job is checked against the operator's cap, as before (`cap_source = "operator"`).
+- **WHY:**
+  - One snapshot makes the per-route figures and the totals one state of the ledger, so their sum is a real check. Reading the stored policy in the same snapshot keeps the bounds and the counted rows consistent.
+  - An older worker that ignores a policy can only be caught from the ledger, so `over_bound` reads it per route (H1).
+- **RUNNER-UP:** add `by_route` as a field of `JobUsageReport`.
+- **WHY NOT:** `tests/unit/test_cli.py` pins the CLI usage document to every `JobUsageReport` field, so the field would force a CLI change, which is P2-6's. P2-6 can fold the `RouteUsageReport` in when it shows `by_route`.
+- **TRADE-OFF:** like DEC-065, the check is after the fact. It reports an overrun and prevents none.
+- **VERIFICATION:**
+  - `tests/unit/test_usage_report.py` and `tests/unit/test_call_budget.py`: the refusals and the exact sums (mutation-checked against a 28-digit context), and the verdicts per route.
+  - `tests/integration/test_job_usage_report_pg.py` and `tests/integration/test_call_budget_pg.py`: the per-route figures and bounds over a real ledger, and the weakened-isolation test, which expects the refusal.
 
 ## Fleet health
 

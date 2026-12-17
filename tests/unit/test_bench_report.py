@@ -413,7 +413,7 @@ def test_an_invalid_file_is_named_and_stops_the_report(tmp_path: Path) -> None:
 
 def test_no_results_say_so(tmp_path: Path) -> None:
     text = report.render(tmp_path / "missing")
-    assert text.count(report.NO_RESULTS) == 4
+    assert text.count(report.NO_RESULTS) == 5
     assert text.endswith("_None._\n")
 
 
@@ -878,6 +878,125 @@ def test_double_records_are_recognized_in_every_published_shape() -> None:
     assert not report.double_record(real_record(profile="invoice"))
     extract_on_nothing = cell_record(profile="extract")
     assert not report.double_record(extract_on_nothing)
+
+
+# --- staged-job tables (P1-7) -------------------------------------------------------------------
+
+
+def test_the_staged_throughput_table_puts_plain_beside_staged() -> None:
+    figures = [
+        report.StagedThroughput(1000, "staged", [90.0, 110.0, 100.0], [0, 2, 1], [4.0, 6.0, 5.0]),
+        report.StagedThroughput(100, "staged, snapshot held", [50.0], [None]),
+        report.StagedThroughput(1000, "plain", [120.0, None], [0, 0], [3.0, None]),
+        report.StagedThroughput(100, "plain", [80.0], [0], [2.5]),
+    ]
+    assert report.staged_throughput_table(figures) == [
+        "| Parts | Job | Completions/s | Lock-timeout retries | Attempt (ms) | Runs |",
+        "| --- | --- | --- | --- | --- | --- |",
+        "| 100 | plain | 80.0 [80.0, 80.0] | 0 [0, 0] | 2.5 [2.5, 2.5] | 1 |",
+        "| 100 | staged, snapshot held | 50.0 [50.0, 50.0] | — | — | 1 |",
+        "| 1,000 | plain | 120.0 [120.0, 120.0] (n=1) | 0 [0, 0] | 3.0 [3.0, 3.0] (n=1) | 2 |",
+        "| 1,000 | staged | 100.0 [90.0, 110.0] | 1 [0, 2] | 5.0 [4.0, 6.0] | 3 |",
+    ]
+
+
+def test_the_barrier_timing_table_is_in_milliseconds_by_width_and_job_size() -> None:
+    timings = [
+        report.BarrierTiming(1000, 9144, [0.25, 0.35], [1.5, None]),
+        report.BarrierTiming(1000, 4001, [0.019], [0.04]),
+        report.BarrierTiming(100, 401, [0.0123], [0.0456]),
+    ]
+    assert report.barrier_timing_table(timings) == [
+        "| Stage width | Job tasks | Release (ms) | Cascade (ms) | Runs |",
+        "| --- | --- | --- | --- | --- |",
+        "| 100 | 401 | 12.3 [12.3, 12.3] | 45.6 [45.6, 45.6] | 1 |",
+        "| 1,000 | 4,001 | 19.0 [19.0, 19.0] | 40.0 [40.0, 40.0] | 1 |",
+        "| 1,000 | 9,144 | 300.0 [250.0, 350.0] | 1500.0 [1500.0, 1500.0] (n=1) | 2 |",
+    ]
+
+
+def test_an_empty_staged_table_says_so() -> None:
+    assert report.staged_throughput_table([]) == [report.NO_RESULTS]
+    assert report.barrier_timing_table([]) == [report.NO_RESULTS]
+
+
+def staged_record(**changes: Any) -> dict[str, Any]:
+    environment = cell_record()["environment"]
+    record: dict[str, Any] = {
+        "format": 1,
+        "kind": "staged_figures",
+        "run_id": "abc",
+        "recorded_at": "20261216T120000Z",
+        "environment": environment,
+        "settings": {},
+        "throughput": [
+            {
+                "job": "staged+snapshot",
+                "parts": 100,
+                "repetition": 1,
+                "completions_per_s": 40.0,
+                "lock_timeout_retries": 0,
+                "attempt_ms": {"p50": 3.0, "min": 1.0, "max": 9.0},
+            }
+        ],
+        "barrier": [{"width": 100, "job_tasks": 399, "release_s": 0.01, "cascade_s": 0.02}],
+        "lookup": [
+            {
+                "parts": 1000,
+                "job_tasks": 1111,
+                "blocked": 100,
+                "seconds": [0.001, 0.002],
+                "plan_nodes": ["LockRows", "Index Scan (tasks_job_key)"],
+                "shared_buffers": 12,
+            }
+        ],
+        "inputs": [{"inputs": 10, "input_bytes": 10240, "seconds": [0.001]}],
+    }
+    record.update(changes)
+    return record
+
+
+def test_staged_figures_render_in_their_own_section(tmp_path: Path) -> None:
+    directory = tmp_path / "staged"
+    directory.mkdir()
+    (directory / "a.json").write_text(json.dumps(staged_record()), encoding="utf-8")
+    text = report.render(tmp_path)
+    section = text.split("## Staged jobs", 1)[1].split("## Failure drills", 1)[0]
+    assert (
+        "| 100 | staged, snapshot held | 40.0 [40.0, 40.0] | 0 [0, 0] | 3.0 [3.0, 3.0] | 1 |"
+        in section
+    )
+    assert "| 100 | 399 | 10.0 [10.0, 10.0] | 20.0 [20.0, 20.0] | 1 |" in section
+    assert "LockRows → Index Scan (tasks_job_key)" in section
+    assert "| 10 | 10,240 | 1.00 [1.00, 1.00] |" in section
+    assert "`staged/a.json`" in section
+
+
+def test_a_dirty_trees_staged_figures_stay_out_of_the_tables(tmp_path: Path) -> None:
+    record = staged_record()
+    record["environment"] = {**record["environment"], "git_dirty": True}
+    directory = tmp_path / "staged"
+    directory.mkdir()
+    (directory / "a.json").write_text(json.dumps(record), encoding="utf-8")
+    section = report.render(tmp_path).split("## Staged jobs", 1)[1].split("##", 1)[0]
+    assert report.NO_RESULTS in section
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"kind": "claim_cost"},
+        {"throughput": [], "barrier": [], "lookup": [], "inputs": []},
+        {"throughput": [{"job": "staged", "lock_timeout_retries": None}]},
+        {"throughput": [{"job": "other", "lock_timeout_retries": 0}]},
+    ],
+)
+def test_a_broken_staged_figures_file_is_refused(tmp_path: Path, changes: dict[str, Any]) -> None:
+    directory = tmp_path / "staged"
+    directory.mkdir()
+    (directory / "a.json").write_text(json.dumps(staged_record(**changes)), encoding="utf-8")
+    with pytest.raises(report.ReportError, match=r"staged/a\.json"):
+        report.render(tmp_path)
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

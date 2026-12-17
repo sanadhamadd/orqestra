@@ -20,7 +20,9 @@ from orqestra.calls.route_policy import (
     policy_sha256,
 )
 from orqestra.domain.jobs import JobSubmission, TaskSpec
-from orqestra.persistence.jobs import submit_job
+from orqestra.domain.stages import plan_staged_job
+from orqestra.persistence import jobs
+from orqestra.persistence.jobs import IdempotencyConflictError, list_tasks, submit_job
 from orqestra.persistence.routing_policies import (
     insert_routing_policy,
     read_routing_policy,
@@ -189,6 +191,125 @@ def test_the_insert_joins_the_callers_transaction(db: Conn) -> None:
         raise RuntimeError(msg)
     assert read_routing_policy(db, job_id) is None
     assert count(db) == 0
+
+
+# --- submit_job stores the policy with its job (P2-5) -------------------------------------
+
+
+def with_policy(
+    policy: RoutingPolicy | None, key: str | None = "with-policy", keys: tuple[str, ...] = ("t0",)
+) -> JobSubmission:
+    return JobSubmission(
+        KIND, tuple(TaskSpec(k, {}, 3) for k in keys), idempotency_key=key, routing_policy=policy
+    )
+
+
+def jobs_with_key(db: Conn, key: str) -> int:
+    row = db.execute("SELECT count(*) FROM jobs WHERE idempotency_key = %s", (key,)).fetchone()
+    assert row is not None
+    return int(row[0])
+
+
+def test_submit_job_stores_the_policy_in_the_jobs_transaction(db: Conn) -> None:
+    job = submit_job(db, with_policy(POLICY)).job
+    assert read_routing_policy(db, job.id) == POLICY
+    assert same(db, job.id, POLICY)
+    assert count(db) == 1
+
+
+def test_a_job_without_a_policy_stores_no_row(db: Conn) -> None:
+    job = submit_job(db, with_policy(None)).job
+    assert read_routing_policy(db, job.id) is None
+    assert count(db) == 0
+
+
+def test_the_same_policy_replays_the_same_job(db: Conn) -> None:
+    first = submit_job(db, with_policy(POLICY))
+    again = submit_job(db, with_policy(parse_policy(policy_document(POLICY))))
+    assert (again.job, again.created) == (first.job, False)
+    assert count(db) == 1
+
+
+@pytest.mark.parametrize(
+    ("stored", "sent"),
+    [(POLICY, OTHER), (POLICY, None), (None, POLICY)],
+    ids=["another-policy", "stored-only", "sent-only"],
+)
+def test_a_replay_with_another_policy_conflicts_and_stores_nothing(
+    db: Conn, stored: RoutingPolicy | None, sent: RoutingPolicy | None
+) -> None:
+    first = submit_job(db, with_policy(stored)).job
+    with pytest.raises(IdempotencyConflictError) as conflict:
+        submit_job(db, with_policy(sent))
+    assert conflict.value.job_id == first.id
+    assert jobs_with_key(db, "with-policy") == 1
+    assert count(db) == (0 if stored is None else 1)
+    assert read_routing_policy(db, first.id) == stored
+
+
+def test_a_fault_after_the_policy_insert_rolls_back_the_job_and_its_policy(
+    db: Conn, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def insert_then_fail(cur: object, job_id: uuid.UUID, policy: RoutingPolicy) -> None:
+        insert_routing_policy(cur, job_id, policy)  # type: ignore[arg-type]
+        msg = "injected after the policy insert"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(jobs, "insert_routing_policy", insert_then_fail)
+    with pytest.raises(RuntimeError, match="injected"):
+        submit_job(db, with_policy(POLICY, keys=("a", "b")))
+    assert jobs_with_key(db, "with-policy") == 0
+    row = db.execute("SELECT count(*) FROM tasks").fetchone()
+    assert row == (0,)
+    assert count(db) == 0
+    assert db.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
+
+
+def test_a_staged_job_carries_its_policy_and_the_two_do_not_interact(db: Conn) -> None:
+    plan = plan_staged_job(
+        [{"n": i} for i in range(8)], batch_size=2, fan_in=2, max_attempts=3, params={}
+    )
+
+    def staged(key: str, policy: RoutingPolicy | None) -> JobSubmission:
+        return JobSubmission(
+            KIND,
+            plan,
+            idempotency_key=key,
+            max_result_bytes=100,
+            max_combine_input_bytes=200,
+            routing_policy=policy,
+        )
+
+    with_it = submit_job(db, staged("staged-policy", POLICY)).job
+    without = submit_job(db, staged("staged-plain", None)).job
+    assert read_routing_policy(db, with_it.id) == POLICY
+    assert read_routing_policy(db, without.id) is None
+
+    def stage_rows(job_id: uuid.UUID) -> list[tuple[object, ...]]:
+        return db.execute(
+            "SELECT stage, task_count, succeeded, finished, released_at FROM job_stages "
+            "WHERE job_id = %s ORDER BY stage",
+            (job_id,),
+        ).fetchall()
+
+    def bounds(job_id: uuid.UUID) -> object:
+        return db.execute(
+            "SELECT max_result_bytes, max_combine_input_bytes FROM staged_jobs WHERE job_id = %s",
+            (job_id,),
+        ).fetchone()
+
+    def shape(job_id: uuid.UUID) -> list[tuple[object, ...]]:
+        return [(t.task_key, t.stage, t.state, t.payload) for t in list_tasks(db, job_id)]
+
+    assert stage_rows(with_it.id) == stage_rows(without.id)
+    assert len(stage_rows(with_it.id)) > 1
+    assert bounds(with_it.id) == bounds(without.id) == (100, 200)
+    assert shape(with_it.id) == shape(without.id)
+    again = submit_job(db, staged("staged-policy", POLICY))
+    assert (again.job, again.created) == (with_it, False)
+    with pytest.raises(IdempotencyConflictError):
+        submit_job(db, staged("staged-policy", None))
+    assert count(db) == 1
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

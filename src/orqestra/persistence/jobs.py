@@ -61,6 +61,7 @@ from orqestra.persistence._shared import (
     task_from_row,
     tuple_cursor,
 )
+from orqestra.persistence.routing_policies import insert_routing_policy, same_stored_policy
 
 logger = logging.getLogger(__name__)
 
@@ -178,6 +179,18 @@ def submit_job(conn: Conn, submission: JobSubmission) -> SubmissionResult:
 
     A staged job's plan was checked when its ``JobSubmission`` was built (DEC-079); the
     schema's constraints check it again here, in the same transaction.
+
+    A routing policy is stored with ``insert_routing_policy`` in the same transaction,
+    so a job never exists without the policy it was submitted with (DEC-085). A job
+    without one sends exactly the statements it sent before migration 0008, and no
+    statement names ``job_routing_policies``. A replay compares the policies by
+    ``jsonb`` equality (``same_stored_policy``) once the rest of the content is equal:
+    a different policy, or a policy on one side only, is ``IdempotencyConflictError``.
+    That comparison runs only when the key is already taken. A replay with a policy
+    needs the 0008 schema. A replay without one first asks whether
+    ``job_routing_policies`` exists (``to_regclass``, which names no relation the
+    parser must find): a schema from before 0008 can hold no stored policy, so a
+    plain replay still works there, as the old-schema tests require.
     """
     job_id = uuid.uuid4()
     key = submission.idempotency_key
@@ -205,6 +218,8 @@ def submit_job(conn: Conn, submission: JobSubmission) -> SubmissionResult:
                 )
                 ordered = sorted(widths)
                 cur.execute(_INSERT_JOB_STAGES, (job_id, ordered, [widths[s] for s in ordered]))
+            if submission.routing_policy is not None:
+                insert_routing_policy(cur, job_id, submission.routing_policy)
             result = SubmissionResult(Job(job_id, submission.kind, key, inserted[0]), True)
         else:
             params: dict[str, object] = {
@@ -227,7 +242,7 @@ def submit_job(conn: Conn, submission: JobSubmission) -> SubmissionResult:
                 raise RuntimeError(msg)
             *columns, same_content = row
             existing = Job(*columns)
-            if not same_content:
+            if not same_content or not _same_policy(cur, existing.id, submission):
                 raise IdempotencyConflictError(key, existing.id)
             result = SubmissionResult(existing, False)
     logger.info(
@@ -235,6 +250,22 @@ def submit_job(conn: Conn, submission: JobSubmission) -> SubmissionResult:
         extra={"job_id": str(result.job.id)},
     )
     return result
+
+
+# The policy table's existence, by name only: a schema from before 0008 has none.
+_HAS_POLICY_TABLE = "SELECT to_regclass('job_routing_policies') IS NOT NULL"
+
+
+def _same_policy(cur: Cursor, job_id: uuid.UUID, submission: JobSubmission) -> bool:
+    """Whether a replay's policy equals the stored one (``jsonb`` equality, DEC-085).
+
+    Without a policy and without the 0008 table, nothing can be stored, so they agree.
+    """
+    if submission.routing_policy is None:
+        row = cur.execute(_HAS_POLICY_TABLE).fetchone()
+        if row is None or not row[0]:
+            return True
+    return same_stored_policy(cur, job_id, submission.routing_policy)
 
 
 def get_job(conn: Conn, job_id: uuid.UUID) -> Job | None:

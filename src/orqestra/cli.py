@@ -8,13 +8,18 @@ tasks, or a staged job from a JSON object its plan is built from, through
 ``submit_job``, and read its derived status, per stage for a staged job (DEC-064);
 ``job result`` prints a staged job's answer once it has succeeded; ``job
 summary`` and ``job usage`` print an invoice job's outcome summary and provider
-usage report, with the call budget check on request (DEC-066). ``fleet status``
+usage report, with the call budget check on request (DEC-066). With a routing
+policy, ``job submit`` checks it against the operator's fleet file and prints its
+worst case and, on request, a price estimate before anything is stored; ``job
+routing`` prints a job's stored policy, and ``job usage --by-route`` its usage per
+route (routing policy, caps and reporting, DEC-085 to DEC-089). ``fleet status``
 prints the fleet's health from one read-only snapshot, and with ``--check`` exits
 3 on a finding; ``fleet metrics`` prints the same figures as OpenMetrics text, or
 replaces a file with them atomically (PLAN-X1).
 """
 
 import argparse
+import dataclasses
 import functools
 import json
 import math
@@ -26,6 +31,7 @@ import tempfile
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, NoReturn, cast
@@ -36,11 +42,41 @@ from psycopg.rows import TupleRow
 from pydantic import ValidationError
 
 from orqestra import __version__
-from orqestra.aggregation.budget import CallBudgetCheck, read_job_call_budget
+from orqestra.aggregation.budget import (
+    CallBudgetCheck,
+    RouteBudgetCheck,
+    check_call_budget,
+    check_policy_call_budget,
+    read_job_call_budget,
+)
 from orqestra.aggregation.fleet import FleetHealth, FleetThresholds, Severity, assess
 from orqestra.aggregation.fleet_metrics import render_openmetrics
 from orqestra.aggregation.invoice import WrongJobKindError, summarize_invoice_job
-from orqestra.aggregation.usage import JobUsageReport, UnitTotal, report_job_usage
+from orqestra.aggregation.usage import (
+    JobUsageReport,
+    RouteUsageReport,
+    TokenTotal,
+    UnitTotal,
+    read_job_usage,
+    report_job_route_usage,
+    report_job_usage,
+)
+from orqestra.calls.route_policy import (
+    Estimate,
+    Fleet,
+    FleetProblem,
+    PolicyError,
+    RoutingPolicy,
+    estimate,
+    fleet_problems,
+    parse_fleet_text,
+    parse_policy_text,
+    parse_prices_text,
+    policy_document,
+    policy_sha256,
+    worst_case_call_time,
+    worst_case_calls,
+)
 from orqestra.config import Settings
 from orqestra.domain.jobs import Job, JobStatus, JobSubmission, TaskSpec
 from orqestra.domain.kinds import check_job_kinds
@@ -51,17 +87,21 @@ from orqestra.persistence.fleet import read_fleet_snapshot
 from orqestra.persistence.jobs import (
     IdempotencyConflictError,
     JobRead,
+    get_job,
     get_job_result,
     get_job_stages,
     submit_job,
 )
 from orqestra.persistence.migrate import MigrationError, migrate, verify_current
+from orqestra.persistence.routing_policies import read_routing_policy
+from orqestra.persistence.snapshots import job_batch_snapshot
 from orqestra.worker import builtin
 from orqestra.worker.handlers import HandlerRegistry
 from orqestra.worker.runtime import Worker, connect_supervisor
 from orqestra.worker.settings import WorkerSettings
 from orqestra.worker.shutdown import run_until_signalled
 from orqestra.workloads.invoice.handler import JOB_KIND as INVOICE_JOB_KIND
+from orqestra.workloads.invoice.model import Malformed, ambiguous_fields, normalize_invoice
 from orqestra.workloads.invoice.summary import InvoiceJobSummary
 from orqestra.workloads.invoice.verify import check_call_cap
 
@@ -163,6 +203,32 @@ def _build_parser() -> argparse.ArgumentParser:
         help="the retry limit of every task that does not set its own",
     )
     submit.add_argument(
+        "--routing-policy",
+        metavar="FILE",
+        help=(
+            "store this routing policy with the job (invoice_verification only); "
+            "needs --routes, and is checked against it before anything is stored"
+        ),
+    )
+    submit.add_argument(
+        "--routes",
+        metavar="FILE",
+        help=(
+            "the fleet's routes and timing, as the operator states them; checked "
+            "against the routing policy, not against the running workers"
+        ),
+    )
+    submit.add_argument(
+        "--estimate-prices",
+        metavar="FILE",
+        help="per-call price ceilings per route, to print an estimate, not a charge",
+    )
+    submit.add_argument(
+        "--max-estimated-spend",
+        metavar="USD",
+        help="refuse the job if the estimate is above this many dollars (plain decimal text)",
+    )
+    submit.add_argument(
         "tasks_file",
         metavar="TASKS_FILE",
         help=(
@@ -179,6 +245,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "result", help="print a staged job's result as JSON once the job has succeeded"
     )
     result.add_argument("job_id", type=uuid.UUID, metavar="JOB_ID")
+    routing = job_actions.add_parser(
+        "routing", help="print the routing policy stored with a job as JSON"
+    )
+    routing.add_argument("job_id", type=uuid.UUID, metavar="JOB_ID")
     summary = job_actions.add_parser(
         "summary", help="print an invoice job's outcome summary as JSON"
     )
@@ -194,8 +264,14 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help=(
             "the per-attempt call cap the job's workers ran with, as you assume it "
-            "(it is not stored); adds the call budget check"
+            "(it is not stored); adds the call budget check. For a job with a stored "
+            "routing policy the stored caps are checked instead, and this value is unused"
         ),
+    )
+    usage.add_argument(
+        "--by-route",
+        action="store_true",
+        help="add the usage per route and model, from the same snapshot",
     )
     fleet = sub.add_parser("fleet", help="read the fleet's health or its metrics")
     fleet_actions = fleet.add_subparsers(dest="fleet_command", required=True)
@@ -588,6 +664,185 @@ def _staged_submission(args: argparse.Namespace, document: dict[str, Any]) -> Jo
         raise _Refused(str(exc)) from None
 
 
+# --- A routing policy at submission (G4, G5) ---------------------------------------------
+
+_ROUTING_OPTIONS = (
+    ("--routes", "routes"),
+    ("--estimate-prices", "estimate_prices"),
+    ("--max-estimated-spend", "max_estimated_spend"),
+)
+# Plain decimal text, as the price file's ceilings: no sign, exponent, space, NaN or Infinity.
+_USD_TEXT = re.compile(r"[0-9]{1,32}(?:\.[0-9]{1,32})?", re.ASCII)
+_MICROSECOND = timedelta(microseconds=1)
+EXCEEDS_TIMING = "routing_policy_exceeds_timing"
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class RoutingCheck:
+    """A routing policy that passed the fleet check, and what ``job submit`` prints for it.
+
+    ``worst_case_calls`` is the most calls one attempt of the largest task can make.
+    The estimate is printed and compared, never stored (DEC-062).
+    """
+
+    policy: RoutingPolicy
+    worst_case_calls: int
+    estimate: Estimate | None
+
+
+def _check_routing_arguments(args: argparse.Namespace) -> None:
+    """Refuse an incomplete set of routing options before any file is read."""
+    if args.routing_policy is None:
+        for option, name in _ROUTING_OPTIONS:
+            if getattr(args, name) is not None:
+                msg = f"{option} needs --routing-policy"
+                raise _Refused(msg)
+        return
+    if args.routes is None:
+        msg = "--routing-policy needs --routes, the fleet's routes and timing"
+        raise _Refused(msg)
+    if args.max_estimated_spend is not None and args.estimate_prices is None:
+        msg = "--max-estimated-spend needs --estimate-prices"
+        raise _Refused(msg)
+    if args.max_estimated_spend is not None:
+        _max_spend(args.max_estimated_spend)
+    if args.kind != INVOICE_JOB_KIND:
+        # The fleet check sizes the worst case by the workload's calls per item, and only
+        # invoice verification has that rule (FINAL-AUDIT-P2 G4). A library caller of
+        # submit_job may still store a policy on any kind; a worker ignores it there (G2).
+        msg = f"a routing policy is accepted only for {INVOICE_JOB_KIND} jobs"
+        raise _Refused(msg)
+
+
+def _read_document[T](option: str, path: str, parse: Callable[[bytes], T]) -> T:
+    """``parse`` of the file ``option`` names; messages give the option and a code, no content."""
+    try:
+        raw = Path(path).read_bytes()
+    except OSError as exc:
+        msg = f"cannot read {option}: {exc.strerror or type(exc).__name__}"
+        raise _Refused(msg) from None
+    try:
+        return parse(raw)
+    except PolicyError as exc:
+        msg = f"{option} is refused: {exc}"
+        raise _Refused(msg) from None
+
+
+def _max_spend(text: str) -> Decimal:
+    if _USD_TEXT.fullmatch(text) is None:
+        msg = "--max-estimated-spend must be plain decimal text, such as 2.50"
+        raise _Refused(msg)
+    return Decimal(text)
+
+
+def _task_calls(index: int, payload: object) -> int:
+    """The most provider calls one attempt of an invoice batch task can make, retries apart.
+
+    The verify handler calls its route once per ambiguous amount of an invoice
+    (``ambiguous_fields``) and never for a malformed one. Messages name the task's
+    index only, never a value.
+    """
+    if (
+        not isinstance(payload, dict)
+        or set(payload) != {"offset", "items"}
+        or isinstance(payload["offset"], bool)
+        or not isinstance(payload["offset"], int)
+        or payload["offset"] < 0
+        or not isinstance(payload["items"], list)
+    ):
+        msg = f"task {index}: a routing policy needs an invoice batch payload, {{offset, items}}"
+        raise _Refused(msg)
+    calls = 0
+    for item in payload["items"]:
+        invoice = normalize_invoice(item)
+        if not isinstance(invoice, Malformed):
+            calls += len(ambiguous_fields(invoice))
+    return calls
+
+
+def _problem_text(problem: FleetProblem) -> str:
+    where = "the attempt cap" if problem.route_id is None else f"route {problem.route_id}"
+    needed = "" if problem.needed is None else f", needs {problem.needed}"
+    return f"{problem.code.value} ({where}{needed})"
+
+
+def _fleet_refusals(policy: RoutingPolicy, fleet: Fleet, calls_per_task: int) -> list[str]:
+    """Every reason ``fleet`` cannot serve ``policy``: P2-1's codes, then the timing rule."""
+    # worst_case_calls is items x calls_per_item x (1 + retries), linear in both, so one
+    # "item" carrying the largest task's own count is that task's exact worst case.
+    problems = fleet_problems(policy, fleet, largest_batch=1, calls_per_item=calls_per_task)
+    reasons = [_problem_text(problem) for problem in problems]
+    if all(route.route_id in fleet.routes for route in policy.routes):
+        # check_route_budget's rule with the fleet file's values, in whole microseconds.
+        timeouts = {route_id: route.timeout for route_id, route in fleet.routes.items()}
+        needed = worst_case_call_time(policy, timeouts, fleet.usage_handoff_bound)
+        available = (fleet.execution_timeout - fleet.fence_margin) // _MICROSECOND
+        if needed > available:
+            reasons.append(EXCEEDS_TIMING)
+    return reasons
+
+
+def check_routing(args: argparse.Namespace, submission: JobSubmission) -> RoutingCheck:
+    """The routing policy ``job submit`` was given, checked; ``_Refused`` otherwise.
+
+    Runs before any database access, so a refusal stores nothing. The check is
+    against the operator's ``--routes`` file, never the running workers; a worker
+    checks itself again at claim (FINAL-AUDIT-P2 G4).
+    """
+    if submission.max_result_bytes is not None:
+        msg = "a routing policy is not accepted for a staged job"
+        raise _Refused(msg)
+    policy = _read_document("--routing-policy", args.routing_policy, parse_policy_text)
+    fleet = _read_document("--routes", args.routes, parse_fleet_text)
+    calls_per_task = max(
+        _task_calls(index, task.payload) for index, task in enumerate(submission.tasks)
+    )
+    reasons = _fleet_refusals(policy, fleet, calls_per_task)
+    if reasons:
+        msg = f"the fleet in --routes cannot serve the routing policy: {'; '.join(reasons)}"
+        raise _Refused(msg)
+    figure: Estimate | None = None
+    if args.estimate_prices is not None:
+        prices = _read_document("--estimate-prices", args.estimate_prices, parse_prices_text)
+        max_attempts_total = sum(task.max_attempts for task in submission.tasks)
+        try:
+            figure = estimate(policy, prices, max_attempts_total)
+        except PolicyError as exc:
+            msg = f"--estimate-prices is refused for this policy: {exc}"
+            raise _Refused(msg) from None
+        limit = None if args.max_estimated_spend is None else _max_spend(args.max_estimated_spend)
+        if limit is not None and figure.exceeds(limit):
+            msg = f"the {figure.label} is {_usd(figure.total)} USD, above --max-estimated-spend"
+            raise _Refused(msg)
+    route_id = policy.routes[0].route_id  # any route may serve every item: one figure
+    worst = worst_case_calls(policy, route_id, items=1, calls_per_item=calls_per_task)
+    return RoutingCheck(policy, worst, figure)
+
+
+def _usd(amount: Decimal) -> str:
+    """An exact dollar figure as plain decimal text, never in exponent form."""
+    return format(amount, "f")
+
+
+def routing_document(check: RoutingCheck) -> dict[str, object]:
+    """What ``job submit`` prints about an accepted routing policy; nothing of it is stored."""
+    figure = check.estimate
+    return {
+        "policy_sha256": policy_sha256(check.policy),
+        "worst_case_calls": {
+            "attempt": check.worst_case_calls,
+            "routes": {route.route_id: check.worst_case_calls for route in check.policy.routes},
+        },
+        "estimate": None
+        if figure is None
+        else {
+            "label": figure.label,
+            "per_route": {route_id: _usd(v) for route_id, v in figure.per_route.items()},
+            "total": _usd(figure.total),
+        },
+    }
+
+
 def _database_error(exc: psycopg.Error) -> str:
     """A database failure described by its type, SQLSTATE and constraint only.
 
@@ -599,18 +854,25 @@ def _database_error(exc: psycopg.Error) -> str:
     return f"the database request failed ({type(exc).__name__}{detail})"
 
 
-def _submit(conn: psycopg.Connection[TupleRow], submission: JobSubmission) -> dict[str, object]:
+def _submit(
+    conn: psycopg.Connection[TupleRow],
+    submission: JobSubmission,
+    routing: RoutingCheck | None = None,
+) -> dict[str, object]:
     try:
         result = submit_job(conn, submission)
     except IdempotencyConflictError as exc:
         raise _Refused(str(exc)) from None
-    return {
+    document: dict[str, object] = {
         "job_id": str(result.job.id),
         "kind": result.job.kind,
         "idempotency_key": result.job.idempotency_key,
         "created": result.created,
         "created_at": utc_text(result.job.created_at),
     }
+    if routing is not None:
+        document["routing"] = routing_document(routing)
+    return document
 
 
 def _read_job(job_id: uuid.UUID, read: Callable[[], JobRead | None]) -> JobRead:
@@ -731,9 +993,31 @@ def summary_document(summary: InvoiceJobSummary) -> dict[str, object]:
     }
 
 
-def budget_document(check: CallBudgetCheck) -> dict[str, object]:
-    """``check`` as JSON values; ``unknown_reason`` is ``null`` unless the verdict is unknown."""
+# FINAL-AUDIT-P2 H1: the stored caps bind only workers that read them.
+CAP_ENFORCEMENT = "stored, and enforced by every worker at this version"
+
+
+def _route_budget(check: RouteBudgetCheck) -> dict[str, object]:
     return {
+        "route_id": check.route_id,
+        "allowed": check.allowed,
+        "cap": check.cap,
+        "bound": check.bound,
+        "calls": check.calls,
+        "over_bound": check.over_bound,
+        "verdict": check.verdict.value,
+        "unknown_reason": None if check.unknown_reason is None else check.unknown_reason.value,
+    }
+
+
+def budget_document(check: CallBudgetCheck) -> dict[str, object]:
+    """``check`` as JSON values; ``unknown_reason`` is ``null`` unless the verdict is unknown.
+
+    A check against the operator's cap prints exactly as before. A check against a
+    stored routing policy (``cap_source = "job"``) adds how the caps are enforced
+    and one entry per route.
+    """
+    document: dict[str, object] = {
         "cap": check.cap,
         "cap_source": check.cap_source,
         "max_attempts_total": check.max_attempts_total,
@@ -743,6 +1027,35 @@ def budget_document(check: CallBudgetCheck) -> dict[str, object]:
         "verdict": check.verdict.value,
         "unknown_reason": None if check.unknown_reason is None else check.unknown_reason.value,
     }
+    if check.cap_source == "job":
+        document["cap_enforcement"] = CAP_ENFORCEMENT
+        document["routes"] = [_route_budget(route) for route in check.routes]
+    return document
+
+
+def _tokens(total: TokenTotal) -> dict[str, object]:
+    # A missing count is never read as zero: "total" is a lower bound while "missing" > 0.
+    return {"total": total.total, "missing": total.missing, "complete": total.complete}
+
+
+def by_route_document(routes: RouteUsageReport) -> list[dict[str, object]]:
+    """``routes.by_route`` as JSON values, in route order (FINAL-AUDIT-P2 G6)."""
+    return [
+        {
+            "route_id": usage.route_id,
+            "model": usage.model,
+            "calls": usage.calls,
+            "answered": usage.answered,
+            "failed": usage.failed,
+            "unresolved": usage.unresolved,
+            "input_tokens": _tokens(usage.input_tokens),
+            "output_tokens": _tokens(usage.output_tokens),
+            "answered_without_tokens": usage.answered_without_tokens,
+            "tokens_partial": usage.tokens_partial,
+            "reported_totals": _unit_totals(usage.reported_totals),
+        }
+        for usage in routes.by_route.values()
+    ]
 
 
 def usage_document(
@@ -824,13 +1137,69 @@ def _summary(conn: psycopg.Connection[TupleRow], job_id: uuid.UUID) -> dict[str,
 
 
 def _usage(
-    conn: psycopg.Connection[TupleRow], job_id: uuid.UUID, cap: int | None
+    conn: psycopg.Connection[TupleRow], job_id: uuid.UUID, cap: int | None, by_route: bool = False
 ) -> dict[str, object]:
+    if by_route:
+        return _usage_by_route(conn, job_id, cap)
     if cap is None:
         report = _read_invoice_job(job_id, lambda: report_job_usage(conn, job_id))
         return usage_document(report)
     report, check = _read_invoice_job(job_id, lambda: read_job_call_budget(conn, job_id, cap=cap))
     return usage_document(report, check)
+
+
+def _route_budget_read(
+    conn: psycopg.Connection[TupleRow], job_id: uuid.UUID, cap: int
+) -> tuple[JobUsageReport, RouteUsageReport, CallBudgetCheck] | None:
+    """``read_job_call_budget``'s reads and checks, keeping the routes it reads.
+
+    The report, its routes, the stored policy and the retry limits come from one
+    snapshot, so the routes add up to the report and the check matches both.
+    """
+    with job_batch_snapshot(conn, job_id) as snapshot:
+        if snapshot is None:
+            return None
+        builder = read_job_usage(snapshot, read_policy=True)
+        max_attempts_total = snapshot.max_attempts_total()
+    report, routes = builder.finish(), builder.route_report()
+    policy = builder.stored_policy
+    if policy is not None:
+        check = check_policy_call_budget(
+            report, routes, max_attempts_total=max_attempts_total, policy=policy
+        )
+    else:
+        check = check_call_budget(report, max_attempts_total=max_attempts_total, cap=cap)
+    return report, routes, check
+
+
+def _usage_by_route(
+    conn: psycopg.Connection[TupleRow], job_id: uuid.UUID, cap: int | None
+) -> dict[str, object]:
+    if cap is None:
+        report, routes = _read_invoice_job(job_id, lambda: report_job_route_usage(conn, job_id))
+        return {**usage_document(report), "by_route": by_route_document(routes)}
+    report, routes, check = _read_invoice_job(job_id, lambda: _route_budget_read(conn, job_id, cap))
+    return {**usage_document(report, check), "by_route": by_route_document(routes)}
+
+
+def _routing(conn: psycopg.Connection[TupleRow], job_id: uuid.UUID) -> dict[str, object]:
+    """The policy stored with any kind of job; ``_Refused`` for no job or no policy."""
+    try:
+        policy = read_routing_policy(conn, job_id)
+    except ValueError as exc:  # a stored label that does not match: names the job only
+        raise _Refused(str(exc)) from None
+    if policy is None:
+        # A policy is written with its job and the job cannot be deleted after it, so
+        # a second read cannot miss a policy the first one would have found.
+        if get_job(conn, job_id) is None:
+            _not_found(job_id)
+        msg = f"job {job_id} has no routing policy"
+        raise _Refused(msg)
+    return {
+        "job_id": str(job_id),
+        "policy_sha256": policy_sha256(policy),
+        "policy": policy_document(policy),
+    }
 
 
 def _checked_cap(cap: int | None) -> int | None:
@@ -889,13 +1258,20 @@ def _job(args: argparse.Namespace) -> int:
     try:
         action: Callable[[psycopg.Connection[TupleRow]], dict[str, object]]
         if args.job_command == "submit":
+            _check_routing_arguments(args)
             submission = _submission(args)
-            action = functools.partial(_submit, submission=submission)
+            routing = None
+            if args.routing_policy is not None:
+                routing = check_routing(args, submission)
+                submission = dataclasses.replace(submission, routing_policy=routing.policy)
+            action = functools.partial(_submit, submission=submission, routing=routing)
         elif args.job_command == "summary":
             action = functools.partial(_summary, job_id=args.job_id)
         elif args.job_command == "usage":
             cap = _checked_cap(args.cap)
-            action = functools.partial(_usage, job_id=args.job_id, cap=cap)
+            action = functools.partial(_usage, job_id=args.job_id, cap=cap, by_route=args.by_route)
+        elif args.job_command == "routing":
+            action = functools.partial(_routing, job_id=args.job_id)
         elif args.job_command == "result":
             action = functools.partial(_result, job_id=args.job_id)
         else:
