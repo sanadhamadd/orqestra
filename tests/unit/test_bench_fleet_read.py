@@ -1,11 +1,14 @@
 """The fleet-read measurement's arithmetic, record and refusals, without a database."""
 
 import copy
+import inspect
+import os
 import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import psycopg
 import pytest
 
 from benchmarks import fleet_read
@@ -193,6 +196,135 @@ def test_a_malformed_record_is_refused(change: Any, message: str) -> None:
     change(record)
     with pytest.raises(ValueError, match=message):
         validate_record(record)
+
+
+# --- the noisy flag (A-X1-4-review note 2) ----------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "expected"),
+    [
+        ([1.0, 1.0, 1.0], [1.0, 1.0, 1.0], False),
+        ([8.0, 1.0, 1.0], [8.0, 1.0, 1.0], False),  # exactly the limit is not above it
+        ([8.01, 1.0, 1.0], [1.0, 1.0, 1.0], True),
+        ([1.0, 1.0, 1.0], [8.01, 1.0, 1.0], True),
+        ([1.0, 9.0, 9.0], [1.0, 9.0, 9.0], False),  # only the 1-minute figure counts
+    ],
+)
+def test_a_size_is_noisy_when_the_one_minute_load_is_above_eight(
+    before: list[float], after: list[float], expected: bool
+) -> None:
+    assert fleet_read.NOISY_LOAD == 8.0
+    assert fleet_read.noisy(before, after) is expected
+
+
+def test_the_load_is_read_from_the_operating_system_and_rounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(os, "getloadavg", lambda: (8.0149, 2.5, 1.0))
+    assert fleet_read.load_average() == [8.01, 2.5, 1.0]
+
+
+def test_measure_size_reads_the_load_through_an_injectable_function() -> None:
+    load = inspect.signature(fleet_read.measure_size).parameters["load"]
+    assert load.kind is inspect.Parameter.KEYWORD_ONLY
+    assert load.default is fleet_read.load_average
+
+
+class _NoServer:
+    def restart(self) -> None:
+        pass
+
+
+class _NoConnection:
+    def __enter__(self) -> "_NoConnection":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        pass
+
+
+def test_both_loads_go_through_the_reader_and_decide_the_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reader that is quiet before and loud after: the size records both, and is noisy."""
+    monkeypatch.setattr(psycopg, "connect", lambda *a, **k: _NoConnection())
+    monkeypatch.setattr(fleet_read, "fill", lambda conn, s: datetime(2026, 12, 17, tzinfo=UTC))
+    monkeypatch.setattr(fleet_read, "table_sizes", lambda conn: {})
+    monkeypatch.setattr(fleet_read, "time_statement", lambda conn, name: 1.0)
+    monkeypatch.setattr(
+        fleet_read,
+        "explain_statement",
+        lambda conn, name: {
+            "execution_ms": 1.0,
+            "shared_hit_blocks": 0,
+            "shared_read_blocks": 0,
+            "nodes": ["Result"],
+            "plan": {},
+        },
+    )
+    monkeypatch.setattr(fleet_read, "time_read", lambda conn: (1.0, None))
+    monkeypatch.setattr(fleet_read, "observed_figures", lambda snapshot: {})
+    monkeypatch.setattr(fleet_read, "expected_figures", lambda s: {})
+    readings = iter([[1.0, 1.0, 1.0], [9.5, 2.0, 1.0]])
+    measurement = fleet_read.measure_size(
+        _NoServer(),  # type: ignore[arg-type]
+        "postgresql://unused",
+        fleet_read.shape(400),
+        runs=1,
+        warmups=0,
+        load=lambda: next(readings),
+    )
+    assert measurement["load_before"] == [1.0, 1.0, 1.0]
+    assert measurement["load_after"] == [9.5, 2.0, 1.0]
+    assert measurement["noisy"] is True
+    assert next(readings, None) is None  # read exactly twice
+
+
+def _with_loads(before: list[float], after: list[float], flag: object) -> dict[str, Any]:
+    record = _record()
+    record["measurements"][0].update(load_before=before, load_after=after, noisy=flag)
+    return record
+
+
+def test_a_record_from_before_the_flag_is_accepted_and_shown_as_not_recorded() -> None:
+    record = _record()
+    assert "noisy" not in record["measurements"][0]
+    validate_record(record)
+    page = render_markdown(record)
+    assert "**Noisy:** not recorded" in page
+    assert "(noisy)" not in page
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "flag", "message"),
+    [
+        ([1.0, 1.0, 1.0], [1.0, 1.0, 1.0], "yes", "true or false"),
+        ([1.0, 1.0, 1.0], [1.0, 1.0, 1.0], 1, "true or false"),
+        ([1.0, 1.0, 1.0], [9.0, 1.0, 1.0], False, "agree with the 1-minute load"),
+        ([1.0, 1.0, 1.0], [1.0, 1.0, 1.0], True, "agree with the 1-minute load"),
+    ],
+)
+def test_a_noisy_flag_that_is_not_a_boolean_or_disagrees_is_refused(
+    before: list[float], after: list[float], flag: object, message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        validate_record(_with_loads(before, after, flag))
+
+
+def test_only_the_noisy_size_is_marked() -> None:
+    record = _with_loads([1.0, 1.0, 1.0], [1.0, 1.0, 1.0], False)
+    loud = copy.deepcopy(record["measurements"][0])
+    loud.update(tasks=100_000, load_before=[1.0, 1.0, 1.0], load_after=[9.5, 3.0, 2.0], noisy=True)
+    record["measurements"].append(loud)
+    validate_record(record)
+    page = render_markdown(record)
+    assert "## 10,000 tasks\n" in page
+    assert "## 100,000 tasks (noisy)\n" in page
+    quiet_part, loud_part = page.split("## 100,000 tasks (noisy)")
+    assert "**Noisy:** no" in quiet_part
+    assert "Noisy: yes." not in quiet_part
+    assert "**Noisy: yes.** The 1-minute load was above 8" in loud_part
 
 
 @pytest.mark.parametrize("name", ["postgres", "other-pg-1", "orqestra-bench-", "orqestra-bench-PG"])
