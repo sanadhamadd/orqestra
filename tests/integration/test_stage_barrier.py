@@ -553,7 +553,33 @@ def serial_outcome(db: Conn, stages: dict[int, list[Task]]) -> str:
     if end == CANCEL_FIRST:
         return "cancel_first"
     assert end == RELEASE_FIRST, end
+    finished, released = finished_and_released(db, stages[1][1])
+    assert finished >= released, (
+        f"k finished at {finished}, before its stage's release at {released}"
+    )
     return "release_first"
+
+
+def finished_and_released(db: Conn, k: Task) -> tuple[Any, Any]:
+    """k's ``finished_at`` and its stage's ``released_at``, read in one statement.
+
+    In a release-first race k cannot finish before the release, so a cancel-first race
+    followed by a wrong release (one that releases a stage with a cancelled task) no
+    longer matches RELEASE_FIRST. This cannot flake: the release sets ``released_at =
+    statement_timestamp()`` and makes k queued in one transaction; ``request_cancellation``
+    first locks k (``_LOCK_TASK``, which waits for that commit) and only then runs
+    ``_CANCEL_QUEUED_TASK``, a separate statement setting ``finished_at =
+    statement_timestamp()``, so it starts after the release's statement. The two may
+    share a microsecond, hence at or after.
+    """
+    row = db.execute(
+        "SELECT t.finished_at, g.released_at FROM tasks t JOIN job_stages g "
+        "ON g.job_id = t.job_id AND g.stage = t.stage WHERE t.id = %s",
+        (k.id,),
+    ).fetchone()
+    assert row is not None
+    assert None not in row, row
+    return row[0], row[1]
 
 
 def test_r6_a_release_holding_a_blocked_task_against_its_cancel(
