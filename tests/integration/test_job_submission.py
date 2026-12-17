@@ -1318,7 +1318,8 @@ def test_a_policy_replay_on_a_schema_at_0008_never_names_the_shared_table(
     sent.clear()
     assert not submit_job(at_0008, request).created
     assert sent[2:] == [jobs._HAS_EXTRA_TABLES, policies._SAME]
-    assert not [text for text in sent if "job_shared_data" in text]
+    # Only to_regclass names the table, which needs no relation to exist.
+    assert not [t for t in sent if "job_shared_data" in t and t != jobs._HAS_EXTRA_TABLES]
 
 
 def test_a_plain_replay_on_a_schema_at_0008_compares_only_the_policy(
