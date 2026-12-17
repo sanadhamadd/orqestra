@@ -45,9 +45,8 @@ from orqestra import __version__
 from orqestra.aggregation.budget import (
     CallBudgetCheck,
     RouteBudgetCheck,
-    check_call_budget,
-    check_policy_call_budget,
     read_job_call_budget,
+    read_job_route_budget,
 )
 from orqestra.aggregation.fleet import FleetHealth, FleetThresholds, Severity, assess
 from orqestra.aggregation.fleet_metrics import render_openmetrics
@@ -57,7 +56,6 @@ from orqestra.aggregation.usage import (
     RouteUsageReport,
     TokenTotal,
     UnitTotal,
-    read_job_usage,
     report_job_route_usage,
     report_job_usage,
 )
@@ -95,7 +93,6 @@ from orqestra.persistence.jobs import (
 from orqestra.persistence.migrate import MigrationError, migrate, verify_current
 from orqestra.persistence.routing_policies import read_routing_policy
 from orqestra.persistence.shared_data import SharedDataTooLargeError, read_job_for_attempt
-from orqestra.persistence.snapshots import job_batch_snapshot
 from orqestra.worker import builtin
 from orqestra.worker.handlers import HandlerRegistry
 from orqestra.worker.runtime import Worker, connect_supervisor
@@ -165,7 +162,12 @@ def _fleet_read_arguments(parser: argparse.ArgumentParser) -> None:
         type=iso_duration,
         default=FLEET_TIMEOUT,
         metavar="DURATION",
-        help="the connect timeout and each statement's timeout (default PT5S)",
+        help=(
+            "each statement's timeout, and the connect timeout too unless ORQESTRA_DATABASE_URL"
+            " sets connect_timeout or PGCONNECT_TIMEOUT is set; PGCONNECT_TIMEOUT=0 (libpq: wait"
+            " forever) leaves the connection unbounded while --timeout still bounds each"
+            " statement (default PT5S)"
+        ),
     )
 
 
@@ -1197,37 +1199,15 @@ def _usage(
     return usage_document(report, check)
 
 
-def _route_budget_read(
-    conn: psycopg.Connection[TupleRow], job_id: uuid.UUID, cap: int
-) -> tuple[JobUsageReport, RouteUsageReport, CallBudgetCheck] | None:
-    """``read_job_call_budget``'s reads and checks, keeping the routes it reads.
-
-    The report, its routes, the stored policy and the retry limits come from one
-    snapshot, so the routes add up to the report and the check matches both.
-    """
-    with job_batch_snapshot(conn, job_id) as snapshot:
-        if snapshot is None:
-            return None
-        builder = read_job_usage(snapshot, read_policy=True)
-        max_attempts_total = snapshot.max_attempts_total()
-    report, routes = builder.finish(), builder.route_report()
-    policy = builder.stored_policy
-    if policy is not None:
-        check = check_policy_call_budget(
-            report, routes, max_attempts_total=max_attempts_total, policy=policy
-        )
-    else:
-        check = check_call_budget(report, max_attempts_total=max_attempts_total, cap=cap)
-    return report, routes, check
-
-
 def _usage_by_route(
     conn: psycopg.Connection[TupleRow], job_id: uuid.UUID, cap: int | None
 ) -> dict[str, object]:
     if cap is None:
         report, routes = _read_invoice_job(job_id, lambda: report_job_route_usage(conn, job_id))
         return {**usage_document(report), "by_route": by_route_document(routes)}
-    report, routes, check = _read_invoice_job(job_id, lambda: _route_budget_read(conn, job_id, cap))
+    report, routes, check = _read_invoice_job(
+        job_id, lambda: read_job_route_budget(conn, job_id, cap=cap)
+    )
     return {**usage_document(report, check), "by_route": by_route_document(routes)}
 
 
@@ -1337,12 +1317,14 @@ def _job(args: argparse.Namespace) -> int:
 
 
 def _fleet_connect_timeout(dsn: str, timeout: timedelta) -> int | None:
-    """``--timeout`` in whole seconds (at least 1), unless the URL sets its own.
+    """``--timeout`` in whole seconds (at least 1), unless the operator set their own.
 
     Without one, a host that drops packets would hold the command at connect,
-    before any statement timeout applies.
+    before any statement timeout applies. The URL's ``connect_timeout`` or a
+    non-empty ``PGCONNECT_TIMEOUT`` is the operator's own setting, and wins, even
+    0, which libpq reads as wait forever. An empty ``PGCONNECT_TIMEOUT`` is unset.
     """
-    if conninfo_to_dict(dsn).get("connect_timeout"):
+    if conninfo_to_dict(dsn).get("connect_timeout") or os.environ.get("PGCONNECT_TIMEOUT"):
         return None
     return max(1, math.ceil(timeout.total_seconds()))
 

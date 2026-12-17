@@ -1322,7 +1322,7 @@ The JSON is printed as one line; it is wrapped above for reading.
 | Flag | Commands | Default | Meaning |
 | --- | --- | --- | --- |
 | `--window DURATION` | both | `PT15M` | How far back finished, failed and revoked attempts and seen workers are counted. Claims are looked back over at least 15 minutes whatever the window, so a short window cannot report a kind as unclaimed. |
-| `--timeout DURATION` | both | `PT5S` | Each statement's timeout, and the connect timeout unless `ORQESTRA_DATABASE_URL` sets its own `connect_timeout`. |
+| `--timeout DURATION` | both | `PT5S` | Each statement's timeout, and the connect timeout too unless `ORQESTRA_DATABASE_URL` sets `connect_timeout` or `PGCONNECT_TIMEOUT` is set (an empty value counts as unset). `PGCONNECT_TIMEOUT=0` (libpq: wait forever) leaves the connection unbounded while `--timeout` still bounds each statement. |
 | `--check` | `status` | off | Exit 3 when a finding is at or above `--severity`. |
 | `--severity error\|warning` | `status` | `error` | With `--check` only: the least serious finding that fails the check. |
 | `--output PATH` | `metrics` | stdout | Replace `PATH` with the text atomically (a temporary file in the same directory, then a rename). Name it `*.prom` for node-exporter's textfile collector. |
