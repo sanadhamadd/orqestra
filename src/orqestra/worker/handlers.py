@@ -37,7 +37,7 @@ import json
 import math
 import threading
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import NoReturn, cast
@@ -115,6 +115,13 @@ class TaskContext:
     read it before the handler started and the policy fits this worker (DEC-090):
     a worker with a usage sink, for a kind the sink covers. It is ``None`` otherwise,
     so a plain job's context is unchanged. The policy is frozen.
+
+    ``shared`` is the job's shared data (PLAN-P1b), set only for a kind the registry
+    declares in ``uses_shared`` and a job that has some; ``None`` otherwise. It is a
+    ``dict`` or ``None``, nothing else: shared data is always a JSON object (the schema
+    refuses anything else), so a ``None`` can only mean "no shared data", never a JSON
+    ``null``. It is a fresh parse of the stored text for this attempt alone, on purpose:
+    a handler may change it, and nothing it does reaches another attempt or task.
     """
 
     task_id: uuid.UUID
@@ -125,6 +132,7 @@ class TaskContext:
     stage: int | None = None
     inputs: tuple[tuple[str, JsonValue], ...] | None = None
     routing_policy: RoutingPolicy | None = None
+    shared: JsonValue | None = None
 
     def __post_init__(self) -> None:
         _require_signal(self.cancellation)
@@ -135,6 +143,11 @@ class TaskContext:
                 "TaskContext.routing_policy must be a RoutingPolicy or None, "
                 f"got {type(policy).__name__}"
             )
+            raise TypeError(msg)
+        shared: object = self.shared
+        if shared is not None and type(shared) is not dict:
+            # Named by its type only: the value is the job's data.
+            msg = f"TaskContext.shared must be a dict or None, got {type(shared).__name__}"
             raise TypeError(msg)
 
 
@@ -255,6 +268,23 @@ def refuse_routing_policy(code: str, worker_id: str, route_id: str | None) -> Ha
     return refuse
 
 
+class SharedDataNotAccepted(PermanentError):  # noqa: N818 - the name is the stored error_type
+    """The task's job has shared data, and its kind does not accept any on this worker."""
+
+
+def refuse_unaccepted_shared(context: TaskContext, payload: JsonValue) -> JsonValue:
+    """The fixed handler for a task whose job has shared data its kind does not accept.
+
+    A kind accepts shared data only if the registry lists it in ``uses_shared``. The data
+    was meant for some handler, so running one without it could compute a wrong answer
+    silently: the task fails permanently instead, through the normal completion path, and
+    the worker keeps running (PLAN-P1b 2.3). No provider call is made. The message names
+    the kind only, never the data or its size.
+    """
+    reason = f"job kind {context.kind!r} does not accept shared data; this task's job has some"
+    raise SharedDataNotAccepted(reason)
+
+
 class HandlerCancelled(Exception):  # noqa: N818 - it reports a stop, not an error
     """Raised by a handler that stopped because cancellation was requested.
 
@@ -294,12 +324,20 @@ class HandlerRegistry(Mapping[str, Registered]):
     ``StagedHandlers`` (a staged kind). Each handler must be a synchronous callable:
     coroutine, generator and async-generator functions are refused. ``kinds`` is what
     a worker passes to ``claim_next_attempt``; there is no fallback handler.
+
+    ``uses_shared`` names the registered kinds whose handlers accept a job's shared data
+    (``TaskContext.shared``); a task of any other kind whose job has shared data fails
+    with ``SharedDataNotAccepted`` (PLAN-P1b R2). The kinds follow the same rule and
+    must be registered here.
     """
 
-    __slots__ = ("_handlers",)
+    __slots__ = ("_handlers", "_uses_shared")
 
-    def __init__(self, handlers: Mapping[str, Registered]) -> None:
+    def __init__(
+        self, handlers: Mapping[str, Registered], *, uses_shared: Iterable[str] = ()
+    ) -> None:
         self._handlers = MappingProxyType(_checked_handlers(handlers))
+        self._uses_shared = _checked_uses_shared(uses_shared, self._handlers)
 
     @property
     def kinds(self) -> tuple[str, ...]:
@@ -320,6 +358,15 @@ class HandlerRegistry(Mapping[str, Registered]):
             return registered.part if stage == 0 else registered.combine
         return registered if stage is None else refuse_missing_stage
 
+    def accepts_shared(self, kind: str) -> bool:
+        """Whether a task of ``kind`` may be given its job's shared data.
+
+        A kind this registry does not hold raises ``KeyError``, as indexing does.
+        """
+        if kind not in self._handlers:
+            raise KeyError(kind)
+        return kind in self._uses_shared
+
     def __getitem__(self, kind: str) -> Registered:
         return self._handlers[kind]
 
@@ -330,7 +377,28 @@ class HandlerRegistry(Mapping[str, Registered]):
         return len(self._handlers)
 
     def __repr__(self) -> str:
-        return f"HandlerRegistry(kinds={list(self._handlers)!r})"
+        if not self._uses_shared:
+            return f"HandlerRegistry(kinds={list(self._handlers)!r})"
+        return (
+            f"HandlerRegistry(kinds={list(self._handlers)!r}, "
+            f"uses_shared={sorted(self._uses_shared)!r})"
+        )
+
+
+def _checked_uses_shared(uses_shared: object, handlers: Mapping[str, Registered]) -> frozenset[str]:
+    """The kinds that accept shared data, checked as claim kinds and registered here."""
+    if isinstance(uses_shared, str | bytes) or not isinstance(uses_shared, Iterable):
+        msg = f"uses_shared must be an iterable of job kinds, not {type(uses_shared).__name__}"
+        raise TypeError(msg)
+    kinds = tuple(uses_shared)
+    if not kinds:
+        return frozenset()
+    checked = check_job_kinds(kinds)
+    unknown = sorted(set(checked) - set(handlers))
+    if unknown:
+        msg = f"uses_shared names kinds without a registered handler: {unknown!r}"
+        raise ValueError(msg)
+    return frozenset(checked)
 
 
 def _checked_handlers(handlers: object) -> dict[str, Registered]:
