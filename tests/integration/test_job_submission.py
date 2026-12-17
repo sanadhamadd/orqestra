@@ -9,6 +9,7 @@ thread, as separate processes would.
 import contextlib
 import dataclasses
 import hashlib
+import json
 import secrets
 import threading
 import time
@@ -26,9 +27,10 @@ from psycopg.rows import TupleRow, dict_row
 from orqestra.calls.route_policy import RoutePolicy, RoutingPolicy, policy_sha256
 from orqestra.domain.jobs import JobSubmission, JsonValue, TaskSpec
 from orqestra.domain.partitioning import partition
+from orqestra.domain.shared import MAX_SHARED_DATA_BYTES
 from orqestra.domain.stages import plan_staged_job
 from orqestra.domain.states import TaskState
-from orqestra.persistence import jobs
+from orqestra.persistence import jobs, shared_data
 from orqestra.persistence import routing_policies as policies
 from orqestra.persistence.jobs import (
     IdempotencyConflictError,
@@ -38,6 +40,9 @@ from orqestra.persistence.jobs import (
     list_tasks,
     submit_job,
 )
+from orqestra.persistence.migrate import load_migrations, migrate
+from orqestra.persistence.shared_data import SharedDataTooLargeError, read_shared_text
+from tests.integration.test_shared_data_pg import sized
 
 pytestmark = pytest.mark.integration
 
@@ -1105,7 +1110,9 @@ def test_a_staged_job_without_a_policy_sends_no_new_statement(db: Conn, sent: li
     )
 
 
-def test_a_staged_replay_adds_only_the_policy_comparison(db: Conn, sent: list[str]) -> None:
+def test_a_staged_replay_adds_only_the_policy_and_shared_comparisons(
+    db: Conn, sent: list[str]
+) -> None:
     plan = plan_staged_job(
         [{"n": i} for i in range(6)], batch_size=2, fan_in=2, max_attempts=3, params={}
     )
@@ -1120,25 +1127,207 @@ def test_a_staged_replay_adds_only_the_policy_comparison(db: Conn, sent: list[st
     sent.clear()
     assert not submit_job(db, staged).created
     assert sent[:2] == [jobs._INSERT_JOB, jobs._FIND_BY_KEY]
-    assert sent[2:] == [jobs._HAS_POLICY_TABLE, policies._SAME]
+    assert sent[2:] == [jobs._HAS_EXTRA_TABLES, policies._SAME, shared_data._SAME]
 
 
-def test_a_replay_with_a_policy_compares_it_at_once(db: Conn, sent: list[str]) -> None:
+def test_a_replay_with_a_policy_checks_the_tables_for_its_missing_shared_data(
+    db: Conn, sent: list[str]
+) -> None:
     request = dataclasses.replace(submission("a", key="policy-again"), routing_policy=READER)
     submit_job(db, request)
     sent.clear()
     assert not submit_job(db, request).created
     assert sent[:2] == named("_INSERT_JOB", "_FIND_PLAIN_BY_KEY")
-    assert sent[2:] == [policies._SAME]
+    assert sent[2:] == [jobs._HAS_EXTRA_TABLES, policies._SAME, shared_data._SAME]
 
 
-def test_a_replay_adds_only_the_policy_comparison(db: Conn, sent: list[str]) -> None:
-    """A replay without a policy asks whether the 0008 table exists before reading it."""
+def test_a_replay_adds_only_the_table_check_and_the_two_comparisons(
+    db: Conn, sent: list[str]
+) -> None:
+    """A replay without a policy or shared data asks which tables exist before reading them."""
     submit_job(db, submission("a", key="again"))
     sent.clear()
     assert not submit_job(db, submission("a", key="again")).created
     assert sent[:2] == named("_INSERT_JOB", "_FIND_PLAIN_BY_KEY")
-    assert sent[2:] == [jobs._HAS_POLICY_TABLE, policies._SAME]
+    assert sent[2:] == [jobs._HAS_EXTRA_TABLES, policies._SAME, shared_data._SAME]
+
+
+# --- shared data (P1b-3, PLAN-P1b 2.2) ----------------------------------------------------
+
+SHARED: dict[str, JsonValue] = {"rates": {"EUR": 1, "USD": 2}, "note": "same for every task"}
+
+
+def with_shared(request: JobSubmission, data: Any) -> JobSubmission:
+    return dataclasses.replace(request, shared=data)
+
+
+def shared_rows(db: Conn) -> int:
+    row = db.execute("SELECT count(*) FROM job_shared_data").fetchone()
+    assert row is not None
+    return int(row[0])
+
+
+def stored_counts(db: Conn) -> tuple[int, int, int, int]:
+    row = db.execute(
+        "SELECT (SELECT count(*) FROM jobs), (SELECT count(*) FROM tasks),"
+        " (SELECT count(*) FROM job_routing_policies), (SELECT count(*) FROM job_shared_data)"
+    ).fetchone()
+    assert row is not None
+    return (int(row[0]), int(row[1]), int(row[2]), int(row[3]))
+
+
+def test_shared_data_is_stored_with_its_job(db: Conn) -> None:
+    result = submit_job(db, with_shared(submission("a", "b"), SHARED))
+    stored = read_shared_text(db, result.job.id)
+    assert stored is not None
+    assert json.loads(stored) == SHARED
+    plain = submit_job(db, submission("c"))
+    assert read_shared_text(db, plain.job.id) is None
+    assert shared_rows(db) == 1
+
+
+def test_shared_data_at_the_bound_is_stored_and_one_byte_more_stores_nothing(db: Conn) -> None:
+    submit_job(db, with_shared(submission("a"), sized(MAX_SHARED_DATA_BYTES)))
+    before = stored_counts(db)
+    with pytest.raises(SharedDataTooLargeError) as raised:
+        submit_job(db, with_shared(submission("b"), sized(MAX_SHARED_DATA_BYTES + 1)))
+    assert raised.value.size_limit == MAX_SHARED_DATA_BYTES
+    assert stored_counts(db) == before
+
+
+def test_a_failure_after_the_shared_insert_stores_nothing(
+    db: Conn, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = shared_data.insert_shared_data
+
+    def then_fail(cur: Any, job_id: uuid.UUID, data: Any) -> None:
+        real(cur, job_id, data)
+        raise RuntimeError("injected")
+
+    monkeypatch.setattr(shared_data, "insert_shared_data", then_fail)
+    request = with_shared(dataclasses.replace(submission("a"), routing_policy=READER), SHARED)
+    with pytest.raises(RuntimeError, match="injected"):
+        submit_job(db, request)
+    assert stored_counts(db) == (0, 0, 0, 0)
+
+
+@pytest.mark.parametrize(
+    "again",
+    [
+        pytest.param(
+            {"note": "same for every task", "rates": {"USD": 2, "EUR": 1}}, id="key-order"
+        ),
+        pytest.param(
+            {"rates": {"EUR": 1.0, "USD": 2}, "note": "same for every task"}, id="1-is-1.0"
+        ),
+    ],
+)
+def test_a_replay_with_equal_shared_data_returns_the_job(db: Conn, again: Any) -> None:
+    first = submit_job(db, with_shared(submission("a", key="k"), SHARED))
+    replay = submit_job(db, with_shared(submission("a", key="k"), again))
+    assert (replay.created, replay.job.id) == (False, first.job.id)
+    assert stored_counts(db) == (1, 1, 0, 1)
+
+
+@pytest.mark.parametrize(
+    ("stored", "requested"),
+    [
+        pytest.param(SHARED, SHARED | {"note": "changed"}, id="different"),
+        pytest.param(SHARED, None, id="stored-only"),
+        pytest.param(None, SHARED, id="sent-only"),
+    ],
+)
+def test_a_replay_with_other_shared_data_conflicts_and_stores_nothing(
+    db: Conn, stored: Any, requested: Any
+) -> None:
+    first = submit_job(db, with_shared(submission("a", key="k"), stored))
+    before = stored_counts(db)
+    with pytest.raises(IdempotencyConflictError) as raised:
+        submit_job(db, with_shared(submission("a", key="k"), requested))
+    assert raised.value.job_id == first.job.id
+    assert stored_counts(db) == before
+
+
+def test_shared_data_combines_with_a_policy_and_with_stages(db: Conn) -> None:
+    plan = plan_staged_job(
+        [{"n": i} for i in range(4)], batch_size=2, fan_in=2, max_attempts=3, params={}
+    )
+    staged = JobSubmission(
+        KIND,
+        plan,
+        idempotency_key="staged-shared",
+        max_result_bytes=100,
+        max_combine_input_bytes=200,
+        routing_policy=READER,
+        shared=SHARED,
+    )
+    first = submit_job(db, staged)
+    assert not submit_job(db, staged).created
+    stored = read_shared_text(db, first.job.id)
+    assert stored is not None
+    assert json.loads(stored) == SHARED
+    assert policies.read_routing_policy(db, first.job.id) == READER
+
+
+def test_a_job_without_shared_data_names_no_shared_table(db: Conn, sent: list[str]) -> None:
+    submit_job(db, submission("a", key="plain-insert"))
+    assert not [text for text in sent if "job_shared_data" in text]
+
+
+def test_shared_data_adds_one_insert_after_the_plain_statements(db: Conn, sent: list[str]) -> None:
+    submit_job(db, with_shared(submission("a"), SHARED))
+    assert sent == [*named("_INSERT_JOB", "_INSERT_PLAIN_TASKS"), shared_data._INSERT]
+
+
+def test_a_replay_with_a_policy_and_shared_data_compares_both_at_once(
+    db: Conn, sent: list[str]
+) -> None:
+    request = with_shared(
+        dataclasses.replace(submission("a", key="both"), routing_policy=READER), SHARED
+    )
+    submit_job(db, request)
+    sent.clear()
+    assert not submit_job(db, request).created
+    assert sent[2:] == [policies._SAME, shared_data._SAME]
+
+
+def test_a_replay_with_shared_data_only_checks_the_tables_for_its_policy(
+    db: Conn, sent: list[str]
+) -> None:
+    request = with_shared(submission("a", key="shared-only"), SHARED)
+    submit_job(db, request)
+    sent.clear()
+    assert not submit_job(db, request).created
+    assert sent[2:] == [jobs._HAS_EXTRA_TABLES, policies._SAME, shared_data._SAME]
+
+
+@pytest.fixture
+def at_0008(schema_factory: Callable[[], str]) -> Iterator[Conn]:
+    """A schema migrated to 0008 only: routing policies, no shared data table."""
+    url = schema_factory()
+    migrate(url, [m for m in load_migrations() if m.version <= 8])
+    with psycopg.connect(url, autocommit=True) as conn:
+        yield conn
+
+
+def test_a_policy_replay_on_a_schema_at_0008_never_names_the_shared_table(
+    at_0008: Conn, sent: list[str]
+) -> None:
+    request = dataclasses.replace(submission("a", key="at-0008"), routing_policy=READER)
+    submit_job(at_0008, request)
+    sent.clear()
+    assert not submit_job(at_0008, request).created
+    assert sent[2:] == [jobs._HAS_EXTRA_TABLES, policies._SAME]
+    assert not [text for text in sent if "job_shared_data" in text]
+
+
+def test_a_plain_replay_on_a_schema_at_0008_compares_only_the_policy(
+    at_0008: Conn, sent: list[str]
+) -> None:
+    submit_job(at_0008, submission("a", key="plain-0008"))
+    sent.clear()
+    assert not submit_job(at_0008, submission("a", key="plain-0008")).created
+    assert sent[2:] == [jobs._HAS_EXTRA_TABLES, policies._SAME]
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.
