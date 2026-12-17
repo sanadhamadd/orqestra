@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import psycopg
 import pytest
 
 from benchmarks import fleet_read
@@ -228,6 +229,56 @@ def test_measure_size_reads_the_load_through_an_injectable_function() -> None:
     load = inspect.signature(fleet_read.measure_size).parameters["load"]
     assert load.kind is inspect.Parameter.KEYWORD_ONLY
     assert load.default is fleet_read.load_average
+
+
+class _NoServer:
+    def restart(self) -> None:
+        pass
+
+
+class _NoConnection:
+    def __enter__(self) -> "_NoConnection":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        pass
+
+
+def test_both_loads_go_through_the_reader_and_decide_the_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reader that is quiet before and loud after: the size records both, and is noisy."""
+    monkeypatch.setattr(psycopg, "connect", lambda *a, **k: _NoConnection())
+    monkeypatch.setattr(fleet_read, "fill", lambda conn, s: datetime(2026, 12, 17, tzinfo=UTC))
+    monkeypatch.setattr(fleet_read, "table_sizes", lambda conn: {})
+    monkeypatch.setattr(fleet_read, "time_statement", lambda conn, name: 1.0)
+    monkeypatch.setattr(
+        fleet_read,
+        "explain_statement",
+        lambda conn, name: {
+            "execution_ms": 1.0,
+            "shared_hit_blocks": 0,
+            "shared_read_blocks": 0,
+            "nodes": ["Result"],
+            "plan": {},
+        },
+    )
+    monkeypatch.setattr(fleet_read, "time_read", lambda conn: (1.0, None))
+    monkeypatch.setattr(fleet_read, "observed_figures", lambda snapshot: {})
+    monkeypatch.setattr(fleet_read, "expected_figures", lambda s: {})
+    readings = iter([[1.0, 1.0, 1.0], [9.5, 2.0, 1.0]])
+    measurement = fleet_read.measure_size(
+        _NoServer(),  # type: ignore[arg-type]
+        "postgresql://unused",
+        fleet_read.shape(400),
+        runs=1,
+        warmups=0,
+        load=lambda: next(readings),
+    )
+    assert measurement["load_before"] == [1.0, 1.0, 1.0]
+    assert measurement["load_after"] == [9.5, 2.0, 1.0]
+    assert measurement["noisy"] is True
+    assert next(readings, None) is None  # read exactly twice
 
 
 def _with_loads(before: list[float], after: list[float], flag: object) -> dict[str, Any]:

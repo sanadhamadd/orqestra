@@ -117,9 +117,11 @@ COLD_SERVER = "server restart"
 COLD_FIRST_RUN = "first run after the fill"
 READ = "read"
 EXIT_OVER_BUDGET = 4
+# The same limit the shared test-lock scripts use: they start a heavy run only while the
+# 1-minute load is below 8, so a size measured above it ran alongside other heavy work.
 NOISY_LOAD = 8.0
 """A size whose 1-minute load average was above this before or after it is noisy: other
-work shared the machine, so its figures may be contaminated (the test locks' limit)."""
+work shared the machine, so its figures may be contaminated."""
 # Every tracked page ends with the repository's one line (tests/unit/test_copyright_line.py).
 COPYRIGHT = "<!-- Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE. -->"
 FAILURE_KINDS = ("transient", "permanent", "unclassified")
