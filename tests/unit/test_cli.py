@@ -1,5 +1,6 @@
 import argparse
 import dataclasses
+import errno
 import io
 import json
 import os
@@ -1871,6 +1872,58 @@ def test_the_timing_check_is_exact_at_its_boundary(
     job_output(capsys, policy_argv(tmp_path, fleet=fleet), code)
 
 
+# One ambiguous amount ("two"): one call, before retries.
+ONE_CALL: dict[str, Any] = INVOICE | {"total": 10}
+
+
+def test_the_largest_task_sizes_the_fleet_not_the_smallest(
+    job_env: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A small task (1 call, worst case 2) and a large one (3 calls, worst case 6).
+
+    Route cheap's cap of 4 lies between the two worst cases and the attempt cap of
+    6 fits the large one, so only cheap is short. Sizing by the smallest task would
+    accept this submission.
+    """
+    Database(job_env, allowed=False)
+    tasks = [
+        {"task_key": "small", "payload": {"offset": 0, "items": [ONE_CALL]}, "max_attempts": 1},
+        {
+            "task_key": "large",
+            "payload": {"offset": 1, "items": [INVOICE, ONE_CALL]},
+            "max_attempts": 1,
+        },
+    ]
+    error = job_output(capsys, policy_argv(tmp_path, tasks=tasks), 1)["error"]
+    assert error == (
+        "the fleet in --routes cannot serve the routing policy: "
+        "cap_below_worst_case (route cheap, needs 6)"
+    )
+
+
+def test_the_timing_check_uses_the_fleet_files_timeouts_not_the_policys(
+    job_env: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The policy allows strong 40 s; the fleet runs it at 30 s, which the policy accepts.
+
+    With the fleet's timeouts the attempt takes 6 x (30 s + 2 x 15 s) = 360 s, which fits
+    365 s - 5 s = 360 s exactly. With the policy's it would take 6 x (40 s + 2 x 15 s) =
+    420 s, which does not. The submission is accepted and the job stored.
+    """
+    db = Database(job_env)
+    policy = POLICY | {
+        "routes": [
+            {"route_id": "cheap", "timeout_s": 20, "max_calls_per_attempt": 4},
+            {"route_id": "strong", "timeout_s": 40},
+        ]
+    }
+    fleet = FLEET | {"execution_timeout_ms": 365_000}
+    out = job_output(capsys, policy_argv(tmp_path, policy=policy, fleet=fleet), 0)
+    assert out["routing"]["policy_sha256"] == policy_sha256(parse_policy(policy))
+    (stored,) = db.submissions
+    assert stored.kind == "invoice_verification"
+
+
 def test_a_task_with_no_ambiguous_amount_needs_no_calls(
     job_env: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -2113,12 +2166,12 @@ def test_job_usage_by_route_with_a_cap_reads_report_routes_and_check_together(
     reads: list[tuple[uuid.UUID, int]] = []
 
     def read(
-        conn: object, job_id: uuid.UUID, cap: int
+        conn: object, job_id: uuid.UUID, *, cap: int
     ) -> tuple[JobUsageReport, RouteUsageReport, CallBudgetCheck]:
         reads.append((job_id, cap))
         return REPORT, ROUTES, POLICY_CHECK
 
-    job_env.setattr(cli, "_route_budget_read", read)
+    job_env.setattr(cli, "read_job_route_budget", read)
     argv = ["job", "usage", str(JOB_ID), "--by-route", "--max-provider-calls-per-attempt", "9"]
     out = job_output(capsys, argv, 0)
     assert out == EXPECTED_USAGE | {
@@ -2450,6 +2503,7 @@ def test_the_claim_lookback_is_never_shorter_than_the_unclaimed_threshold(
         "deadline_margin_share": cli.FLEET_DEADLINE_MARGIN_SHARE,
         "timeout": timedelta(seconds=7),
     }
+    assert short["deadline_margin_share"] == 0.1  # the documented share, not only the constant
     assert (long["window"], long["timeout"]) == (timedelta(hours=1), cli.FLEET_TIMEOUT)
 
 
@@ -2465,12 +2519,50 @@ def test_the_claim_lookback_is_never_shorter_than_the_unclaimed_threshold(
 def test_the_fleet_connection_is_bounded_by_the_timeout(
     monkeypatch: pytest.MonkeyPatch, url: str, arguments: list[str], connect_timeout: int | None
 ) -> None:
+    monkeypatch.delenv("PGCONNECT_TIMEOUT", raising=False)
     monkeypatch.setenv("ORQESTRA_DATABASE_URL", url)
     fleet = Fleet(monkeypatch)
     assert main(["fleet", "status", *arguments]) == 0
     (connected,) = fleet.connects
     assert connected.get("connect_timeout") == connect_timeout
     assert connected["autocommit"] is True
+
+
+@pytest.mark.parametrize(
+    ("pgconnect_timeout", "connect_timeout"),
+    [
+        (None, 5),  # unset: derived from --timeout
+        ("30", None),  # set: the operator's own setting wins
+        ("0", None),  # libpq's "wait forever" is the operator's choice too
+        ("", 5),  # empty counts as unset, as libpq treats it
+    ],
+)
+def test_pgconnect_timeout_set_and_non_empty_turns_the_derived_connect_timeout_off(
+    job_env: pytest.MonkeyPatch, pgconnect_timeout: str | None, connect_timeout: int | None
+) -> None:
+    if pgconnect_timeout is None:
+        job_env.delenv("PGCONNECT_TIMEOUT", raising=False)
+    else:
+        job_env.setenv("PGCONNECT_TIMEOUT", pgconnect_timeout)
+    fleet = Fleet(job_env)
+    assert main(["fleet", "status"]) == 0
+    (connected,) = fleet.connects
+    assert connected.get("connect_timeout") == connect_timeout
+
+
+@pytest.mark.parametrize("command", [["status"], ["metrics"]])
+def test_the_timeout_help_names_both_connect_settings_and_wait_forever(
+    capsys: pytest.CaptureFixture[str], command: list[str]
+) -> None:
+    with pytest.raises(SystemExit):
+        main(["fleet", *command, "--help"])
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert (
+        "each statement's timeout, and the connect timeout too unless ORQESTRA_DATABASE_URL "
+        "sets connect_timeout or PGCONNECT_TIMEOUT is set; PGCONNECT_TIMEOUT=0 (libpq: wait "
+        "forever) leaves the connection unbounded while --timeout still bounds each statement "
+        "(default PT5S)"
+    ) in help_text
 
 
 @pytest.mark.parametrize("command", [["status", "--check"], ["metrics"]])
@@ -2595,6 +2687,26 @@ def test_a_refused_read_leaves_the_output_file_untouched(
     target = tmp_path / "orqestra.prom"
     target.write_text("old\n", encoding="utf-8")
     assert main(["fleet", "metrics", "--output", str(target)]) == 1
+    assert target.read_text(encoding="utf-8") == "old\n"
+    assert _leftovers(tmp_path) == []
+
+
+def test_a_failed_fsync_keeps_the_old_file_and_leaves_no_temporary_file(
+    job_env: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    Fleet(job_env)
+    target = tmp_path / "orqestra.prom"
+    target.write_text("old\n", encoding="utf-8")
+
+    def failing_fsync(fd: int) -> None:
+        raise OSError(errno.EIO, "Input/output error")
+
+    job_env.setattr(os, "fsync", failing_fsync)
+    assert main(["fleet", "metrics", "--output", str(target)]) == 1
+    assert json.loads(capsys.readouterr().out) == {
+        "status": "error",
+        "error": "cannot write --output: Input/output error",
+    }
     assert target.read_text(encoding="utf-8") == "old\n"
     assert _leftovers(tmp_path) == []
 
