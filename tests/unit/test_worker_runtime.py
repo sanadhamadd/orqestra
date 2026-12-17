@@ -14,6 +14,7 @@ import pytest
 from psycopg import errors, pq
 from psycopg.conninfo import conninfo_to_dict
 
+from orqestra.calls.route_policy import RoutePolicy, RoutingPolicy
 from orqestra.domain.errors import TransientError
 from orqestra.domain.jobs import (
     Attempt,
@@ -63,6 +64,7 @@ from orqestra.worker.runtime import (
     supervisor_conninfo,
 )
 from orqestra.worker.settings import WorkerSettings
+from orqestra.worker.usage import UsageSink
 
 pytestmark = pytest.mark.unit
 
@@ -2248,6 +2250,188 @@ def test_combine_input_keys_keeps_the_payload_s_order() -> None:
         "s0-0",
         "s0-1",
     )
+
+
+# --- the claim-time routing policy check (DEC-090) -------------------------------------
+
+READER = RoutePolicy("reader", 20, max_calls_per_attempt=4)
+FITTING = RoutingPolicy((READER,), 6, 0)
+TIMEOUTS = {"reader": timedelta(seconds=20)}
+
+
+def sink(kinds: tuple[str, ...] = ("k",)) -> UsageSink:
+    return UsageSink(kinds, {"reader": "provider-a"}, {"reader": "model-a"}, "prompt-v1")
+
+
+def with_sink(
+    harness: Harness,
+    usage: UsageSink | None,
+    route_timeouts: dict[str, timedelta] | None = None,
+) -> Worker:
+    """Rebuild the harness's worker with ``usage`` and ``route_timeouts``; kind ``j`` runs
+    the same handler as ``k``."""
+    handler = harness.worker._registry["k"]
+    harness.worker = Worker(
+        registry=HandlerRegistry({"k": handler, "j": handler}),
+        settings=SETTINGS,
+        connect=harness.worker._connect,
+        worker_id="worker-1",
+        clock=harness.clock,
+        watchdog=harness.watchdog,
+        terminate=terminate,
+        usage=usage,
+        route_timeouts=route_timeouts,
+    )
+    return harness.worker
+
+
+def claimed(harness: Harness, policy: Callable[..., Any]) -> list[Any]:
+    """Claim one task of kind ``k`` whose policy read is ``policy``; the reads it made."""
+    reads: list[Any] = []
+
+    def read(conn: Any, job_id: uuid.UUID) -> Any:
+        reads.append(job_id)
+        return policy(conn, job_id)
+
+    harness.monkeypatch.setattr(runtime, "claim_next_attempt", lambda *a, **k: attempt())
+    harness.monkeypatch.setattr(runtime, "get_task", lambda *a, **k: ClaimedTask())
+    harness.monkeypatch.setattr(runtime, "get_job", lambda *a, **k: ClaimedJob())
+    harness.monkeypatch.setattr(runtime, "read_routing_policy", read)
+    harness.worker._claim()
+    return reads
+
+
+def started_context(harness: Harness) -> TaskContext:
+    running = running_of(harness.worker)
+    harness.gate.set()
+    assert running.done.wait(10)
+    (ctx,) = harness.contexts
+    return ctx
+
+
+@pytest.mark.parametrize(
+    ("route_timeouts", "usage", "error", "words"),
+    [
+        (TIMEOUTS, None, ValueError, "needs a usage sink"),
+        ({"writer": timedelta(seconds=5)}, sink(), ValueError, "does not map"),
+        ({"reader": timedelta(0)}, sink(), ValueError, "route call timeout"),
+        ({"reader": 20}, sink(), TypeError, "route call timeout"),
+        ([("reader", timedelta(seconds=5))], sink(), TypeError, "must map route ids"),
+    ],
+)
+def test_route_timeouts_are_checked_when_the_worker_is_built(
+    harness: Harness, route_timeouts: Any, usage: UsageSink | None, error: type, words: str
+) -> None:
+    with pytest.raises(error, match=words) as raised:
+        with_sink(harness, usage, route_timeouts)
+    assert "writer" not in str(raised.value)  # no message quotes a route id
+
+
+def test_route_timeouts_are_copied_read_only(harness: Harness) -> None:
+    given = dict(TIMEOUTS)
+    worker = with_sink(harness, sink(), given)
+    given["reader"] = timedelta(hours=1)
+    assert worker._route_timeouts == TIMEOUTS
+    with pytest.raises(TypeError):
+        worker._route_timeouts["reader"] = timedelta(seconds=1)  # type: ignore[index]
+
+
+@pytest.mark.parametrize("usage", [None, "other kind"])
+def test_a_worker_without_a_sink_for_the_kind_reads_no_policy(
+    harness: Harness, usage: str | None
+) -> None:
+    if usage is not None:
+        with_sink(harness, sink(kinds=("j",)))  # a sink that covers another kind only
+    reads = claimed(harness, raising(AssertionError("read")))
+    assert reads == []
+    assert started_context(harness).routing_policy is None
+
+
+def test_a_policy_that_fits_reaches_the_handler(harness: Harness) -> None:
+    with_sink(harness, sink(), TIMEOUTS)
+    reads = claimed(harness, lambda *a: FITTING)
+    assert reads == [ClaimedTask.job_id]
+    assert started_context(harness).routing_policy == FITTING
+
+
+def test_a_sink_job_without_a_policy_runs_as_before(harness: Harness) -> None:
+    with_sink(harness, sink(), TIMEOUTS)
+    assert claimed(harness, lambda *a: None) == [ClaimedTask.job_id]
+    assert started_context(harness).routing_policy is None
+
+
+@pytest.mark.parametrize(
+    ("timeouts", "policy", "error_type", "route"),
+    [
+        (None, FITTING, "RouteUnavailable", "reader"),  # no timeout for the route here
+        ({"reader": timedelta(seconds=21)}, FITTING, "RoutingPolicyExceedsTiming", "reader"),
+        (
+            TIMEOUTS,
+            RoutingPolicy((RoutePolicy("reader", 20),), 200, 0),  # 200 x 20 s > 10 min
+            "RoutingPolicyExceedsTiming",
+            None,
+        ),
+    ],
+)
+def test_a_policy_the_worker_cannot_serve_runs_the_refusing_handler(
+    harness: Harness,
+    timeouts: dict[str, timedelta] | None,
+    policy: RoutingPolicy,
+    error_type: str,
+    route: str | None,
+) -> None:
+    with_sink(harness, sink(), timeouts)
+    claimed(harness, lambda *a: policy)
+    running = running_of(harness.worker)
+    assert running.done.wait(10)
+    assert harness.contexts == []  # the registered handler never ran
+    (outcome,) = running.outcome
+    assert isinstance(outcome, AttemptFailed)
+    assert outcome.kind is FailureKind.PERMANENT
+    assert outcome.error_type == f"orqestra.worker.handlers.{error_type}"
+    message = outcome.error_message or ""
+    assert "worker-1" in message
+    assert ("route 'reader'" in message) is (route is not None)
+    assert "20" not in message  # no policy value
+
+
+def test_a_stop_latched_after_the_policy_read_holds_the_attempt_unstarted(
+    harness: Harness,
+) -> None:
+    with_sink(harness, sink(), TIMEOUTS)
+
+    def read_then_stop(*args: Any) -> RoutingPolicy:
+        harness.worker.request_stop()  # requested while the read runs
+        return FITTING
+
+    claimed(harness, read_then_stop)
+    assert harness.worker._schedule.running is None  # the handler never started
+    assert harness.contexts == []
+    assert harness.deadline() is None
+    assert harness.worker._schedule.claim_due == 100.0 + 30.0  # held until its lease ends
+
+
+def test_a_failed_policy_read_holds_the_attempt(harness: Harness) -> None:
+    with_sink(harness, sink(), TIMEOUTS)
+    claimed(harness, raising(psycopg.OperationalError("lost")))
+    assert harness.worker._schedule.running is None
+    assert harness.deadline() is None
+    assert harness.worker._schedule.claim_due == 100.0 + 30.0
+
+
+def test_a_policy_read_past_its_bound_ends_the_process(harness: Harness) -> None:
+    with_sink(harness, sink(), TIMEOUTS)
+    claimed(harness, stalls_then(harness, lambda: FITTING))
+    (expiry,) = harness.expiries
+    assert expiry.guard is Guard.OPERATION
+    assert expiry.context["operation"] == "read_policy"
+
+
+def test_a_stored_policy_that_does_not_check_is_a_defect(harness: Harness) -> None:
+    with_sink(harness, sink(), TIMEOUTS)
+    with pytest.raises(Terminated) as ended:
+        claimed(harness, raising(ValueError("label")))
+    assert (ended.value.code, ended.value.event) == (ExitCode.DEFECT, "routing_policy_unreadable")
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

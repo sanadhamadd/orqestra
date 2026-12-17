@@ -146,6 +146,8 @@ def running_worker(
     handlers: Mapping[str, Registered],
     settings: WorkerSettings = SETTINGS,
     usage: UsageSink | None = None,
+    route_timeouts: Mapping[str, timedelta] | None = None,
+    worker_id: str | None = None,
 ) -> Iterator[Probe]:
     expiries: list[Expiry] = []
     terminations: list[tuple[ExitCode, str]] = []
@@ -161,6 +163,8 @@ def running_worker(
         watchdog=Watchdog(terminate=expiries.append),
         terminate=terminate,
         usage=usage,
+        route_timeouts=route_timeouts,
+        worker_id=worker_id,
     )
     failures: list[BaseException] = []
 
