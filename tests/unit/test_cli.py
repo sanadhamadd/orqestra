@@ -1,6 +1,9 @@
+import argparse
 import dataclasses
 import io
 import json
+import os
+import stat
 import sys
 import uuid
 from datetime import UTC, datetime, timedelta, timezone
@@ -21,6 +24,14 @@ from orqestra.aggregation.budget import (
     check_call_budget,
     check_policy_call_budget,
 )
+from orqestra.aggregation.fleet import (
+    FleetHealth,
+    FleetSnapshot,
+    FleetThresholds,
+    KindQueue,
+    assess,
+)
+from orqestra.aggregation.fleet_metrics import render_openmetrics
 from orqestra.aggregation.invoice import WrongJobKindError
 from orqestra.aggregation.usage import (
     AttemptCapture,
@@ -2285,6 +2296,326 @@ def test_job_status_prints_the_shared_data_size_only_when_there_is_some(
     db.verified = 0  # one schema check per command
     shared = job_output(capsys, ["job", "status", str(JOB_ID)], 0)
     assert shared == plain | {"shared_data_bytes": 42}
+
+
+# --- fleet status / fleet metrics (PLAN-X1) ------------------------------------------------
+
+FLEET_NOW = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
+FLEET_KIND = "invoice_verification"
+
+
+def fleet_snapshot(shape: str, window: timedelta, claim_lookback: timedelta) -> FleetSnapshot:
+    """A snapshot as the read would give it: healthy, with a warning only, or with an error."""
+    queues: tuple[KindQueue, ...] = ()
+    claimed: frozenset[str] = frozenset()
+    if shape == "warning":  # claimed, but its oldest eligible task waits past queue_age_s
+        queues, claimed = (KindQueue(FLEET_KIND, 1, 1, 2000.0),), frozenset({FLEET_KIND})
+    elif shape == "error":  # nothing claimed it within the look-back: kind_unclaimed
+        queues = (KindQueue(FLEET_KIND, 1, 1, 2000.0),)
+    return FleetSnapshot(
+        read_at=FLEET_NOW,
+        window_s=window.total_seconds(),
+        claim_lookback_s=max(window, claim_lookback).total_seconds(),
+        deadline_margin_share=0.1,
+        queues=queues,
+        claimed_kinds=claimed,
+    )
+
+
+class Fleet:
+    """Stands in for PostgreSQL and the read: records how the fleet commands connected and read."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, shape: str = "healthy") -> None:
+        self.shape = shape
+        self.connects: list[dict[str, Any]] = []
+        self.reads: list[dict[str, Any]] = []
+        self.fail: Exception | None = None
+        monkeypatch.setattr(psycopg, "connect", self._connect)
+        monkeypatch.setattr(cli, "verify_current", lambda conn: None)
+        monkeypatch.setattr(cli, "read_fleet_snapshot", self._read)
+
+    def _connect(self, dsn: str, **kwargs: Any) -> "Fleet":
+        self.connects.append({"dsn": dsn, **kwargs})
+        return self
+
+    def __enter__(self) -> "Fleet":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        pass
+
+    def _read(self, conn: object, **kwargs: Any) -> FleetSnapshot:
+        self.reads.append(kwargs)
+        if self.fail is not None:
+            raise self.fail
+        return fleet_snapshot(self.shape, kwargs["window"], kwargs["claim_lookback"])
+
+    def health(self) -> FleetHealth:
+        return assess(fleet_snapshot(self.shape, cli.FLEET_WINDOW, timedelta(minutes=15)))
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("PT15M", timedelta(minutes=15)),
+        ("PT1H30M", timedelta(hours=1, minutes=30)),
+        ("PT5S", timedelta(seconds=5)),
+        ("PT0.5S", timedelta(milliseconds=500)),
+        ("PT2H", timedelta(hours=2)),
+        ("PT1H0M0S", timedelta(hours=1)),
+    ],
+)
+def test_a_fleet_duration_is_an_iso_8601_time(text: str, expected: timedelta) -> None:
+    assert cli.iso_duration(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("", "ISO 8601"),
+        ("PT", "ISO 8601"),
+        ("P1D", "ISO 8601"),
+        ("P1DT1H", "ISO 8601"),
+        ("900", "ISO 8601"),
+        ("pt15m", "ISO 8601"),
+        ("PT1.5M", "ISO 8601"),
+        ("PT-5S", "ISO 8601"),
+        ("PT15M ", "ISO 8601"),
+        ("PT0S", "longer than zero"),
+        ("PT0M0S", "longer than zero"),
+        ("PT" + "9" * 30 + "H", "too long"),
+        ("PT" + "9" * 400 + "S", "too long"),
+    ],
+)
+def test_a_fleet_duration_is_refused_without_repeating_it(text: str, message: str) -> None:
+    with pytest.raises(argparse.ArgumentTypeError, match=message) as refused:
+        cli.iso_duration(text)
+    # The fixed examples in the message are not an echo: only a longer text could be.
+    assert len(text) <= 3 or text not in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    ("shape", "arguments", "code"),
+    [
+        ("healthy", [], 0),
+        ("healthy", ["--check"], 0),
+        ("warning", [], 0),
+        ("warning", ["--check"], 0),  # --severity defaults to error
+        ("warning", ["--check", "--severity", "error"], 0),
+        ("warning", ["--check", "--severity", "warning"], cli.EXIT_FINDINGS),
+        ("error", [], 0),  # without --check, findings never change the exit code
+        ("error", ["--check"], cli.EXIT_FINDINGS),
+        ("error", ["--check", "--severity", "warning"], cli.EXIT_FINDINGS),
+    ],
+)
+def test_fleet_status_prints_the_health_and_exits_by_the_check(
+    job_env: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    shape: str,
+    arguments: list[str],
+    code: int,
+) -> None:
+    fleet = Fleet(job_env, shape)
+    assert main(["fleet", "status", *arguments]) == code
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0]) == {
+        "status": "ok",
+        **json.loads(json.dumps(fleet.health().as_dict())),
+    }
+
+
+def test_fleet_status_refuses_a_severity_without_check(
+    job_env: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fleet = Fleet(job_env)
+    with pytest.raises(SystemExit) as exc:
+        main(["fleet", "status", "--severity", "warning"])
+    assert exc.value.code == 2
+    assert "--severity applies only with --check" in capsys.readouterr().err
+    assert fleet.connects == []
+
+
+@pytest.mark.parametrize(("command"), [["status"], ["metrics"]])
+def test_the_claim_lookback_is_never_shorter_than_the_unclaimed_threshold(
+    job_env: pytest.MonkeyPatch, command: list[str]
+) -> None:
+    fleet = Fleet(job_env)
+    assert main(["fleet", *command, "--window", "PT1M", "--timeout", "PT7S"]) == 0
+    assert main(["fleet", *command, "--window", "PT1H"]) == 0
+    short, long = fleet.reads
+    assert short == {
+        "window": timedelta(minutes=1),
+        "claim_lookback": timedelta(seconds=FleetThresholds().unclaimed_after_s),
+        "deadline_margin_share": cli.FLEET_DEADLINE_MARGIN_SHARE,
+        "timeout": timedelta(seconds=7),
+    }
+    assert (long["window"], long["timeout"]) == (timedelta(hours=1), cli.FLEET_TIMEOUT)
+
+
+@pytest.mark.parametrize(
+    ("url", "arguments", "connect_timeout"),
+    [
+        (URL, [], 5),
+        (URL, ["--timeout", "PT0.2S"], 1),
+        (URL, ["--timeout", "PT2.5S"], 3),
+        (f"{URL}?connect_timeout=30", [], None),  # the URL's own setting wins
+    ],
+)
+def test_the_fleet_connection_is_bounded_by_the_timeout(
+    monkeypatch: pytest.MonkeyPatch, url: str, arguments: list[str], connect_timeout: int | None
+) -> None:
+    monkeypatch.setenv("ORQESTRA_DATABASE_URL", url)
+    fleet = Fleet(monkeypatch)
+    assert main(["fleet", "status", *arguments]) == 0
+    (connected,) = fleet.connects
+    assert connected.get("connect_timeout") == connect_timeout
+    assert connected["autocommit"] is True
+
+
+@pytest.mark.parametrize("command", [["status", "--check"], ["metrics"]])
+def test_a_fleet_command_without_a_database_url_is_refused(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], command: list[str]
+) -> None:
+    monkeypatch.delenv("ORQESTRA_DATABASE_URL", raising=False)
+    fleet = Fleet(monkeypatch)
+    assert main(["fleet", *command]) == 1
+    assert json.loads(capsys.readouterr().out) == {
+        "status": "error",
+        "error": "ORQESTRA_DATABASE_URL is not set",
+    }
+    assert fleet.connects == []
+
+
+def test_an_unreachable_database_fails_the_check_and_names_no_secret(
+    job_env: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R8: a read that failed is never reported as healthy, nor as a finding."""
+    fleet = Fleet(job_env)
+    fleet.fail = psycopg.OperationalError(f"connection to {URL} failed")
+    assert main(["fleet", "status", "--check"]) == 1
+    out = capsys.readouterr().out
+    assert SECRET not in out
+    assert json.loads(out) == {
+        "status": "error",
+        "error": "the database request failed (OperationalError)",
+    }
+
+
+def test_an_inconsistent_snapshot_is_refused_without_quoting_a_kind(
+    job_env: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fleet = Fleet(job_env)
+    fleet.fail = ValueError(f"{FLEET_KIND} lists a key twice")
+    assert main(["fleet", "status", "--check"]) == 1
+    assert json.loads(capsys.readouterr().out) == {
+        "status": "error",
+        "error": "the fleet read gave an inconsistent snapshot",
+    }
+
+
+def test_fleet_metrics_prints_openmetrics_text(
+    job_env: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fleet = Fleet(job_env, "error")
+    assert main(["fleet", "metrics"]) == 0  # metrics has no check: findings are figures
+    out = capsys.readouterr().out
+    assert out == render_openmetrics(fleet.health())
+    assert out.endswith("# EOF\n")
+
+
+def _leftovers(directory: Path) -> list[str]:
+    return sorted(p.name for p in directory.iterdir() if p.name.endswith(".tmp"))
+
+
+@pytest.mark.parametrize(("umask", "mode"), [(0o022, 0o644), (0o077, 0o600), (0o002, 0o664)])
+def test_fleet_metrics_writes_a_new_file_with_the_mode_the_umask_allows(
+    job_env: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    umask: int,
+    mode: int,
+) -> None:
+    fleet = Fleet(job_env)
+    target = tmp_path / "orqestra.prom"
+    previous = os.umask(umask)
+    try:
+        assert main(["fleet", "metrics", "--output", str(target)]) == 0
+    finally:
+        os.umask(previous)
+    assert capsys.readouterr().out == ""
+    assert target.read_text(encoding="utf-8") == render_openmetrics(fleet.health())
+    assert stat.S_IMODE(target.stat().st_mode) == mode
+    assert _leftovers(tmp_path) == []
+
+
+def test_fleet_metrics_keeps_an_existing_files_mode(
+    job_env: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    fleet = Fleet(job_env)
+    target = tmp_path / "orqestra.prom"
+    target.write_text("old\n", encoding="utf-8")
+    target.chmod(0o600)
+    assert main(["fleet", "metrics", "--output", str(target)]) == 0
+    assert target.read_text(encoding="utf-8") == render_openmetrics(fleet.health())
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert _leftovers(tmp_path) == []
+
+
+def test_a_failed_write_leaves_the_file_as_it_was_and_no_temporary_file(
+    job_env: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    Fleet(job_env)
+    target = tmp_path / "orqestra.prom"
+    target.write_text("old\n", encoding="utf-8")
+    written: list[str] = []
+
+    def refuse(source: Any, destination: Any) -> NoReturn:
+        written.append(Path(source).name)
+        raise PermissionError(13, "Permission denied")
+
+    job_env.setattr(os, "replace", refuse)
+    assert main(["fleet", "metrics", "--output", str(target)]) == 1
+    assert json.loads(capsys.readouterr().out) == {
+        "status": "error",
+        "error": "cannot write --output: Permission denied",
+    }
+    assert target.read_text(encoding="utf-8") == "old\n"
+    (temporary,) = written
+    assert temporary.startswith(".orqestra.prom.")
+    assert temporary.endswith(".tmp")  # never *.prom, which a textfile collector would read
+    assert _leftovers(tmp_path) == []
+
+
+def test_a_refused_read_leaves_the_output_file_untouched(
+    job_env: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    fleet = Fleet(job_env)
+    fleet.fail = psycopg.OperationalError("down")
+    target = tmp_path / "orqestra.prom"
+    target.write_text("old\n", encoding="utf-8")
+    assert main(["fleet", "metrics", "--output", str(target)]) == 1
+    assert target.read_text(encoding="utf-8") == "old\n"
+    assert _leftovers(tmp_path) == []
+
+
+def test_a_missing_output_directory_is_refused(
+    job_env: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    Fleet(job_env)
+    assert main(["fleet", "metrics", "--output", str(tmp_path / "absent" / "x.prom")]) == 1
+    assert json.loads(capsys.readouterr().out)["error"].startswith("cannot write --output:")
+
+
+def test_the_fleet_help_names_the_commands_and_the_prom_suffix(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit):
+        main(["fleet", "metrics", "--help"])
+    assert "*.prom" in " ".join(capsys.readouterr().out.split())
+    with pytest.raises(SystemExit):
+        main(["--help"])
+    assert "fleet" in capsys.readouterr().out
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

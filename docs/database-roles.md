@@ -119,6 +119,12 @@ role may set, so it needs no grant. Never make it a role or database default (`A
   server's CA certificate to the address. Without it, libpq falls back to an unencrypted, unverified
   connection when the server allows one.
 
+## Monitoring
+
+`orqestra fleet status` and `orqestra fleet metrics` ([docs/observability.md](observability.md)) only read, and run
+as `orqestra_app` with the grants above. A separate read-only monitoring role is an open question, so none is
+documented here.
+
 ## What this protects, and what it does not
 
 With these roles, a compromised worker host, or a bug in a task handler that lets an attacker run code,
