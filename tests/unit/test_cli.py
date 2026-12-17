@@ -16,18 +16,26 @@ from pydantic import SecretStr
 
 import orqestra
 from orqestra import cli
-from orqestra.aggregation.budget import CallBudgetCheck, check_call_budget
+from orqestra.aggregation.budget import (
+    CallBudgetCheck,
+    check_call_budget,
+    check_policy_call_budget,
+)
 from orqestra.aggregation.invoice import WrongJobKindError
 from orqestra.aggregation.usage import (
     AttemptCapture,
     JobUsageReport,
     ProvenanceUsage,
+    RouteUsage,
+    RouteUsageReport,
+    TokenTotal,
     UnitTotal,
     UsageAnomaly,
     UsageAnomalyCode,
     UsageFinality,
 )
 from orqestra.calls.recording import MAX_CALL_SEQ
+from orqestra.calls.route_policy import ESTIMATE_LABEL, parse_policy, policy_sha256
 from orqestra.cli import main
 from orqestra.config import Settings
 from orqestra.domain.jobs import Job, JobProgress, JobStatus, JobSubmission, JsonValue
@@ -1566,6 +1574,599 @@ def test_job_result_refuses_an_unknown_job(
     Database(job_env)
     output = job_output(capsys, ["job", "result", str(JOB_ID)], 1)
     assert output == {"status": "error", "error": f"job {JOB_ID} not found"}
+
+
+# --- routing policy, caps and reporting (P2-6) ------------------------------------------
+
+POLICY: dict[str, Any] = {
+    "version": 1,
+    "routes": [
+        {"route_id": "cheap", "timeout_s": 20, "max_calls_per_attempt": 4},
+        {"route_id": "strong", "timeout_s": 30},
+    ],
+    "max_calls_per_attempt": 6,
+    "retries_per_call": 1,
+}
+FLEET: dict[str, Any] = {
+    "version": 1,
+    "routes": {
+        "cheap": {"provider": "openrouter", "model": "vendor/a", "timeout_ms": 20_000},
+        "strong": {"provider": "openrouter", "model": "vendor/b", "timeout_ms": 30_000},
+    },
+    "execution_timeout_ms": 600_000,
+    "fence_margin_ms": 5_000,
+    "usage_handoff_bound_ms": 15_000,
+    "db_operation_timeout_ms": 5_000,
+}
+PRICES: dict[str, Any] = {
+    "version": 1,
+    "per_call_ceiling_usd": {"cheap": "0.0004", "strong": "0.002"},
+}
+# Two ambiguous amounts ("two" and "ten"): two calls, before retries.
+INVOICE: dict[str, Any] = {
+    "invoice_id": "INV-1",
+    "lines": [{"line_id": "L1", "quantity": "two", "unit_amount": 5}],
+    "total": "ten",
+}
+# The largest task makes 2 calls (a malformed item makes none): 2 x (1 + 1 retry) = 4.
+POLICY_TASKS: list[dict[str, Any]] = [
+    {"task_key": "b0", "payload": {"offset": 0, "items": [INVOICE]}, "max_attempts": 3},
+    {"task_key": "b1", "payload": {"offset": 1, "items": [INVOICE, "x"]}, "max_attempts": 2},
+]
+
+
+def json_file(tmp_path: Path, name: str, content: object) -> str:
+    path = tmp_path / name
+    path.write_text(content if isinstance(content, str) else json.dumps(content), "utf-8")
+    return str(path)
+
+
+def policy_argv(
+    tmp_path: Path,
+    *options: str,
+    policy: object = POLICY,
+    fleet: object = FLEET,
+    tasks: object = POLICY_TASKS,
+    kind: str = "invoice_verification",
+) -> list[str]:
+    return [
+        "job",
+        "submit",
+        "--kind",
+        kind,
+        "--routing-policy",
+        json_file(tmp_path, "policy.json", policy),
+        "--routes",
+        json_file(tmp_path, "fleet.json", fleet),
+        *options,
+        tasks_file(tmp_path, tasks),
+    ]
+
+
+def test_a_routing_policy_is_checked_then_stored_with_the_job(
+    job_env: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = Database(job_env)
+    out = job_output(capsys, policy_argv(tmp_path), 0)
+    assert out["routing"] == {
+        "policy_sha256": policy_sha256(parse_policy(POLICY)),
+        "worst_case_calls": {"attempt": 4, "routes": {"cheap": 4, "strong": 4}},
+        "estimate": None,
+    }
+    assert set(out) - {"routing"} == {
+        "status",
+        "job_id",
+        "kind",
+        "idempotency_key",
+        "created",
+        "created_at",
+    }
+    ((submission,),) = [tuple(db.submissions)]
+    assert submission.routing_policy == parse_policy(POLICY)
+
+
+def test_a_submission_without_a_policy_prints_and_sends_exactly_what_it_did(
+    job_env: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = Database(job_env)
+    out = job_output(capsys, job_argv(tmp_path, ["submit"]), 0)
+    assert "routing" not in out
+    assert db.submissions[0].routing_policy is None
+
+
+def test_the_estimate_is_printed_labelled_and_never_sent(
+    job_env: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = Database(job_env)
+    prices = json_file(tmp_path, "prices.json", PRICES)
+    argv = policy_argv(tmp_path, "--estimate-prices", prices, "--max-estimated-spend", "0.068")
+    out = job_output(capsys, argv, 0)
+    # Bounds: cheap 4 x 5 attempts = 20, strong (the attempt cap) 6 x 5 = 30.
+    assert out["routing"]["estimate"] == {
+        "label": ESTIMATE_LABEL,
+        "per_route": {"cheap": "0.0080", "strong": "0.060"},
+        "total": "0.0680",
+    }
+    assert ESTIMATE_LABEL == "estimate, not a charge"
+    # The submission carries the policy only: nothing about prices reaches submit_job.
+    assert dataclasses.replace(db.submissions[0], routing_policy=None) == JobSubmission(
+        "invoice_verification", db.submissions[0].tasks
+    )
+
+
+def test_an_estimate_above_the_spend_limit_is_refused_without_echoing_the_limit(
+    job_env: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    Database(job_env, allowed=False)
+    prices = json_file(tmp_path, "prices.json", PRICES)
+    argv = policy_argv(tmp_path, "--estimate-prices", prices, "--max-estimated-spend", "0.0679")
+    error = job_output(capsys, argv, 1)["error"]
+    assert error == "the estimate, not a charge is 0.0680 USD, above --max-estimated-spend"
+    assert "0.0679" not in error
+
+
+def test_a_price_file_without_a_route_of_the_policy_is_refused(
+    job_env: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    Database(job_env, allowed=False)
+    prices = json_file(
+        tmp_path, "prices.json", {"version": 1, "per_call_ceiling_usd": {"cheap": "0.0004"}}
+    )
+    error = job_output(capsys, policy_argv(tmp_path, "--estimate-prices", prices), 1)["error"]
+    assert (
+        error
+        == "--estimate-prices is refused for this policy: refused at routes[1]: missing_ceiling"
+    )
+
+
+@pytest.mark.parametrize(
+    ("options", "error"),
+    [
+        (["--routes", "f"], "--routes needs --routing-policy"),
+        (["--estimate-prices", "f"], "--estimate-prices needs --routing-policy"),
+        (["--max-estimated-spend", "1"], "--max-estimated-spend needs --routing-policy"),
+        (
+            ["--routing-policy", "f"],
+            "--routing-policy needs --routes, the fleet's routes and timing",
+        ),
+        (
+            ["--routing-policy", "f", "--routes", "f", "--max-estimated-spend", "1"],
+            "--max-estimated-spend needs --estimate-prices",
+        ),
+    ],
+)
+def test_incomplete_routing_options_are_refused_before_any_file_is_read(
+    job_env: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    options: list[str],
+    error: str,
+) -> None:
+    Database(job_env, allowed=False)
+    argv = ["job", "submit", "--kind", "invoice_verification", *options, "/nonexistent/tasks"]
+    assert job_output(capsys, argv, 1)["error"] == error
+
+
+@pytest.mark.parametrize("spend", ["NaN", "inf", "-1", "1e3", "1.", ".5", " 1", "1,5", "", "+2"])
+def test_a_spend_limit_that_is_not_plain_decimal_text_is_refused_without_echo(
+    job_env: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], spend: str
+) -> None:
+    Database(job_env, allowed=False)
+    argv = [
+        "job", "submit", "--kind", "invoice_verification", "--routing-policy", "f",
+        "--routes", "f", "--estimate-prices", "f", "--max-estimated-spend", spend,
+        "/nonexistent/tasks",
+    ]  # fmt: skip
+    error = job_output(capsys, argv, 1)["error"]
+    assert error == "--max-estimated-spend must be plain decimal text, such as 2.50"
+
+
+def test_a_routing_policy_is_refused_for_another_kind(
+    job_env: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    Database(job_env, allowed=False)
+    error = job_output(capsys, policy_argv(tmp_path, kind="supplier_totals"), 1)["error"]
+    assert error == "a routing policy is accepted only for invoice_verification jobs"
+
+
+def without_route(fleet: dict[str, Any], route_id: str) -> dict[str, Any]:
+    routes = {key: value for key, value in fleet["routes"].items() if key != route_id}
+    return fleet | {"routes": routes}
+
+
+def slower(fleet: dict[str, Any], route_id: str, timeout_ms: int) -> dict[str, Any]:
+    route = fleet["routes"][route_id] | {"timeout_ms": timeout_ms}
+    return fleet | {"routes": fleet["routes"] | {route_id: route}}
+
+
+# Three invoices of two calls each: 6 calls, 12 with the retry.
+BIG_TASKS = [{"task_key": "b", "payload": {"offset": 0, "items": [INVOICE] * 3}, "max_attempts": 1}]
+
+
+@pytest.mark.parametrize(
+    ("fleet", "tasks", "reasons"),
+    [
+        pytest.param(
+            without_route(FLEET, "strong"),
+            POLICY_TASKS,
+            "route_missing (route strong)",
+            id="missing",
+        ),
+        pytest.param(
+            slower(FLEET, "cheap", 20_001),
+            POLICY_TASKS,
+            "route_timeout_above_policy (route cheap)",
+            id="slow-route",
+        ),
+        pytest.param(
+            FLEET,
+            BIG_TASKS,
+            "cap_below_worst_case (the attempt cap, needs 12); "
+            "cap_below_worst_case (route cheap, needs 12)",
+            id="caps",
+        ),
+        # Slowest first: 6 calls on strong at 30 s + 2 x 15 s = 360 s, over 300 - 5.
+        pytest.param(
+            FLEET | {"execution_timeout_ms": 300_000},
+            POLICY_TASKS,
+            "routing_policy_exceeds_timing",
+            id="timing",
+        ),
+        pytest.param(
+            without_route(FLEET, "strong") | {"execution_timeout_ms": 1},
+            BIG_TASKS,
+            "route_missing (route strong); cap_below_worst_case (the attempt cap, needs 12); "
+            "cap_below_worst_case (route cheap, needs 12)",
+            id="every-reason-no-timing-without-a-route",
+        ),
+    ],
+)
+def test_each_reason_the_fleet_cannot_serve_the_policy_is_refused_before_the_database(
+    job_env: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    fleet: dict[str, Any],
+    tasks: object,
+    reasons: str,
+) -> None:
+    Database(job_env, allowed=False)
+    error = job_output(capsys, policy_argv(tmp_path, fleet=fleet, tasks=tasks), 1)["error"]
+    assert error == f"the fleet in --routes cannot serve the routing policy: {reasons}"
+
+
+@pytest.mark.parametrize(("execution_ms", "code"), [(365_000, 0), (364_999, 1)])
+def test_the_timing_check_is_exact_at_its_boundary(
+    job_env: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    execution_ms: int,
+    code: int,
+) -> None:
+    Database(job_env, allowed=code == 0)
+    fleet = FLEET | {"execution_timeout_ms": execution_ms}
+    job_output(capsys, policy_argv(tmp_path, fleet=fleet), code)
+
+
+def test_a_task_with_no_ambiguous_amount_needs_no_calls(
+    job_env: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    Database(job_env)
+    plain = INVOICE | {"lines": [{"line_id": "L1", "quantity": 2, "unit_amount": 5}], "total": 10}
+    tasks = [{"task_key": "b", "payload": {"offset": 0, "items": [plain]}, "max_attempts": 1}]
+    out = job_output(capsys, policy_argv(tmp_path, tasks=tasks), 0)
+    assert out["routing"]["worst_case_calls"]["attempt"] == 0
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"items": [INVOICE]},
+        {"offset": -1, "items": []},
+        {"offset": True, "items": []},
+        {"offset": 0, "items": {"secret-key": "SECRET-ITEM"}},
+        ["SECRET-ITEM"],
+    ],
+)
+def test_a_task_that_is_not_an_invoice_batch_is_refused_without_quoting_it(
+    job_env: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    payload: object,
+) -> None:
+    Database(job_env, allowed=False)
+    tasks = [POLICY_TASKS[0], {"task_key": "b", "payload": payload, "max_attempts": 1}]
+    error = job_output(capsys, policy_argv(tmp_path, tasks=tasks), 1)["error"]
+    assert error == "task 1: a routing policy needs an invoice batch payload, {offset, items}"
+
+
+def test_a_staged_job_with_a_routing_policy_is_refused(
+    job_env: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    Database(job_env, allowed=False)
+    staged = {
+        "items": [INVOICE], "batch_size": 1, "fan_in": 2, "params": {},
+        "max_result_bytes": 1024, "max_combine_input_bytes": 4096,
+    }  # fmt: skip
+    argv = policy_argv(tmp_path, "--max-attempts", "1", tasks=staged)
+    assert (
+        job_output(capsys, argv, 1)["error"] == "a routing policy is not accepted for a staged job"
+    )
+
+
+@pytest.mark.parametrize(
+    ("which", "content", "error"),
+    [
+        (
+            "policy",
+            "{SECRET-POLICY",
+            "--routing-policy is refused: refused at document: invalid_json",
+        ),
+        (
+            "policy",
+            POLICY | {"escalate_on": ["SECRET-POLICY"]},
+            "--routing-policy is refused: refused at policy: unknown_key",
+        ),
+        ("fleet", "[SECRET-FLEET", "--routes is refused: refused at document: invalid_json"),
+    ],
+)
+def test_a_bad_policy_or_fleet_file_is_refused_by_code_and_never_quoted(
+    job_env: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    which: str,
+    content: object,
+    error: str,
+) -> None:
+    Database(job_env, allowed=False)
+    argv = (
+        policy_argv(tmp_path, policy=content)
+        if which == "policy"
+        else policy_argv(tmp_path, fleet=content)
+    )
+    assert job_output(capsys, argv, 1)["error"] == error
+
+
+def test_an_unreadable_policy_file_is_named_by_its_option(
+    job_env: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    Database(job_env, allowed=False)
+    argv = policy_argv(tmp_path)
+    argv[argv.index("--routing-policy") + 1] = str(tmp_path / "absent.json")
+    assert job_output(capsys, argv, 1)["error"] == (
+        "cannot read --routing-policy: No such file or directory"
+    )
+
+
+# --- job routing ---
+
+
+class Policies:
+    def __init__(self, db: Database, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.db = db
+        self.policy: object = parse_policy(POLICY)
+        self.job: Job | None = INVOICE_JOB
+        monkeypatch.setattr(cli, "read_routing_policy", self._read)
+        monkeypatch.setattr(cli, "get_job", self._job)
+
+    def _read(self, conn: object, job_id: uuid.UUID) -> object:
+        assert self.db.verified == 1, "read before the schema check"
+        if isinstance(self.policy, Exception):
+            raise self.policy
+        return self.policy
+
+    def _job(self, conn: object, job_id: uuid.UUID) -> Job | None:
+        return self.job
+
+
+@pytest.fixture
+def policies(job_env: pytest.MonkeyPatch) -> Policies:
+    return Policies(Database(job_env), job_env)
+
+
+def test_job_routing_prints_the_stored_policy(
+    policies: Policies, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert job_output(capsys, ["job", "routing", str(JOB_ID)], 0) == {
+        "status": "ok",
+        "job_id": str(JOB_ID),
+        "policy_sha256": policy_sha256(parse_policy(POLICY)),
+        "policy": POLICY,
+    }
+
+
+def test_job_routing_exits_1_for_a_job_without_a_policy(
+    policies: Policies, capsys: pytest.CaptureFixture[str]
+) -> None:
+    policies.policy = None
+    assert job_output(capsys, ["job", "routing", str(JOB_ID)], 1)["error"] == (
+        f"job {JOB_ID} has no routing policy"
+    )
+
+
+def test_job_routing_exits_1_for_an_unknown_job(
+    policies: Policies, capsys: pytest.CaptureFixture[str]
+) -> None:
+    policies.policy, policies.job = None, None
+    assert job_output(capsys, ["job", "routing", str(JOB_ID)], 1)["error"] == (
+        f"job {JOB_ID} not found"
+    )
+
+
+def test_job_routing_reports_a_label_that_does_not_match(
+    policies: Policies, capsys: pytest.CaptureFixture[str]
+) -> None:
+    message = f"the stored routing policy of job {JOB_ID} does not match its hash"
+    policies.policy = ValueError(message)
+    assert job_output(capsys, ["job", "routing", str(JOB_ID)], 1)["error"] == message
+
+
+# --- job usage --by-route and the stored caps' budget ---
+
+
+def route_usage(
+    route_id: str, model: str | None, calls: int, answered: int, unresolved: int, missing: int
+) -> RouteUsage:
+    return RouteUsage(
+        route_id=route_id,
+        model=model,
+        calls=calls,
+        answered=answered,
+        failed=0,
+        unresolved=unresolved,
+        input_tokens=TokenTotal(120, missing),
+        output_tokens=TokenTotal(30, missing),
+        answered_without_tokens=missing,
+        reported_totals=MappingProxyType({"credits": UnitTotal(Decimal("1.75"), 2)})
+        if route_id == "cheap"
+        else NO_UNITS,
+    )
+
+
+# REPORT's 4 calls: 3 answered on cheap (one without token counts), 1 unresolved on strong.
+ROUTES = RouteUsageReport(
+    MappingProxyType(
+        {
+            ("cheap", "vendor/a"): route_usage("cheap", "vendor/a", 3, 3, 0, 1),
+            ("strong", None): route_usage("strong", None, 1, 0, 1, 0),
+        }
+    )
+)
+EXPECTED_BY_ROUTE = [
+    {
+        "route_id": "cheap",
+        "model": "vendor/a",
+        "calls": 3,
+        "answered": 3,
+        "failed": 0,
+        "unresolved": 0,
+        "input_tokens": {"total": 120, "missing": 1, "complete": False},
+        "output_tokens": {"total": 30, "missing": 1, "complete": False},
+        "answered_without_tokens": 1,
+        "tokens_partial": True,
+        "reported_totals": {"credits": {"amount": "1.75", "calls": 2}},
+    },
+    {
+        "route_id": "strong",
+        "model": None,
+        "calls": 1,
+        "answered": 0,
+        "failed": 0,
+        "unresolved": 1,
+        "input_tokens": {"total": 120, "missing": 0, "complete": True},
+        "output_tokens": {"total": 30, "missing": 0, "complete": True},
+        "answered_without_tokens": 0,
+        "tokens_partial": False,
+        "reported_totals": {},
+    },
+]
+# The policy at 3 attempts: job bound 6 x 3 = 18; cheap 4 x 3 = 12; strong 18.
+POLICY_CHECK = check_policy_call_budget(
+    REPORT, ROUTES, max_attempts_total=3, policy=parse_policy(POLICY)
+)
+
+
+def test_job_usage_by_route_adds_every_route_and_model(
+    job_env: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = Database(job_env)
+    reads: list[uuid.UUID] = []
+
+    def read(conn: object, job_id: uuid.UUID) -> tuple[JobUsageReport, RouteUsageReport]:
+        assert db.verified == 1
+        reads.append(job_id)
+        return REPORT, ROUTES
+
+    job_env.setattr(cli, "report_job_route_usage", read)
+    out = job_output(capsys, ["job", "usage", str(JOB_ID), "--by-route"], 0)
+    assert out == EXPECTED_USAGE | {"by_route": EXPECTED_BY_ROUTE}
+    assert reads == [JOB_ID]
+
+
+def test_job_usage_by_route_with_a_cap_reads_report_routes_and_check_together(
+    job_env: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    Database(job_env)
+    reads: list[tuple[uuid.UUID, int]] = []
+
+    def read(
+        conn: object, job_id: uuid.UUID, cap: int
+    ) -> tuple[JobUsageReport, RouteUsageReport, CallBudgetCheck]:
+        reads.append((job_id, cap))
+        return REPORT, ROUTES, POLICY_CHECK
+
+    job_env.setattr(cli, "_route_budget_read", read)
+    argv = ["job", "usage", str(JOB_ID), "--by-route", "--max-provider-calls-per-attempt", "9"]
+    out = job_output(capsys, argv, 0)
+    assert out == EXPECTED_USAGE | {
+        "budget": cli.budget_document(POLICY_CHECK),
+        "by_route": EXPECTED_BY_ROUTE,
+    }
+    assert reads == [(JOB_ID, 9)]
+
+
+def test_a_budget_from_the_stored_policy_says_how_its_caps_are_enforced() -> None:
+    assert cli.budget_document(POLICY_CHECK) == {
+        "cap": 6,
+        "cap_source": "job",
+        "max_attempts_total": 3,
+        "bound": 18,
+        "calls": 4,
+        "finality": "lower_bound",
+        "verdict": "unknown",
+        "unknown_reason": "lower_bound",
+        "cap_enforcement": "stored, and enforced by every worker at this version",
+        "routes": [
+            {
+                "route_id": "cheap",
+                "allowed": True,
+                "cap": 4,
+                "bound": 12,
+                "calls": 3,
+                "over_bound": False,
+                "verdict": "unknown",
+                "unknown_reason": "lower_bound",
+            },
+            {
+                "route_id": "strong",
+                "allowed": True,
+                "cap": 6,
+                "bound": 18,
+                "calls": 1,
+                "over_bound": False,
+                "verdict": "unknown",
+                "unknown_reason": "lower_bound",
+            },
+        ],
+    }
+
+
+def test_a_route_over_its_stored_bound_is_shown_as_over_bound() -> None:
+    over = RouteUsageReport(
+        MappingProxyType({("rogue", None): route_usage("rogue", None, 4, 3, 1, 0)})
+    )
+    check = check_policy_call_budget(
+        REPORT, over, max_attempts_total=3, policy=parse_policy(POLICY)
+    )
+    routes = cli.budget_document(check)["routes"]
+    assert isinstance(routes, list)
+    assert routes[-1] | {"verdict": None, "unknown_reason": None} == {
+        "route_id": "rogue",
+        "allowed": False,
+        "cap": 0,
+        "bound": 0,
+        "calls": 4,
+        "over_bound": True,
+        "verdict": None,
+        "unknown_reason": None,
+    }
+
+
+def test_job_usage_help_says_the_cap_does_not_override_stored_caps(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit):
+        main(["job", "usage", "--help"])
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "the stored caps are checked instead, and this value is unused" in help_text
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.
