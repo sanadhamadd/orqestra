@@ -1115,7 +1115,9 @@ def test_the_generic_cell_path_refuses_the_staged_profile(tmp_path: Path) -> Non
     with pytest.raises(ValueError, match="only through drill d5"):
         build_workload(cell)
     with pytest.raises(ValueError, match="only through drill d5"):
-        run_cell("postgresql://unused", cell, raw_dir=tmp_path, stop_after=1.0)
+        run_cell("postgresql://unused", cell, raw_dir=tmp_path / "raw", stop_after=1.0)
+    # A raw_dir that does not exist yet shows the refusal comes before run_cell creates it.
+    assert not (tmp_path / "raw").exists()
     assert list(tmp_path.iterdir()) == []
 
 
@@ -1255,6 +1257,22 @@ def test_d5_chooses_a_victim_of_the_point_s_stage_seeded() -> None:
     assert sorted(other) == sorted(first)
     combine = _staged_drill(kill=True)._choose(D5_COMBINE)(list(owners))
     assert sorted(combine) == sorted(owners[4:])
+
+
+def test_d5_s_victim_order_is_shuffled_by_the_seed() -> None:
+    """The victims come in a seeded random order, not oldest first (P1-7 review, nit 1)."""
+    owners: list[tuple[Any, ...]] = [
+        (uuid.uuid4(), f"w-{index}", 0 if index < 4 else 1, f"k{index}") for index in range(7)
+    ]
+    in_order = [row for row in owners if row[2] == 0]
+
+    def order(seed: int) -> list[tuple[Any, ...]]:
+        return _staged_drill(kill=True, seed=seed)._choose(D5_PARTS)(list(owners))
+
+    assert order(3) == order(3)
+    orders = [order(seed) for seed in range(20)]
+    assert any(chosen != in_order for chosen in orders), "the victims came oldest first"
+    assert len({tuple(chosen) for chosen in orders}) > 1, "every seed gave one fixed order"
 
 
 _DONE_ROWS = [StageRow(0, 4, 4, 4, False), StageRow(1, 2, 2, 2, True), StageRow(2, 1, 1, 1, True)]
