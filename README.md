@@ -93,7 +93,7 @@ summarises the measured throughput; every table, the latency and the measured li
 - A single-slot worker runtime: claims, a handler thread, heartbeats, recovery sweeps, a watchdog that ends the process
   when a database call stalls or ownership cannot be confirmed, and graceful shutdown on SIGTERM or SIGINT.
 - A CLI: `orqestra version`, `health`, `migrate`, `worker run` (built-in diagnostic handlers and the staged
-  `supplier_totals` workload), `job submit` (a task list or a staged job's plan), `job status` (per stage for a
+  `supplier_totals` workload), `job submit` (a task list or a staged job's plan, either with optional shared data), `job status` (per stage for a
   staged job, or with a routing policy), `job result`, `job routing`, `job summary`, `job usage` (per route with
   `--by-route`), `fleet status` and `fleet metrics`.
 - Fleet health from one read-only snapshot: queue depth and age per kind, recovery lag, deadline pressure, failures
@@ -105,6 +105,9 @@ summarises the measured throughput; every table, the latency and the measured li
   checked against a stated fleet at submission and by each worker at claim, enforced per route and reported per
   route ([docs/usage.md](docs/usage.md#routing-policy-caps-and-reporting), DEC-085 to DEC-090). It changes no
   routing decision: the cheapest eligible route is still chosen.
+- Shared job data: one immutable JSON object per job, up to 1 MiB, stored with the job and read once per worker
+  into a byte-bounded cache; a kind opts in, and any other kind refuses such a task
+  ([docs/usage.md](docs/usage.md#shared-data), DEC-093).
 - An OpenRouter adapter, wired only into the benchmark worker behind an opt-in (DEC-071).
 - A benchmark harness in `benchmarks/`: synthetic workloads, ladders with a correctness gate, claim cost against queue
   depth, failure drills d1–d4, an end-to-end demonstration and a generator for every published table.
@@ -233,7 +236,7 @@ creates, drops or resets a database.
 createdb orqestra
 export ORQESTRA_DATABASE_URL=postgresql:///orqestra
 uv run orqestra migrate
-# {"status": "ok", "applied": ["0001_initial_schema", "0002_attempt_leases", "0003_cancellation_grace", "0004_task_availability", "0005_provider_usage", "0006_claim_index"]}
+# {"status": "ok", "applied": ["0001_initial_schema", "0002_attempt_leases", "0003_cancellation_grace", "0004_task_availability", "0005_provider_usage", "0006_claim_index", "0007_task_stages", "0008_routing_policies", "0009_job_shared_data"]}
 uv run orqestra migrate             # again: {"status": "ok", "applied": []}
 ```
 

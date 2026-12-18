@@ -133,6 +133,65 @@ uv run orqestra job usage <job_id> --max-provider-calls-per-attempt 16
 - **Refusals** exit 1 like the commands above: an unknown job id, a job of another kind
   (named by its id only), a schema that is not current and database errors.
 
+### Shared data
+
+A job may carry **shared data**: one JSON object that every task of the job can read, such
+as a reference table or a prompt (DEC-093). It is stored once, with the job, instead of
+being copied into every payload:
+
+```python
+import psycopg
+
+from orqestra.domain.jobs import JobSubmission, TaskSpec
+from orqestra.persistence.jobs import submit_job
+
+url = "postgresql:///orqestra"  # your ORQESTRA_DATABASE_URL
+rates = {"base": "EUR", "rates": {"USD": "1.0821", "GBP": "0.8594"}}
+submission = JobSubmission(
+    kind="supplier_totals_by_rate",
+    tasks=(TaskSpec("batch-0", {"offset": 0, "items": []}, 3),),
+    shared=rates,
+)
+with psycopg.connect(url, autocommit=True) as conn:
+    job = submit_job(conn, submission).job
+```
+
+From the command line, the task file becomes an object with the tasks and the shared data;
+a staged job's plan takes the same optional `"shared"` field:
+
+```sh
+cat > shared.json <<'JSON'
+{"tasks": [{"task_key": "batch-0", "payload": {"offset": 0, "items": []}}],
+ "shared": {"base": "EUR", "rates": {"USD": "1.0821", "GBP": "0.8594"}}}
+JSON
+uv run orqestra job submit --kind supplier_totals_by_rate --max-attempts 3 shared.json
+# {"status": "ok", "job_id": "…", "kind": "supplier_totals_by_rate", "idempotency_key": null, "created": true, "created_at": "…"}
+uv run orqestra job status <job_id>
+# {"status": "ok", …, "job_status": "queued", "task_counts": {…}, "shared_data_bytes": 60}
+```
+
+- **The shape.** A JSON object with string keys, checked as a payload is (no NaN or
+  infinity, no lone surrogates). No shared data is simply no `shared` field; a JSON `null`
+  is never shared data.
+- **The bound.** At most 1,048,576 bytes, measured as PostgreSQL renders the stored
+  `jsonb` (`octet_length(data::text)`, the same measure as a staged result). Over it,
+  `submit_job` raises `SharedDataTooLargeError` and the CLI prints `shared data is larger
+  than 1048576 bytes as stored`; nothing is stored. The bound is in the schema, so every
+  worker agrees on it.
+- **It never changes.** The row is written in the submission's transaction and the database
+  refuses any change to it. A replay with an `idempotency_key` compares shared data by
+  `jsonb` equality (key order and `1` against `1.0` do not matter); different, missing or
+  extra shared data is an `IdempotencyConflictError`.
+- **`job status`** prints `shared_data_bytes`, the stored size, only for a job that has
+  shared data, and never the content.
+- **Who reads it.** Only a worker whose registry lists the job's kind in `uses_shared`
+  (see [Task handlers](#task-handlers)); any other worker fails such a task permanently
+  with `SharedDataNotAccepted`. `orqestra worker run` lists no kind there, so its kinds
+  cannot run a job with shared data.
+- **Before submitting shared data,** stop every worker, run `orqestra migrate`, and start
+  the new workers: a worker older than migration 0009 does not know the table
+  ([docs/limitations.md](limitations.md)).
+
 ## Partitioning items into tasks
 
 `partition` (DEC-052, local only) turns an ordered list of JSON items into the tasks of
@@ -264,7 +323,8 @@ uv run orqestra job result JOB_ID
 # {"status": "ok", …, "job_status": "succeeded", "stages": […], "result": {"totals": {…}}}
 ```
 
-- **The form.** Exactly the six fields above. `items` is a JSON array and `params` any JSON
+- **The form.** Exactly the six fields above, and optionally `"shared"`, the job's
+  [shared data](#shared-data). `items` is a JSON array and `params` any JSON
   value; both go into the tasks' payloads unchanged. `batch_size`, `fan_in` and both bounds
   are integers (not `true`, not `2.0`). A missing or unknown field, or a plan that
   `plan_staged_job` or `JobSubmission` refuses, is reported naming the field or rule, never
@@ -461,6 +521,21 @@ registry = HandlerRegistry({"invoice_verification": verify_invoice})
   kinds with the claim's own rule, refuses non-callable, coroutine and generator
   functions, is immutable, and has no fallback for other kinds. `registry.kinds` is what
   a worker passes to `claim_next_attempt`.
+- **Shared data.** `HandlerRegistry(handlers, uses_shared=["kind", ...])` names the
+  registered kinds whose handlers accept a job's [shared data](#shared-data). The worker
+  decides before a handler runs:
+
+  | Job has shared data | Kind in `uses_shared` | Outcome |
+  | --- | --- | --- |
+  | yes | yes | `context.shared` is the object |
+  | no | yes | `context.shared` is `None`; the handler decides whether that is an error |
+  | yes | no | permanent failure `SharedDataNotAccepted`; no handler runs and no provider call is made |
+  | no | no | `context.shared` is `None`, as before |
+
+  A task several refusals apply to records the first: shared data not accepted, then a
+  routing policy the worker cannot serve, then a stage it cannot serve. `context.shared`
+  is a `dict` parsed afresh for each attempt, so a handler may change it: nothing it does
+  reaches another attempt or task.
 - `run_handler(handler, context, payload)` turns what a handler did into one outcome,
   without writing anything:
   - a valid JSON result: `AttemptSucceeded` holding a checked copy (new lists and dicts,
@@ -706,6 +781,13 @@ the exit codes above.
   ```
 
   Every worker sharing a database must use the same two retry values; nothing checks this.
+
+  An optional setting, with a default: `ORQESTRA_WORKER_SHARED_CACHE_BYTES`, the bytes the
+  worker's cache of jobs' [shared data](#shared-data) may hold (default 16 MiB; minimum
+  1,048,640, one largest entry with its 64 bytes of overhead). The worker reads a job's
+  shared data once, in one statement under `db_operation_timeout`, and then from the cache.
+  It is a performance setting: workers may differ in it. The read's measured cost is in
+  [docs/performance.md](performance.md#shared-job-data-the-load-and-the-bound).
 - **Startup checks, in order.** Each refusal prints one JSON line on stdout and exits 1,
   before any worker exists, so nothing is claimed:
   1. the settings validate (errors list each field's location, message and type, without
