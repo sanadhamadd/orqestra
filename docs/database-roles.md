@@ -100,8 +100,13 @@ role may set, so it needs no grant. Never make it a role or database default (`A
 - `orqestra migrate`: the owner's address.
 - `orqestra worker run`, `orqestra job submit`, `orqestra job status`, `orqestra job summary`,
   `orqestra job usage`: the application role's address.
+- `orqestra fleet status`, `orqestra fleet metrics`: the observer's address if you created it, otherwise the
+  application role's.
 
 ## Never grant these to the application role
+
+Nor to the observer. Never grant the observer, either, a table-level `SELECT` (it would reach every payload,
+result and error message) or membership of `orqestra_app`.
 
 - **Superuser, or ownership of the schema or its tables.** Either one lets the role change the schema and
   switch off the triggers that keep two workers from completing the same attempt.
@@ -119,11 +124,71 @@ role may set, so it needs no grant. Never make it a role or database default (`A
   server's CA certificate to the address. Without it, libpq falls back to an unencrypted, unverified
   connection when the server allows one.
 
-## Monitoring
+## An optional read-only observer
 
-`orqestra fleet status` and `orqestra fleet metrics` ([docs/observability.md](observability.md)) only read, and run
-as `orqestra_app` with the grants above. A separate read-only monitoring role is an open question, so none is
-documented here.
+`orqestra fleet status` and `orqestra fleet metrics` ([docs/observability.md](observability.md)) only read. They
+run as `orqestra_app`, but a monitoring host need not hold that role's password: it reads every payload and result,
+and it can write. Create the observer for such a host instead. It can run the two fleet commands and nothing else
+(DEC-094).
+
+### 1. Once, as an administrator
+
+Set its password with `\password orqestra_observer` in `psql`.
+
+<!-- BEGIN SQL: observer role -->
+```sql
+CREATE ROLE orqestra_observer LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+ALTER ROLE orqestra_observer SET search_path = orqestra;
+DO $$
+BEGIN
+    EXECUTE format('GRANT CONNECT ON DATABASE %I TO orqestra_observer', current_database());
+END
+$$;
+```
+<!-- END SQL: observer role -->
+
+### 2. After every migration, as the owner
+
+Run it with the application role's grants. Each grant names columns, not tables, so a column a later migration
+adds stays out of the observer's reach unless this block grants it.
+
+<!-- BEGIN SQL: observer grants -->
+```sql
+GRANT USAGE ON SCHEMA orqestra TO orqestra_observer;
+GRANT SELECT (version, name, checksum) ON orqestra.schema_migrations TO orqestra_observer;
+GRANT SELECT (id, kind) ON orqestra.jobs TO orqestra_observer;
+GRANT SELECT (id, job_id, state, available_at, updated_at, cancel_requested_at)
+    ON orqestra.tasks TO orqestra_observer;
+GRANT SELECT (job_id, stage, task_count, finished, released_at) ON orqestra.job_stages TO orqestra_observer;
+GRANT SELECT (task_id, state, started_at, finished_at, lease_expires_at, deadline_at, error_type, failure_kind,
+    revoked_reason, worker_id) ON orqestra.attempts TO orqestra_observer;
+```
+<!-- END SQL: observer grants -->
+
+These are exactly the columns the two commands read:
+
+| Table | Columns | Read by |
+| --- | --- | --- |
+| `schema_migrations` | `version`, `name`, `checksum` | the check, before any read, that the schema is current |
+| `jobs` | `id`, `kind` | every figure, which is per kind |
+| `tasks` | `id`, `job_id`, `state`, `available_at`, `updated_at`, `cancel_requested_at` | queued tasks and their age, and cancellations requested of running ones |
+| `job_stages` | `job_id`, `stage`, `task_count`, `finished`, `released_at` | tasks blocked behind an unreleased stage |
+| `attempts` | `task_id`, `state`, `started_at`, `finished_at`, `lease_expires_at`, `deadline_at`, `error_type`, `failure_kind`, `revoked_reason`, `worker_id` | running attempts, expired leases and deadline pressure, the window's finished, failed and revoked attempts, claims, and the count of workers |
+
+What the observer can and cannot do:
+
+- It can't read a payload, a result or an error message (`tasks.payload`, `tasks.result`,
+  `attempts.error_message`), and nothing of shared data, routing policies, staged-job limits or the provider usage
+  ledger.
+- It can't insert, update or delete any row, and it can't change the schema.
+- It **can** select the granted columns row by row, not only in aggregate. `attempts.worker_id` holds the worker's
+  host name, so the observer can list which hosts ran attempts. `failure_kind` and `revoked_reason` hold values
+  from fixed lists. `error_type` holds the class name of the exception a handler raised: it is never the error's
+  message, but its author chooses the name, so it is not a fixed list.
+- Every other `orqestra` command reads a column it isn't granted, and is refused with a permission error.
+
+If a later version's fleet read needs another column, this block grants it, and a test applies this block as
+written and runs both commands as the observer, so the list here can't fall behind the read.
 
 ## What this protects, and what it does not
 
