@@ -101,10 +101,12 @@
     counted at the full attempt cap, in the call bounds and in the worst-case call time.
     This is conservative: it can refuse a policy that would fit, never accept one that
     does not.
-  - **A policy's `prompt_version` is stored but not enforced.** It is part of the stored
-    policy and its hash, but no worker compares it at claim: a worker serves the route with
-    its own sink's prompt version, and the ledger records the version actually used. A
-    mismatch shows only by comparing `orqestra job routing` with the ledger.
+  - **A policy's `prompt_version` is checked against the worker's statement, not the
+    prompt.** At claim, a worker refuses a route whose policy sets a `prompt_version` its
+    `UsageSink` does not record for that route (`route_unavailable`, "the prompt version
+    differs"). What is checked is the version the worker says it uses, the one the ledger
+    records. Nothing checks that the handler's prompt really is that version, and the
+    refusal names neither version.
   - **Token sums may be partial.** A provider reply without usable usage data records no
     token counts. A route's token sums leave those calls out, and `answered_without_tokens`
     beside them counts them (`tokens_partial`), so a partial sum is never a full one.
