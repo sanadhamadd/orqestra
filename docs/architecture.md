@@ -14,11 +14,11 @@ not repeat them.
 | Code | Role | Talks to the database |
 | --- | --- | --- |
 | [`domain`](../src/orqestra/domain/) | Pure rules: job and task records, the state tables, leases, retry policy, partitioning, job kinds | No |
-| [`persistence`](../src/orqestra/persistence/) | Migrations, submission, the attempt lifecycle, the provider usage ledger and consistent snapshots | Yes, one short transaction per operation |
-| [`worker`](../src/orqestra/worker/) | The single-slot worker: supervisor, handler thread, watchdog, usage sink, graceful shutdown | Through the supervisor only |
-| [`calls`](../src/orqestra/calls/) and [`providers`](../src/orqestra/providers/) | The provider-neutral call contract, call recording and route selection; an OpenRouter adapter wired only into the unpackaged benchmark worker, behind an opt-in (DEC-071) | No |
+| [`persistence`](../src/orqestra/persistence/) | Migrations, submission (with a job's stored routing policy and shared data), the attempt lifecycle, the provider usage ledger and consistent snapshots | Yes, one short transaction per operation |
+| [`worker`](../src/orqestra/worker/) | The single-slot worker: supervisor, handler thread, watchdog, usage sink, the claim-time routing policy check (DEC-090), graceful shutdown | Through the supervisor only |
+| [`calls`](../src/orqestra/calls/) and [`providers`](../src/orqestra/providers/) | The provider-neutral call contract, call recording, route selection, and the routing policy, fleet and price documents with their caps and timing rules (DEC-086); an OpenRouter adapter wired only into the unpackaged benchmark worker, behind an opt-in (DEC-071) | No |
 | [`workloads/invoice`](../src/orqestra/workloads/invoice/) | Synthetic invoice verification: deterministic checks first, a provider only for an ambiguous amount, and the job summary | No |
-| [`aggregation`](../src/orqestra/aggregation/) | `summarize_invoice_job`, `report_job_usage` and the call budget check (`read_job_call_budget`, DEC-065), each from one snapshot | Read only |
+| [`aggregation`](../src/orqestra/aggregation/) | `summarize_invoice_job`, `report_job_usage` and the call budget check (`read_job_call_budget`, DEC-065), and the usage per route with its budget check (`read_job_route_budget`, against a stored routing policy's caps, DEC-089), each from one snapshot | Read only |
 | [`cli`](../src/orqestra/cli.py) | `orqestra version`, `health`, `migrate`, `worker run`, `job submit`, `job status`, `job result`, `job routing`, `job summary`, `job usage`, `fleet status` and `fleet metrics` | Yes, except `version` and `health` |
 | [`config`](../src/orqestra/config.py) | `Settings`: validated `ORQESTRA_*` settings with secrets redacted | No |
 | [`logging`](../src/orqestra/logging.py) | One JSON object per log line, with job, task and attempt IDs when a call supplies them | No |

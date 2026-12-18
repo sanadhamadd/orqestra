@@ -19,6 +19,7 @@ from typing import Any, cast
 
 import pytest
 
+from orqestra.calls.route_policy import RoutePolicy, RoutingPolicy
 from orqestra.domain.errors import PermanentError, TransientError
 from orqestra.domain.jobs import (
     AttemptCancelled,
@@ -29,19 +30,24 @@ from orqestra.domain.jobs import (
 from orqestra.domain.kinds import check_job_kinds
 from orqestra.domain.policy import FailureKind
 from orqestra.worker.handlers import (
+    PROMPT_VERSION_DIFFERS,
     CancellationSignal,
     ControlPlaneSignal,
     HandlerCancelled,
     HandlerRegistry,
+    SharedDataNotAccepted,
     StagedHandlers,
     StageHandlerMissing,
     TaskContext,
     outcome_of_exception,
     outcome_of_result,
     refuse_missing_stage,
+    refuse_routing_policy,
+    refuse_unaccepted_shared,
     run_handler,
     storable_text,
 )
+from orqestra.worker.usage import RefusalDetail
 
 pytestmark = pytest.mark.unit
 
@@ -81,7 +87,11 @@ def test_the_context_carries_no_database_connection_and_is_frozen() -> None:
         "cancellation",
         "stage",
         "inputs",
+        "routing_policy",
+        "shared",
     }
+    assert ctx.routing_policy is None  # a plain job's context is unchanged (DEC-090)
+    assert ctx.shared is None  # and so is a job's without shared data (PLAN-P1b)
     with pytest.raises(dataclasses.FrozenInstanceError):
         ctx.kind = "other"  # type: ignore[misc]
 
@@ -892,6 +902,207 @@ def test_the_refusing_handler_fails_the_task_permanently(stage: int | None, reas
     assert reason in outcome.error_message
     assert "'totals'" in outcome.error_message
     assert issubclass(StageHandlerMissing, PermanentError)
+
+
+# --- routing policies (DEC-090) ---------------------------------------------------
+
+UNAVAILABLE = "orqestra.worker.handlers.RouteUnavailable"
+EXCEEDS = "orqestra.worker.handlers.RoutingPolicyExceedsTiming"
+SECRET_POLICY = RoutingPolicy(
+    (RoutePolicy("reader", 37, max_calls_per_attempt=41, prompt_version="pv-zz9"),), 43, 3
+)
+
+
+def test_a_context_carries_the_routing_policy_it_is_given() -> None:
+    ctx = TaskContext(
+        uuid.uuid4(),
+        uuid.uuid4(),
+        1,
+        "invoice",
+        CancellationSignal(threading.Event()),
+        routing_policy=SECRET_POLICY,
+    )
+    assert ctx.routing_policy is SECRET_POLICY
+
+
+@pytest.mark.parametrize("bad", [{"routes": []}, "policy", 0])
+def test_a_context_refuses_a_routing_policy_that_is_not_one(bad: object) -> None:
+    with pytest.raises(TypeError, match="routing_policy must be a RoutingPolicy or None"):
+        TaskContext(
+            uuid.uuid4(),
+            uuid.uuid4(),
+            1,
+            "invoice",
+            CancellationSignal(threading.Event()),
+            routing_policy=bad,  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize(
+    ("code", "route", "error_type", "words"),
+    [
+        ("route_unavailable", "reader", UNAVAILABLE, "cannot serve route 'reader'"),
+        ("routing_policy_exceeds_timing", "reader", EXCEEDS, "route 'reader'"),
+        ("routing_policy_exceeds_timing", None, EXCEEDS, "the attempt's calls"),
+    ],
+)
+def test_the_refusing_handler_fails_permanently_naming_the_worker_and_the_route(
+    code: str, route: str | None, error_type: str, words: str
+) -> None:
+    handler = refuse_routing_policy(code, "worker-7", route)
+    ctx = TaskContext(
+        uuid.uuid4(),
+        uuid.uuid4(),
+        1,
+        "invoice",
+        CancellationSignal(threading.Event()),
+        routing_policy=SECRET_POLICY,  # even a context with the policy: none of it is quoted
+    )
+    outcome = run_handler(handler, ctx, {"offset": 0, "items": []})
+    assert isinstance(outcome, AttemptFailed)
+    assert outcome.kind is FailureKind.PERMANENT
+    assert outcome.error_type == error_type
+    message = outcome.error_message
+    assert message is not None
+    assert "worker-7" in message
+    assert words in message
+    for value in ("37", "41", "43", "pv-zz9"):  # the policy's timeout, caps and version
+        assert value not in message
+
+
+def test_the_refusing_handler_takes_only_a_refusal_code() -> None:
+    with pytest.raises(ValueError, match="refusal code"):
+        refuse_routing_policy("stage_handler_missing", "worker-7", None)
+
+
+def refused_message(handler: Any) -> str:
+    ctx = TaskContext(
+        uuid.uuid4(),
+        uuid.uuid4(),
+        1,
+        "invoice",
+        CancellationSignal(threading.Event()),
+        routing_policy=SECRET_POLICY,
+    )
+    outcome = run_handler(handler, ctx, {"offset": 0, "items": []})
+    assert isinstance(outcome, AttemptFailed)
+    assert outcome.kind is FailureKind.PERMANENT
+    assert outcome.error_type == UNAVAILABLE
+    assert outcome.error_message is not None
+    return outcome.error_message
+
+
+def test_a_prompt_version_refusal_says_why_and_quotes_no_version() -> None:
+    """PV-1: the reason is said, but neither the policy's version nor the worker's is quoted."""
+    handler = refuse_routing_policy(
+        "route_unavailable", "worker-7", "reader", "prompt_version_differs"
+    )
+    message = refused_message(handler)
+    assert message == (
+        "worker 'worker-7' cannot serve route 'reader' of the job's routing policy: "
+        "the prompt version differs"
+    )
+    for value in ("37", "41", "43", "pv-zz9"):
+        assert value not in message
+
+
+def test_a_refusal_without_a_detail_keeps_its_message() -> None:
+    message = refused_message(refuse_routing_policy("route_unavailable", "worker-7", "reader"))
+    assert message == "worker 'worker-7' cannot serve route 'reader' of the job's routing policy"
+
+
+@pytest.mark.parametrize(
+    ("code", "detail"),
+    [
+        ("route_unavailable", "prompt_version_mismatch"),  # not a detail value
+        ("route_unavailable", "the prompt version differs"),  # the text, not the value
+        ("routing_policy_exceeds_timing", "prompt_version_differs"),  # only route_unavailable
+    ],
+)
+def test_the_refusing_handler_takes_only_a_route_unavailable_detail(code: str, detail: str) -> None:
+    with pytest.raises(ValueError, match="refusal detail"):
+        refuse_routing_policy(code, "worker-7", "reader", detail)
+
+
+def test_the_handler_detail_value_is_the_usage_modules() -> None:
+    assert {d.value for d in RefusalDetail} == {PROMPT_VERSION_DIFFERS}
+
+
+# --- shared data (PLAN-P1b 2.3, R2) ----------------------------------------------------
+
+
+def test_no_kind_accepts_shared_data_by_default() -> None:
+    registry = HandlerRegistry({"invoice": echo})
+    assert registry.accepts_shared("invoice") is False
+    assert repr(registry) == "HandlerRegistry(kinds=['invoice'])"  # unchanged
+
+
+def test_uses_shared_names_the_kinds_that_accept_it() -> None:
+    registry = HandlerRegistry({"invoice": echo, "report": echo}, uses_shared=["report"])
+    assert registry.accepts_shared("report") is True
+    assert registry.accepts_shared("invoice") is False
+    assert repr(registry) == "HandlerRegistry(kinds=['invoice', 'report'], uses_shared=['report'])"
+
+
+def test_accepts_shared_raises_for_a_kind_the_registry_does_not_hold() -> None:
+    with pytest.raises(KeyError):
+        HandlerRegistry({"invoice": echo}).accepts_shared("report")
+
+
+def test_uses_shared_must_name_registered_kinds() -> None:
+    with pytest.raises(ValueError, match=r"without a registered handler: \['report'\]"):
+        HandlerRegistry({"invoice": echo}, uses_shared=("invoice", "report"))
+
+
+@pytest.mark.parametrize("given", ["invoice", b"invoice", 3, None])
+def test_uses_shared_must_be_an_iterable_of_kinds(given: object) -> None:
+    with pytest.raises(TypeError, match="uses_shared must be an iterable of job kinds"):
+        HandlerRegistry({"invoice": echo}, uses_shared=given)  # type: ignore[arg-type]
+
+
+def test_uses_shared_kinds_are_checked_as_claim_kinds() -> None:
+    with pytest.raises((TypeError, ValueError)) as raised:
+        HandlerRegistry({"invoice": echo}, uses_shared=[""])
+    with pytest.raises(type(raised.value)):
+        check_job_kinds([""])
+
+
+def shared_context(shared: object) -> TaskContext:
+    return TaskContext(
+        uuid.uuid4(),
+        uuid.uuid4(),
+        1,
+        "invoice",
+        CancellationSignal(threading.Event()),
+        shared=shared,  # type: ignore[arg-type]
+    )
+
+
+def test_a_context_takes_a_dict_of_shared_data() -> None:
+    data: dict[str, JsonValue] = {"rates": [1, 2]}
+    assert shared_context(data).shared is data
+
+
+@pytest.mark.parametrize("shared", [["sk-secret"], "sk-secret", 7, OrderedDict(a="sk-secret")])
+def test_a_context_refuses_shared_data_that_is_not_a_dict(shared: object) -> None:
+    with pytest.raises(TypeError) as raised:
+        shared_context(shared)
+    message = str(raised.value)
+    assert message == (f"TaskContext.shared must be a dict or None, got {type(shared).__name__}")
+    assert "sk-secret" not in message
+
+
+def test_the_refusing_handler_fails_permanently_naming_the_kind_only() -> None:
+    ctx = context()
+    with pytest.raises(SharedDataNotAccepted) as raised:
+        refuse_unaccepted_shared(ctx, {"secret": "sk-secret"})
+    assert str(raised.value) == (
+        "job kind 'invoice' does not accept shared data; this task's job has some"
+    )
+    outcome = run_handler(refuse_unaccepted_shared, ctx, None)
+    assert isinstance(outcome, AttemptFailed)
+    assert outcome.kind is FailureKind.PERMANENT
+    assert outcome.error_type == "orqestra.worker.handlers.SharedDataNotAccepted"
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

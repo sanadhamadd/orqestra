@@ -50,8 +50,8 @@
 - The provider usage report is read in process or with `orqestra job usage` (DEC-066), one
   job per call; no API exposes it. Its read
   grows with the number of tasks, attempts and ledger rows; it is measured at 50,000
-  invoices by a test that no default lane runs, and no threshold is decided. Tokens and
-  closure tiers are not totalled.
+  invoices by a test that no default lane runs, and no threshold is decided. Closure tiers
+  are not totalled, and tokens are summed only per route, by `orqestra job usage --by-route`.
 - Every integration test and benchmark run uses one machine and one local PostgreSQL server
   (in Docker for the Compose setup and in CI), reached over a Unix socket or the loopback
   network: the integration suite refuses any
@@ -71,7 +71,51 @@
 - Usage is totalled per exact unit that a provider reports, such as `tokens`, with no
   price, currency or money figure (DEC-062).
 - The call budget check (`--max-provider-calls-per-attempt`, DEC-065) assumes that every
-  worker of the job used that cap; the cap is not stored, so nothing confirms it.
+  worker of the job used that cap; for a job without a routing policy the cap is not
+  stored, so nothing confirms it.
+- **Routing policy, caps and reporting** ([usage](usage.md#routing-policy-caps-and-reporting),
+  DEC-085 to DEC-090) changes no routing decision: the cheapest eligible route is still
+  chosen, and a route whose cap is used up sends the invoice to review, never to another
+  route. Its limits:
+  - **Who serves a policy job.** Only a worker built with a `UsageSink` and a timeout per
+    route (`Worker(..., usage=, route_timeouts=)`) serves one; today that is the benchmark
+    and test workers. `orqestra worker run` builds no `UsageSink`, so it ignores a stored
+    policy and runs only the diagnostic handlers, which make no provider call. A worker with
+    a sink but no timeout for a route the policy names refuses the task
+    (`route_unavailable`). A policy on a kind outside the worker's sink is stored and
+    ignored, because that handler makes no provider call.
+  - **The fleet check is at submission only, against a file.** Only `orqestra job submit`
+    checks a policy against a fleet; a library caller of `submit_job` gets the policy's own
+    validation and nothing else. It checks the `--routes` file, your statement of the fleet,
+    never the running workers. The claim-time check (DEC-090) is the only check against a
+    real worker.
+  - **The cap is stored, and enforced by every worker at this version.** A worker on code
+    from before 0008, or one without a `UsageSink`, ignores the stored policy, and its own
+    cap applies; one with a sink but no timeout for a named route refuses the task
+    (`route_unavailable`). The budget check of `orqestra job usage` reads the stored caps
+    (`"cap_source": "job"`), and says nothing about which workers ran.
+  - **`retries_per_call` is declared, not enforced.** A handler that retries a call more
+    often than the policy says makes the cap bind sooner, and its invoices go to review;
+    the cap still holds.
+  - **The per-route bounds overcount uncapped routes.** Each route without its own cap is
+    counted at the full attempt cap, in the call bounds and in the worst-case call time.
+    This is conservative: it can refuse a policy that would fit, never accept one that
+    does not.
+  - **A policy's `prompt_version` is checked against the worker's statement, not the
+    prompt.** At claim, a worker refuses a route whose policy sets a `prompt_version` its
+    `UsageSink` does not record for that route (`route_unavailable`, "the prompt version
+    differs"). What is checked is the version the worker says it uses, the one the ledger
+    records. Nothing checks that the handler's prompt really is that version, and the
+    refusal names neither version.
+  - **Token sums may be partial.** A provider reply without usable usage data records no
+    token counts. A route's token sums leave those calls out, and `answered_without_tokens`
+    beside them counts them (`tokens_partial`), so a partial sum is never a full one.
+  - **Rolling out migration 0008** (the stored policy). Stop all application processes,
+    workers and submitters both, apply it with `orqestra migrate`, then start only code that
+    includes migration 0008. It never locks `tasks`, but it fails at once, changing
+    nothing, while any session writes `jobs`, such as a submission in progress; run it
+    again once that session ends. A submitter from before 0008 can't store a policy, and a
+    worker from before 0008 ignores stored policies (above).
 - **The worker's local fence is limited.**
   - It cannot stop a handler that holds the GIL in native code: the watchdog thread then
     cannot run either.

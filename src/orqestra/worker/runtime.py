@@ -79,16 +79,20 @@ import uuid
 import weakref
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Any, NoReturn
 
 import psycopg
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
+from orqestra.calls.route_policy import RoutingPolicy
 from orqestra.domain.jobs import Attempt, AttemptFailed, AttemptOutcome, AttemptSucceeded, JsonValue
+from orqestra.domain.leases import check_duration
+from orqestra.domain.shared import MAX_SHARED_DATA_BYTES
 from orqestra.persistence._shared import owned_transaction
-from orqestra.persistence.jobs import get_job, get_task
+from orqestra.persistence.jobs import get_task
 from orqestra.persistence.lifecycle import (
     AttemptCompletion,
     AttemptFinishedError,
@@ -122,6 +126,8 @@ from orqestra.persistence.provider_usage import (
     record_call_intent,
     record_call_result,
 )
+from orqestra.persistence.routing_policies import read_routing_policy
+from orqestra.persistence.shared_data import read_job_for_attempt, read_shared_text
 from orqestra.persistence.stages import (
     CombineInputsInvalid,
     combine_input_keys,
@@ -139,10 +145,20 @@ from orqestra.worker.handlers import (
     StagedHandlers,
     TaskContext,
     outcome_of_exception,
+    refuse_routing_policy,
+    refuse_unaccepted_shared,
     run_handler,
 )
 from orqestra.worker.settings import WorkerSettings, server_milliseconds
-from orqestra.worker.usage import Reply, UsageRequest, UsageSink, usage_handoff_bound
+from orqestra.worker.shared_cache import SharedCache
+from orqestra.worker.usage import (
+    Refusal,
+    Reply,
+    UsageRequest,
+    UsageSink,
+    policy_fits_worker,
+    usage_handoff_bound,
+)
 
 logger = logging.getLogger("orqestra.worker")
 
@@ -631,6 +647,30 @@ class _Schedule:
     running: _Running | None = field(default=None)
 
 
+def _route_timeouts(route_timeouts: object, usage: UsageSink | None) -> Mapping[str, timedelta]:
+    """A read-only copy of a worker's call timeout per route; empty when none are given.
+
+    Given only with a usage sink, for routes the sink maps, each a positive duration.
+    No message quotes a route id or a value.
+    """
+    if route_timeouts is None:
+        return MappingProxyType({})
+    if usage is None:
+        msg = "route_timeouts needs a usage sink: the routes are the sink's"
+        raise ValueError(msg)
+    if not isinstance(route_timeouts, Mapping):
+        msg = f"route_timeouts must map route ids to timedelta, got {type(route_timeouts).__name__}"
+        raise TypeError(msg)
+    copied: dict[str, timedelta] = {}
+    for route, timeout in route_timeouts.items():
+        if not isinstance(route, str) or route not in usage.routes:
+            msg = "route_timeouts names a route the usage sink does not map"
+            raise ValueError(msg)
+        check_duration("route call timeout", timeout)
+        copied[route] = timeout
+    return MappingProxyType(copied)
+
+
 class Worker:
     """A single-slot worker: claims, runs and records one task at a time.
 
@@ -642,6 +682,14 @@ class Worker:
     ``usage``, if given, is the ``UsageSink`` whose records this worker writes
     (DEC-059). Every kind it names must be in ``registry``; it is bound to this
     worker. Without it nothing is written to the usage ledger.
+
+    ``route_timeouts``, given only with ``usage``, is this worker's own call timeout
+    for each route its sink maps. A claimed task of a kind the sink covers has its
+    job's routing policy read before the handler starts and checked against the sink
+    and these timeouts (``policy_fits_worker``); a policy this worker cannot serve
+    fails the task through a fixed refusing handler (DEC-090). Without
+    ``route_timeouts`` no policy route has a timeout here, so every policy job of a
+    sink kind is refused as ``route_unavailable``; jobs without a policy run as before.
     """
 
     def __init__(
@@ -655,6 +703,7 @@ class Worker:
         watchdog: Watchdog | None = None,
         terminate: Terminate = end_process,
         usage: UsageSink | None = None,
+        route_timeouts: Mapping[str, timedelta] | None = None,
     ) -> None:
         if usage is not None:
             if not isinstance(usage, UsageSink):  # an untyped caller may pass anything
@@ -664,6 +713,7 @@ class Worker:
             if not set(usage.kinds) <= set(registry.kinds):
                 msg = "every kind of the usage sink must have a registered handler"
                 raise ValueError(msg)
+        timeouts = _route_timeouts(route_timeouts, usage)
         self.worker_id = worker_id or new_worker_id()
         self._registry = registry
         self._settings = settings
@@ -687,6 +737,9 @@ class Worker:
         self._idle_stalls = 0  # idle calls abandoned in a row (DEC-074)
         self._finished = False
         self._usage = usage
+        self._route_timeouts = timeouts
+        # Jobs' shared data, by job (PLAN-P1b 2.3): a hit sends no statement.
+        self._shared_cache = SharedCache(settings.shared_cache_bytes)
         if usage is not None:
             usage.bind(clock=clock, wake=self._wake.notify)
 
@@ -926,27 +979,47 @@ class Worker:
             task = self._call("read_task", lambda conn: get_task(conn, attempt.task_id), context)
             if task is not None and self._stopping_before_start(attempt, returned, context):
                 return
-            job = (
+            # The job and its shared data's size in one statement, as get_job's read was
+            # (PLAN-P1b R1): no job gains a database step, and a plain job no new failure.
+            read = (
                 None
                 if task is None
-                else self._call("read_job", lambda conn: get_job(conn, task.job_id), context)
+                else self._call(
+                    "read_job", lambda conn: read_job_for_attempt(conn, task.job_id), context
+                )
             )
-            if task is None or job is None or job.kind not in self._registry:
+            if task is None or read is None or read[0].kind not in self._registry:
                 self._terminate(
                     ExitCode.DEFECT,
                     "claimed_task_unreadable",
                     "a claimed task, its job or its handler is missing",
                     context,
                 )
+            job, shared_size = read
+            refuse_shared = self._shared_refused(job.kind, shared_size, task.job_id, context)
+            policy = None
             inputs = None
-            if self._loads_inputs(job.kind, task.stage):
+            shared = None
+            if refuse_shared:
+                # The task fails with SharedDataNotAccepted before any other read: it
+                # needs neither its policy, its inputs nor its data.
+                pass
+            elif self._usage is not None and job.kind in self._usage.kinds:
+                # A pre-start read like read_task and read_job (DEC-090): an error holds
+                # the attempt below, and a call past its bound ends the process in _call.
+                # A worker without a sink, or a kind its sink does not cover, reads nothing.
+                policy = self._read_policy(task.job_id, context)
+            if not refuse_shared and self._loads_inputs(job.kind, task.stage):
                 # A third read in this phase, beside read_task and read_job (DEC-083, F2).
                 # Only a combine task whose kind is staged here loads; the refusing
                 # handler (a plain kind here) needs no inputs. As after read_job, _start
                 # looks for a stop before the handler starts.
                 inputs = self._load_inputs(task.job_id, task.payload, context)
+            if shared_size is not None and not refuse_shared:
+                shared = self._load_shared(task.job_id, context)
         except (psycopg.Error, ConnectionUnavailable) as exc:
-            # Without its payload or its inputs the handler cannot run.
+            # Without its payload, its inputs or its shared data the handler cannot run;
+            # nothing was cached for a failed read (S9).
             self._event(logging.ERROR, "claimed_task_not_started", type(exc).__name__, context)
             self._hold(attempt, returned)
             return
@@ -959,8 +1032,98 @@ class Worker:
             task.stage,
             job_id=task.job_id,
             inputs=inputs,
+            policy=policy,
+            shared=shared,
+            refuse_shared=refuse_shared,
         ):
             self._hold(attempt, returned)
+
+    def _shared_refused(
+        self,
+        kind: str,
+        size: int | None,
+        job_id: uuid.UUID,
+        context: Mapping[str, str],
+    ) -> bool:
+        """Whether a task of ``kind`` must fail for shared data it does not accept (pure).
+
+        ``size`` is the job's shared data size from the job read, ``None`` for none
+        (PLAN-P1b 2.3's table). A size over the schema's bound cannot be stored, so it is
+        a defect (exit 7), naming the job only.
+        """
+        if size is None:
+            return False
+        if size > MAX_SHARED_DATA_BYTES:
+            self._terminate(
+                ExitCode.DEFECT,
+                "shared_data_invalid",
+                f"the stored shared data of job {job_id} is over the schema's bound",
+                context,
+            )
+        return not self._registry.accepts_shared(kind)
+
+    def _load_shared(self, job_id: uuid.UUID, context: Mapping[str, str]) -> JsonValue:
+        """This attempt's own copy of the job's shared data: a fresh parse of its text.
+
+        A cache hit sends no statement. A miss reads the text in one supervisor call
+        (operation ``read_shared``) under the operation guard: a database error
+        propagates to ``_claim``, which holds the attempt and caches nothing, and a
+        call past ``db_operation_timeout`` ends the process (exit 4) in ``_call``. The
+        row is immutable, so a cached text never needs invalidating (PLAN-P1b 2.3). A
+        row the job read saw but this read cannot find, or a text the cache refuses,
+        is a defect (exit 7), naming the job only. The parse for every attempt is
+        deliberate: a frozen view shared by all attempts would change the types a
+        handler sees.
+        """
+        cache = self._shared_cache
+        if job_id not in cache:
+            text = self._call("read_shared", lambda conn: read_shared_text(conn, job_id), context)
+            if text is None:
+                self._terminate(
+                    ExitCode.DEFECT,
+                    "shared_data_invalid",
+                    f"the shared data of job {job_id} was not found after its job read",
+                    context,
+                )
+            try:
+                cache.put(job_id, text)
+            except (TypeError, ValueError):
+                self._terminate(
+                    ExitCode.DEFECT,
+                    "shared_data_invalid",
+                    f"the stored shared data of job {job_id} cannot be cached",
+                    context,
+                )
+        return cache.get(job_id)
+
+    def _refusal(self, policy: RoutingPolicy | None, kind: str) -> Refusal | None:
+        """Why this worker cannot serve ``policy`` for a ``kind`` task, or ``None`` (pure)."""
+        if policy is None or self._usage is None:
+            return None
+        return policy_fits_worker(
+            policy, self._usage, self._settings, self._route_timeouts, kind=kind
+        )
+
+    def _read_policy(self, job_id: uuid.UUID, context: Mapping[str, str]) -> RoutingPolicy | None:
+        """The claimed task's job's routing policy, or ``None``; a broken one is a defect.
+
+        Database errors propagate to ``_claim``, which holds the attempt; a call past
+        ``db_operation_timeout`` ends the process (exit 4) in ``_call``. A stored policy
+        whose label or document does not check can only come from a defect (0008's
+        table is append-only and written by ``submit_job`` alone), so it ends the
+        process, naming the job only.
+        """
+        try:
+            return self._call(
+                "read_policy", lambda conn: read_routing_policy(conn, job_id), context
+            )
+        except ValueError:
+            self._terminate(
+                ExitCode.DEFECT,
+                "routing_policy_unreadable",
+                f"the stored routing policy of job {job_id} does not check",
+                context,
+            )
 
     def _loads_inputs(self, kind: str, stage: int | None) -> bool:
         """Whether a claimed task of ``kind`` at ``stage`` is a combine task this worker runs."""
@@ -1097,6 +1260,9 @@ class Worker:
         *,
         job_id: uuid.UUID | None = None,
         inputs: tuple[tuple[str, JsonValue], ...] | None = None,
+        policy: RoutingPolicy | None = None,
+        shared: JsonValue | None = None,
+        refuse_shared: bool = False,
     ) -> bool:
         """Start the handler under the ownership guard; False if it must not start.
 
@@ -1116,8 +1282,21 @@ class Worker:
             self._event(logging.ERROR, "claimed_task_not_started", "lease too short", context)
             return False
         token = self._watchdog.arm(Guard.OWNERSHIP, deadline, context)
-        # A stage this registry cannot serve runs the fixed refusing handler (DEC-043 note).
+        # A stage this registry cannot serve runs the fixed refusing handler (DEC-043 note),
+        # and so does a routing policy this worker cannot serve (DEC-090).
+        # The refusals in order: shared data the kind does not accept, then a routing
+        # policy this worker cannot serve, then a stage it cannot serve; each fails the
+        # task permanently through the normal completion path (PLAN-P1b 2.3, DEC-090).
         handler = self._registry.handler_for(kind, stage)
+        refusal = self._refusal(policy, kind)
+        if refuse_shared:
+            handler = refuse_unaccepted_shared
+            policy = None
+        elif refusal is not None:
+            handler = refuse_routing_policy(
+                refusal.code.value, self.worker_id, refusal.route_id, refusal.detail
+            )
+            policy = None  # a refused policy never reaches a handler
         cancel = threading.Event()  # this attempt's own, unset until a request is confirmed
         task_context = TaskContext(
             attempt.task_id,
@@ -1127,6 +1306,8 @@ class Worker:
             CancellationSignal(cancel),
             stage=stage,
             inputs=inputs,
+            routing_policy=policy,
+            shared=shared,
         )
         done = threading.Event()
         outcome: list[HandlerOutcome] = []

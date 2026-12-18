@@ -1,7 +1,9 @@
 """The benchmark worker's provider flags (DEC-071): refused before anything is built,
 and wired to the canned transport for a dry run. No test makes a live call."""
 
+import argparse
 import json
+import re
 import threading
 import time
 import uuid
@@ -11,8 +13,10 @@ from typing import Any, NoReturn
 import pytest
 
 import benchmarks.extract
+import benchmarks.faults
 import benchmarks.ratelimit
 import benchmarks.worker
+from benchmarks.generate import build_tasks, generate_invoices
 from benchmarks.live import (
     API_KEY_ENV,
     CannedTransport,
@@ -21,13 +25,19 @@ from benchmarks.live import (
     ProviderName,
     create_budget_file,
 )
+from benchmarks.provider import SeparatorReader
 from benchmarks.run import BENCH_WORKER_SETTINGS
+from orqestra.calls.recording import InMemoryCallRecorder
+from orqestra.calls.route_policy import RoutingPolicy, parse_policy
+from orqestra.calls.routing import RouteOption
 from orqestra.domain.jobs import JsonValue
 from orqestra.providers import stdlib_transport
 from orqestra.worker.handlers import CancellationSignal, TaskContext
 from orqestra.worker.runtime import Worker
 from orqestra.worker.settings import WorkerSettings
-from orqestra.workloads.invoice.handler import JOB_KIND
+from orqestra.worker.usage import UsageSink
+from orqestra.workloads.invoice.handler import JOB_KIND, invoice_verification_handler
+from orqestra.workloads.invoice.verify import REQUIRED_CAPABILITY
 
 pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("no_network")]
 
@@ -424,6 +434,337 @@ def test_a_stop_request_sets_a_lock_free_flag_and_ends_a_running_wait_within_a_s
     assert stopping.requested is True
     assert took < 0.1 + benchmarks.worker.DELAY_STEP + 0.3  # within a step of the stop
     assert inner.calls[0][1] is False  # not cancelled: the task finishes at full speed
+
+
+# --- the route map: routes, caps and prompt versions per route (P2-8) ---------------------
+
+CAP_RANGE = "--route-cap for 'route-a' must be a whole number from 0 to --cap (16)"
+TWICE = "--route-cap names route 'route-a' twice"
+TIMEOUT = benchmarks.worker.parse_duration("PT0.1S")
+NEVER = "postgresql:///never-connected"
+REAL_HANDLER = invoice_verification_handler
+# 100 invoices in one batch: five need the provider (the generator's mix at its seed).
+PAYLOAD: JsonValue = build_tasks(generate_invoices(100), batch_size=100, max_attempts=3)[0][
+    "payload"
+]
+NEED_THE_PROVIDER = 5
+
+
+def _wired(monkeypatch: pytest.MonkeyPatch, **options: Any) -> tuple[Worker, dict[str, Any]]:
+    """A mix worker on the double, and the arguments its invoice handler was built with."""
+    seen: dict[str, Any] = {}
+
+    def capture(*args: Any, **kwargs: Any) -> Any:
+        seen.update(args=args, kwargs=kwargs)
+        return REAL_HANDLER(*args, **kwargs)
+
+    monkeypatch.setattr(benchmarks.worker, "invoice_verification_handler", capture)
+    worker = benchmarks.worker.build_worker(
+        NEVER, WorkerSettings(_env_file=None), cap=16, call_timeout=TIMEOUT, **options
+    )
+    return worker, seen
+
+
+def _run(
+    sink: UsageSink | None,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    policy: RoutingPolicy | None = None,
+) -> tuple[list[Any], dict[str, int]]:
+    """The ledger's intents and the invoices' outcomes of one run of the handler on
+    ``PAYLOAD``, its calls recorded in memory and turned into ledger rows by ``sink``."""
+    recorder = InMemoryCallRecorder()
+    handler = REAL_HANDLER(*args, **(kwargs | {"recorder": recorder}))
+    context = TaskContext(
+        uuid.UUID(int=1),
+        uuid.UUID(int=2),
+        1,
+        JOB_KIND,
+        CancellationSignal(threading.Event()),
+        routing_policy=policy,
+    )
+    result = handler(context, PAYLOAD)
+    assert isinstance(result, dict)
+    assert isinstance(result["results"], list)
+    outcomes: dict[str, int] = {}
+    for invoice in result["results"]:
+        assert isinstance(invoice, dict)
+        key = f"{invoice['status']}:{invoice['reason']}"
+        outcomes[key] = outcomes.get(key, 0) + 1
+    assert sink is not None
+    return [sink.ledger_intent(intent) for intent in recorder.intents], outcomes
+
+
+def _routes(*flags: str, cap: int = 16) -> benchmarks.worker.RouteMap:
+    """The ``RouteMap`` of a worker's route flags, parsed as ``main`` parses them."""
+    parser = argparse.ArgumentParser()
+    benchmarks.worker.add_route_arguments(parser)
+    args = parser.parse_args(list(flags))
+    return benchmarks.worker.route_map(args.route, args.route_cap, args.prompt_version, cap=cap)
+
+
+@pytest.mark.usefixtures("bench_settings")
+def test_without_route_flags_the_worker_is_wired_and_records_exactly_as_before(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker, seen = _wired(monkeypatch)
+    assert type(worker) is Worker
+    sink = worker._usage
+    assert sink is not None
+    # The single string, not a one-route map: every route records bench-v1, as before.
+    assert sink._prompt_version == "bench-v1"
+    assert sink._prompt_versions is None
+    assert sink.routes == frozenset({"route-a"})
+    assert sink.kinds == (JOB_KIND,)
+    assert dict(worker._route_timeouts) == {"route-a": TIMEOUT}
+    # Today's construction, written out as it was before the route flags.
+    today = UsageSink([JOB_KIND], {"route-a": "bench-double"}, prompt_version="bench-v1")
+    today_args = (
+        {"route-a": SeparatorReader()},
+        [RouteOption("route-a", frozenset({REQUIRED_CAPABILITY}), estimated_cost_units=1)],
+        TIMEOUT,
+    )
+    today_kwargs: dict[str, Any] = {"max_provider_calls_per_attempt": 16}
+    assert seen["kwargs"]["route_caps"] is None
+    assert seen["args"][1:] == today_args[1:]
+    assert _run(sink, seen["args"], seen["kwargs"]) == _run(today, today_args, today_kwargs)
+    intents, _ = _run(sink, seen["args"], seen["kwargs"])
+    assert len(intents) == NEED_THE_PROVIDER
+    assert {(i.route_id, i.provider, i.prompt_version) for i in intents} == {
+        ("route-a", "bench-double", "bench-v1")
+    }
+
+
+@pytest.mark.usefixtures("bench_settings")
+def test_routes_caps_and_versions_reach_the_sink_the_handler_and_the_route_timeouts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    routes = _routes(
+        "--route", "route-a", "--route", "route-b",
+        "--route-cap", "route-a=1", "--prompt-version", "route-a=v-a",
+    )  # fmt: skip
+    worker, seen = _wired(monkeypatch, routes=routes)
+    sink = worker._usage
+    assert sink is not None
+    assert sink.routes == frozenset({"route-a", "route-b"})
+    assert sink._prompt_versions == {"route-a": "v-a", "route-b": "bench-v1"}
+    assert dict(worker._route_timeouts) == {"route-a": TIMEOUT, "route-b": TIMEOUT}
+    options = seen["args"][1]
+    assert [(o.route_id, o.estimated_cost_units) for o in options] == [
+        ("route-a", 1),
+        ("route-b", 2),
+    ]
+    assert dict(seen["kwargs"]["route_caps"]) == {"route-a": 1}
+    intents, outcomes = _run(sink, seen["args"], seen["kwargs"])
+    # The cap binds on route-a: one call, then the rest go to review. No call moves to
+    # route-b (DEC-088, no failover): choose_route still picks the cheapest route.
+    assert [(i.route_id, i.prompt_version) for i in intents] == [("route-a", "v-a")]
+    assert outcomes["needs_review:provider_call_cap_reached"] == NEED_THE_PROVIDER - 1
+
+
+@pytest.mark.usefixtures("bench_settings")
+def test_a_route_cap_of_0_sends_its_invoices_to_review_with_no_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker, seen = _wired(monkeypatch, routes=_routes("--route-cap", "route-a=0"))
+    intents, outcomes = _run(worker._usage, seen["args"], seen["kwargs"])
+    assert intents == []
+    assert outcomes["needs_review:provider_call_cap_reached"] == NEED_THE_PROVIDER
+
+
+@pytest.mark.usefixtures("bench_settings")
+def test_a_route_the_policy_leaves_out_is_never_called_on_a_two_route_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # route-b is this worker's cheapest route, so choose_route picks it; the policy names
+    # only route-a, so route-b's cap is 0 under it (policy_caps) and nothing is called.
+    worker, seen = _wired(monkeypatch, routes=_routes("--route", "route-b", "--route", "route-a"))
+    policy = parse_policy(
+        {
+            "version": 1,
+            "max_calls_per_attempt": 16,
+            "retries_per_call": 0,
+            "routes": [{"route_id": "route-a", "timeout_s": 1}],
+        }
+    )
+    intents, outcomes = _run(worker._usage, seen["args"], seen["kwargs"], policy)
+    assert intents == []
+    assert outcomes["needs_review:provider_call_cap_reached"] == NEED_THE_PROVIDER
+    unpoliced, _ = _run(worker._usage, seen["args"], seen["kwargs"])
+    assert {i.route_id for i in unpoliced} == {"route-b"}  # without the policy, it is called
+
+
+@pytest.mark.parametrize(
+    ("flags", "refusal"),
+    [
+        (["--route", "route a"], "--route 'route a' is not a valid route id"),
+        (["--route", "route-a", "--route", "route-a"], "--route names a route twice"),
+        (["--route-cap", "route-b=1"], "--route-cap names a route that --route does not give"),
+        (["--route-cap", "route-a"], "--route-cap takes ID=VALUE"),
+        (["--route-cap", "route-a="], "--route-cap takes ID=VALUE"),
+        (["--route-cap", "route-a=1", "--route-cap", "route-a=2"], TWICE),
+        (["--route-cap", "route-a=17"], CAP_RANGE),
+        (["--route-cap", "route-a=-1"], CAP_RANGE),
+        (["--route-cap", "route-a=1.5"], CAP_RANGE),
+        (["--prompt-version", "route-b=v"], "--prompt-version names a route that --route"),
+    ],
+)
+def test_bad_route_flags_are_refused_naming_the_flag(flags: list[str], refusal: str) -> None:
+    with pytest.raises(ValueError, match="^" + re.escape(refusal)):
+        _routes(*flags)
+
+
+def test_the_route_flags_keep_their_order_and_default_to_route_a() -> None:
+    assert _routes() == benchmarks.worker.DEFAULT_ROUTES
+    assert _routes().default
+    given = _routes("--route", "z", "--route", "a", "--route-cap", "a=0")
+    assert given.routes == ("z", "a")
+    assert dict(given.caps) == {"a": 0}
+    assert not given.default
+
+
+@pytest.mark.usefixtures("bench_settings")
+@pytest.mark.parametrize(
+    "workload",
+    [
+        ["--workload", "supplier_totals"],
+        ["--provider", "openrouter", "--model", MODEL, "--max-provider-calls", "5", "--dry-run"],
+    ],
+)
+def test_the_route_flags_apply_only_to_the_mix_on_the_double(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    workload: list[str],
+) -> None:
+    monkeypatch.setenv(API_KEY_ENV, SENTINEL)
+    budget = ["--budget-file", str(create_budget_file(tmp_path / "budget"))]
+    extra = budget if "openrouter" in workload else []
+    assert benchmarks.worker.main([*workload, *extra, "--route", "route-b"]) == 1
+    assert _error(capsys) == (
+        "--route, --route-cap and --prompt-version apply only to the mix workload on the double"
+    )
+
+
+@pytest.mark.usefixtures("bench_settings")
+def test_the_route_flags_are_refused_with_the_extract_workload(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    budget = create_budget_file(tmp_path / "budget")
+    assert benchmarks.worker.main([*_extract_dry(budget), "--route-cap", "route-a=1"]) == 1
+    assert _error(capsys).startswith("--route, --route-cap and --prompt-version apply only")
+
+
+@pytest.mark.usefixtures("bench_settings")
+def test_valid_route_flags_get_as_far_as_the_database_url(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    flags = ["--route", "route-a", "--route", "route-b", "--route-cap", "route-b=2"]
+    assert benchmarks.worker.main(flags) == 1
+    assert _error(capsys) == "ORQESTRA_DATABASE_URL is not set"
+
+
+@pytest.mark.usefixtures("bench_settings")
+def test_build_worker_refuses_routes_outside_the_mix_on_the_double() -> None:
+    with pytest.raises(ValueError, match="only the mix workload on the double"):
+        benchmarks.worker.build_worker(
+            NEVER,
+            WorkerSettings(_env_file=None),
+            cap=16,
+            call_timeout=TIMEOUT,
+            workload=benchmarks.worker.WorkloadName.SUPPLIER_TOTALS,
+            routes=_routes("--route", "route-b"),
+        )
+
+
+@pytest.mark.usefixtures("bench_settings")
+def test_the_openrouter_mix_worker_passes_its_route_timeout(tmp_path: Path) -> None:
+    # No network and no key: a dry run on the canned transport, environ empty.
+    choice = ProviderChoice(
+        name=ProviderName.OPENROUTER, model=MODEL, max_provider_calls=5, dry_run=True
+    )
+    worker = benchmarks.worker.build_worker(
+        NEVER,
+        WorkerSettings(_env_file=None),
+        cap=16,
+        call_timeout=TIMEOUT,
+        choice=choice,
+        budget_file=create_budget_file(tmp_path / "budget"),
+        environ={},
+    )
+    assert dict(worker._route_timeouts) == {"route-a": TIMEOUT}
+
+
+@pytest.mark.usefixtures("bench_settings")
+def test_the_extract_worker_passes_no_route_timeouts(tmp_path: Path) -> None:
+    # Its handler does not apply a policy's caps, so it serves no policy job.
+    choice = ProviderChoice(
+        name=ProviderName.OPENROUTER, model=MODEL, max_provider_calls=50, dry_run=True
+    )
+    worker = benchmarks.worker.build_worker(
+        NEVER,
+        WorkerSettings(_env_file=None),
+        cap=12,
+        call_timeout=TIMEOUT,
+        choice=choice,
+        budget_file=create_budget_file(tmp_path / "budget"),
+        environ={},
+        workload=benchmarks.worker.WorkloadName.EXTRACT,
+        documents=10,
+        seed=7,
+    )
+    assert worker._usage is not None
+    assert dict(worker._route_timeouts) == {}
+
+
+@pytest.mark.usefixtures("bench_settings")
+def test_the_supplier_totals_worker_is_unchanged() -> None:
+    worker = benchmarks.worker.build_worker(
+        NEVER,
+        WorkerSettings(_env_file=None),
+        cap=16,
+        call_timeout=TIMEOUT,
+        workload=benchmarks.worker.WorkloadName.SUPPLIER_TOTALS,
+    )
+    assert worker._usage is None
+    assert dict(worker._route_timeouts) == {}
+
+
+@pytest.mark.usefixtures("bench_settings")
+def test_a_slowed_mix_worker_passes_its_route_timeouts() -> None:
+    worker = _built(0.2)
+    assert isinstance(worker, benchmarks.worker._SlowMotionWorker)
+    assert dict(worker._route_timeouts) == {"route-a": TIMEOUT}
+
+
+@pytest.mark.usefixtures("bench_settings")
+def test_the_fault_worker_shares_the_wiring_and_takes_the_route_flags() -> None:
+    plain = benchmarks.faults.build_worker(
+        NEVER, WorkerSettings(_env_file=None), cap=16, call_timeout=TIMEOUT
+    )
+    assert plain._usage is not None
+    assert plain._usage._prompt_version == "bench-v1"
+    assert plain._usage._prompt_versions is None
+    assert dict(plain._route_timeouts) == {"route-a": TIMEOUT}
+    routed = benchmarks.faults.build_worker(
+        NEVER,
+        WorkerSettings(_env_file=None),
+        cap=16,
+        call_timeout=TIMEOUT,
+        routes=_routes("--route", "route-a", "--route", "route-b", "--prompt-version", "route-b=v"),
+    )
+    assert routed._usage is not None
+    assert routed._usage.routes == frozenset({"route-a", "route-b"})
+    assert routed._usage._prompt_versions == {"route-a": "bench-v1", "route-b": "v"}
+    assert dict(routed._route_timeouts) == {"route-a": TIMEOUT, "route-b": TIMEOUT}
+
+
+@pytest.mark.usefixtures("bench_settings")
+def test_the_fault_worker_refuses_bad_route_flags_before_anything_else(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert benchmarks.faults.main(["--route-cap", "route-b=1"]) == 1
+    assert _error(capsys).startswith("--route-cap names a route that --route does not give")
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

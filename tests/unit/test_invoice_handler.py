@@ -23,6 +23,7 @@ from orqestra.calls.recording import (
     ProviderCallIntent,
     ProviderCallResult,
 )
+from orqestra.calls.route_policy import RoutePolicy, RoutingPolicy
 from orqestra.calls.routing import RouteOption
 from orqestra.domain.jobs import AttemptCancelled, AttemptFailed, AttemptSucceeded, JsonValue
 from orqestra.domain.policy import FailureKind
@@ -37,6 +38,7 @@ from orqestra.workloads.invoice.handler import (
     JOB_KIND,
     billable_routes,
     invoice_verification_handler,
+    policy_caps,
 )
 from orqestra.workloads.invoice.verify import REQUIRED_CAPABILITY
 from tests.unit.test_invoice_verify import (
@@ -798,6 +800,119 @@ def test_route_caps_are_checked_against_the_attempt_cap_given() -> None:
     handler_for(MockProvider(), max_provider_calls_per_attempt=2, route_caps={"r1": 2})
     with pytest.raises(ValueError, match="above the attempt's cap"):
         handler_for(MockProvider(), max_provider_calls_per_attempt=2, route_caps={"r1": 3})
+
+
+# --- a routing policy's caps (DEC-090) ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("handler_route_cap", "policy_route_cap", "expected"),
+    [
+        (None, None, 6),  # neither caps the route: the smaller attempt cap, 6
+        (3, None, 3),  # only the handler's cap
+        (None, 2, 2),  # only the policy's cap
+        (3, 2, 2),  # both: the policy's is smaller
+        (2, 5, 2),  # both: the handler's is smaller
+    ],
+)
+def test_a_named_route_takes_the_smallest_of_its_caps_and_the_attempt_s(
+    handler_route_cap: int | None, policy_route_cap: int | None, expected: int
+) -> None:
+    caps = None if handler_route_cap is None else {"r1": handler_route_cap}
+    policy = RoutingPolicy((RoutePolicy("r1", 5, max_calls_per_attempt=policy_route_cap),), 6, 0)
+    attempt, per_route = policy_caps(8, caps, ("r1",), policy)
+    assert (attempt, dict(per_route)) == (6, {"r1": expected})
+
+
+@pytest.mark.parametrize(("handler_cap", "policy_cap"), [(8, 6), (6, 8), (6, 6)])
+def test_the_attempt_takes_the_smaller_cap_and_bounds_every_route(
+    handler_cap: int, policy_cap: int
+) -> None:
+    policy = RoutingPolicy((RoutePolicy("r1", 5),), policy_cap, 0)
+    attempt, per_route = policy_caps(handler_cap, {"r1": handler_cap}, ("r1",), policy)
+    assert attempt == 6
+    assert dict(per_route) == {"r1": 6}  # never above the attempt's own cap
+
+
+def test_a_route_the_policy_leaves_out_is_capped_at_zero() -> None:
+    policy = RoutingPolicy((RoutePolicy("r2", 5),), 6, 0)
+    attempt, per_route = policy_caps(8, {"r1": 3}, ("r1", "r2"), policy)
+    assert (attempt, dict(per_route)) == (6, {"r1": 0, "r2": 6})
+
+
+def policy_context(policy: RoutingPolicy) -> TaskContext:
+    return TaskContext(
+        uuid.UUID(int=1),
+        ATTEMPT,
+        1,
+        JOB_KIND,
+        CancellationSignal(threading.Event()),
+        routing_policy=policy,
+    )
+
+
+def test_a_policy_s_cap_binds_in_the_handler() -> None:
+    mock = MockProvider(["5", "5"])
+    handler = invoice_verification_handler(
+        {"r1": mock},
+        [ROUTE],
+        TIMEOUT,
+        max_provider_calls_per_attempt=4,
+        non_billable_routes=frozenset({"r1"}),
+    )
+    policy = RoutingPolicy((RoutePolicy("r1", 5, max_calls_per_attempt=1),), 4, 0)
+    payload: JsonValue = {"offset": 0, "items": [ambiguous_unit(), ambiguous_unit()]}
+    outcome = run_handler(handler, policy_context(policy), payload)
+    assert isinstance(outcome, AttemptSucceeded)
+    results = cast_results(outcome)
+    assert [(r["status"], r["reason"]) for r in results] == [
+        ("verified", None),
+        ("needs_review", "provider_call_cap_reached"),
+    ]
+    assert len(mock.requests) == 1
+
+
+def test_a_route_the_policy_leaves_out_is_never_called_and_never_failed_over() -> None:
+    mock = MockProvider(["5"])
+    dearer = RouteOption("r2", frozenset({REQUIRED_CAPABILITY}), 9)
+    handler = invoice_verification_handler(
+        {"r1": mock, "r2": mock},
+        [ROUTE, dearer],
+        TIMEOUT,
+        max_provider_calls_per_attempt=4,
+        non_billable_routes=frozenset({"r1", "r2"}),
+    )
+    policy = RoutingPolicy((RoutePolicy("r2", 5),), 4, 0)  # r1, the cheapest, is left out
+    payload: JsonValue = {"offset": 0, "items": [ambiguous_unit()]}
+    outcome = run_handler(handler, policy_context(policy), payload)
+    assert isinstance(outcome, AttemptSucceeded)
+    (result,) = cast_results(outcome)
+    assert (result["status"], result["reason"], result["routing"]) == (
+        "needs_review",
+        "provider_call_cap_reached",
+        {"route_id": "r1"},  # the route chosen and audited; r2 is not tried
+    )
+    assert mock.requests == ()
+
+
+def test_without_a_policy_the_handler_s_own_caps_apply() -> None:
+    mock = MockProvider(["5", "5"])
+    handler = invoice_verification_handler(
+        {"r1": mock},
+        [ROUTE],
+        TIMEOUT,
+        max_provider_calls_per_attempt=4,
+        non_billable_routes=frozenset({"r1"}),
+    )
+    payload: JsonValue = {"offset": 0, "items": [ambiguous_unit(), ambiguous_unit()]}
+    outcome = run_handler(handler, context(), payload)
+    assert isinstance(outcome, AttemptSucceeded)
+    assert [r["status"] for r in cast_results(outcome)] == ["verified", "verified"]
+
+
+def cast_results(outcome: AttemptSucceeded) -> Any:
+    result: Any = outcome.result
+    return result["results"]
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.
