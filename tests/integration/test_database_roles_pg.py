@@ -105,10 +105,9 @@ def cli(url: str, *args: str, stdin: str | None = None) -> dict[str, Any]:
 
 
 @pytest.fixture
-def roles(database_url: str) -> Iterator[tuple[str, str, str, str]]:
-    """Unique owner, application and observer roles and a schema, created from the
-    document's administrator blocks; everything is dropped afterwards, even if a step
-    failed partway."""
+def roles(database_url: str) -> Iterator[tuple[str, str, str]]:
+    """Unique owner and application roles and a schema, created from the document's first
+    block; everything is dropped afterwards, even if a step failed partway."""
     with psycopg.connect(database_url, autocommit=True) as admin:
         row = admin.execute(
             "SELECT rolsuper OR rolcreaterole FROM pg_roles WHERE rolname = current_user"
@@ -117,20 +116,18 @@ def roles(database_url: str) -> Iterator[tuple[str, str, str, str]]:
             pytest.skip("the test database role cannot create roles (CREATEROLE)")
         suffix = secrets.token_hex(4)
         owner, app, schema = f"orq_owner_{suffix}", f"orq_app_{suffix}", f"orq_roles_{suffix}"
-        observer = f"orq_obs_{suffix}"
         try:
             admin.execute(renamed(sql_block("before migrate"), owner, app, schema))
-            admin.execute(renamed(sql_block("observer role"), owner, app, schema, observer))
-            yield owner, app, schema, observer
+            yield owner, app, schema
         finally:
-            for role in (observer, app, owner):
+            for role in (app, owner):
                 admin.execute(
                     "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity "
                     "WHERE usename = %s",
                     (role,),
                 )
             admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            for role in (observer, app, owner):
+            for role in (app, owner):
                 exists = admin.execute(
                     "SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)
                 ).fetchone()
@@ -139,15 +136,40 @@ def roles(database_url: str) -> Iterator[tuple[str, str, str, str]]:
                     admin.execute(f'DROP ROLE "{role}"')
 
 
+@pytest.fixture
+def roles_with_observer(
+    database_url: str, roles: tuple[str, str, str]
+) -> Iterator[tuple[str, str, str, str]]:
+    """The roles of ``roles`` and a unique optional observer (DEC-094), created from the
+    document's observer block and dropped afterwards, before ``roles`` drops the rest."""
+    owner, app, schema = roles
+    observer = "orq_obs_" + owner.removeprefix("orq_owner_")
+    with psycopg.connect(database_url, autocommit=True) as admin:
+        try:
+            admin.execute(renamed(sql_block("observer role"), owner, app, schema, observer))
+            yield owner, app, schema, observer
+        finally:
+            admin.execute(
+                "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = %s",
+                (observer,),
+            )
+            exists = admin.execute(
+                "SELECT 1 FROM pg_roles WHERE rolname = %s", (observer,)
+            ).fetchone()
+            if exists:
+                admin.execute(f'DROP OWNED BY "{observer}"')
+                admin.execute(f'DROP ROLE "{observer}"')
+
+
 def refused(conn: psycopg.Connection[Any], statement: str) -> None:
     with pytest.raises(errors.InsufficientPrivilege):
         conn.execute(statement)
 
 
 def test_the_documented_roles_run_orqestra_and_refuse_everything_else(
-    database_url: str, roles: tuple[str, str, str, str], tmp_path: Path
+    database_url: str, roles: tuple[str, str, str], tmp_path: Path
 ) -> None:
-    owner, app, schema, _ = roles
+    owner, app, schema = roles
     owner_url, app_url = as_role(database_url, owner), as_role(database_url, app)
 
     # The owner migrates, then grants exactly what the document grants.
@@ -266,9 +288,9 @@ def fleet_read(conn: psycopg.Connection[Any]) -> None:
 
 
 def test_the_documented_observer_runs_the_fleet_read_and_nothing_else(
-    database_url: str, roles: tuple[str, str, str, str], tmp_path: Path
+    database_url: str, roles_with_observer: tuple[str, str, str, str], tmp_path: Path
 ) -> None:
-    owner, app, schema, observer = roles
+    owner, app, schema, observer = roles_with_observer
     owner_url, app_url = as_role(database_url, owner), as_role(database_url, app)
     observer_url = as_role(database_url, observer)
 
