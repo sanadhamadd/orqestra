@@ -90,8 +90,9 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from orqestra.calls.route_policy import RoutingPolicy
 from orqestra.domain.jobs import Attempt, AttemptFailed, AttemptOutcome, AttemptSucceeded, JsonValue
 from orqestra.domain.leases import check_duration
+from orqestra.domain.shared import MAX_SHARED_DATA_BYTES
 from orqestra.persistence._shared import owned_transaction
-from orqestra.persistence.jobs import get_job, get_task
+from orqestra.persistence.jobs import get_task
 from orqestra.persistence.lifecycle import (
     AttemptCompletion,
     AttemptFinishedError,
@@ -126,6 +127,7 @@ from orqestra.persistence.provider_usage import (
     record_call_result,
 )
 from orqestra.persistence.routing_policies import read_routing_policy
+from orqestra.persistence.shared_data import read_job_for_attempt, read_shared_text
 from orqestra.persistence.stages import (
     CombineInputsInvalid,
     combine_input_keys,
@@ -144,9 +146,11 @@ from orqestra.worker.handlers import (
     TaskContext,
     outcome_of_exception,
     refuse_routing_policy,
+    refuse_unaccepted_shared,
     run_handler,
 )
 from orqestra.worker.settings import WorkerSettings, server_milliseconds
+from orqestra.worker.shared_cache import SharedCache
 from orqestra.worker.usage import (
     Refusal,
     Reply,
@@ -734,6 +738,8 @@ class Worker:
         self._finished = False
         self._usage = usage
         self._route_timeouts = timeouts
+        # Jobs' shared data, by job (PLAN-P1b 2.3): a hit sends no statement.
+        self._shared_cache = SharedCache(settings.shared_cache_bytes)
         if usage is not None:
             usage.bind(clock=clock, wake=self._wake.notify)
 
@@ -973,33 +979,47 @@ class Worker:
             task = self._call("read_task", lambda conn: get_task(conn, attempt.task_id), context)
             if task is not None and self._stopping_before_start(attempt, returned, context):
                 return
-            job = (
+            # The job and its shared data's size in one statement, as get_job's read was
+            # (PLAN-P1b R1): no job gains a database step, and a plain job no new failure.
+            read = (
                 None
                 if task is None
-                else self._call("read_job", lambda conn: get_job(conn, task.job_id), context)
+                else self._call(
+                    "read_job", lambda conn: read_job_for_attempt(conn, task.job_id), context
+                )
             )
-            if task is None or job is None or job.kind not in self._registry:
+            if task is None or read is None or read[0].kind not in self._registry:
                 self._terminate(
                     ExitCode.DEFECT,
                     "claimed_task_unreadable",
                     "a claimed task, its job or its handler is missing",
                     context,
                 )
+            job, shared_size = read
+            refuse_shared = self._shared_refused(job.kind, shared_size, task.job_id, context)
             policy = None
-            if self._usage is not None and job.kind in self._usage.kinds:
+            inputs = None
+            shared = None
+            if refuse_shared:
+                # The task fails with SharedDataNotAccepted before any other read: it
+                # needs neither its policy, its inputs nor its data.
+                pass
+            elif self._usage is not None and job.kind in self._usage.kinds:
                 # A pre-start read like read_task and read_job (DEC-090): an error holds
                 # the attempt below, and a call past its bound ends the process in _call.
                 # A worker without a sink, or a kind its sink does not cover, reads nothing.
                 policy = self._read_policy(task.job_id, context)
-            inputs = None
-            if self._loads_inputs(job.kind, task.stage):
+            if not refuse_shared and self._loads_inputs(job.kind, task.stage):
                 # A third read in this phase, beside read_task and read_job (DEC-083, F2).
                 # Only a combine task whose kind is staged here loads; the refusing
                 # handler (a plain kind here) needs no inputs. As after read_job, _start
                 # looks for a stop before the handler starts.
                 inputs = self._load_inputs(task.job_id, task.payload, context)
+            if shared_size is not None and not refuse_shared:
+                shared = self._load_shared(task.job_id, context)
         except (psycopg.Error, ConnectionUnavailable) as exc:
-            # Without its payload or its inputs the handler cannot run.
+            # Without its payload, its inputs or its shared data the handler cannot run;
+            # nothing was cached for a failed read (S9).
             self._event(logging.ERROR, "claimed_task_not_started", type(exc).__name__, context)
             self._hold(attempt, returned)
             return
@@ -1013,8 +1033,68 @@ class Worker:
             job_id=task.job_id,
             inputs=inputs,
             policy=policy,
+            shared=shared,
+            refuse_shared=refuse_shared,
         ):
             self._hold(attempt, returned)
+
+    def _shared_refused(
+        self,
+        kind: str,
+        size: int | None,
+        job_id: uuid.UUID,
+        context: Mapping[str, str],
+    ) -> bool:
+        """Whether a task of ``kind`` must fail for shared data it does not accept (pure).
+
+        ``size`` is the job's shared data size from the job read, ``None`` for none
+        (PLAN-P1b 2.3's table). A size over the schema's bound cannot be stored, so it is
+        a defect (exit 7), naming the job only.
+        """
+        if size is None:
+            return False
+        if size > MAX_SHARED_DATA_BYTES:
+            self._terminate(
+                ExitCode.DEFECT,
+                "shared_data_invalid",
+                f"the stored shared data of job {job_id} is over the schema's bound",
+                context,
+            )
+        return not self._registry.accepts_shared(kind)
+
+    def _load_shared(self, job_id: uuid.UUID, context: Mapping[str, str]) -> JsonValue:
+        """This attempt's own copy of the job's shared data: a fresh parse of its text.
+
+        A cache hit sends no statement. A miss reads the text in one supervisor call
+        (operation ``read_shared``) under the operation guard: a database error
+        propagates to ``_claim``, which holds the attempt and caches nothing, and a
+        call past ``db_operation_timeout`` ends the process (exit 4) in ``_call``. The
+        row is immutable, so a cached text never needs invalidating (PLAN-P1b 2.3). A
+        row the job read saw but this read cannot find, or a text the cache refuses,
+        is a defect (exit 7), naming the job only. The parse for every attempt is
+        deliberate: a frozen view shared by all attempts would change the types a
+        handler sees.
+        """
+        cache = self._shared_cache
+        if job_id not in cache:
+            text = self._call("read_shared", lambda conn: read_shared_text(conn, job_id), context)
+            if text is None:
+                self._terminate(
+                    ExitCode.DEFECT,
+                    "shared_data_invalid",
+                    f"the shared data of job {job_id} was not found after its job read",
+                    context,
+                )
+            try:
+                cache.put(job_id, text)
+            except (TypeError, ValueError):
+                self._terminate(
+                    ExitCode.DEFECT,
+                    "shared_data_invalid",
+                    f"the stored shared data of job {job_id} cannot be cached",
+                    context,
+                )
+        return cache.get(job_id)
 
     def _refusal(self, policy: RoutingPolicy | None, kind: str) -> Refusal | None:
         """Why this worker cannot serve ``policy`` for a ``kind`` task, or ``None`` (pure)."""
@@ -1181,6 +1261,8 @@ class Worker:
         job_id: uuid.UUID | None = None,
         inputs: tuple[tuple[str, JsonValue], ...] | None = None,
         policy: RoutingPolicy | None = None,
+        shared: JsonValue | None = None,
+        refuse_shared: bool = False,
     ) -> bool:
         """Start the handler under the ownership guard; False if it must not start.
 
@@ -1202,9 +1284,15 @@ class Worker:
         token = self._watchdog.arm(Guard.OWNERSHIP, deadline, context)
         # A stage this registry cannot serve runs the fixed refusing handler (DEC-043 note),
         # and so does a routing policy this worker cannot serve (DEC-090).
+        # The refusals in order: shared data the kind does not accept, then a routing
+        # policy this worker cannot serve, then a stage it cannot serve; each fails the
+        # task permanently through the normal completion path (PLAN-P1b 2.3, DEC-090).
         handler = self._registry.handler_for(kind, stage)
         refusal = self._refusal(policy, kind)
-        if refusal is not None:
+        if refuse_shared:
+            handler = refuse_unaccepted_shared
+            policy = None
+        elif refusal is not None:
             handler = refuse_routing_policy(
                 refusal.code.value, self.worker_id, refusal.route_id, refusal.detail
             )
@@ -1219,6 +1307,7 @@ class Worker:
             stage=stage,
             inputs=inputs,
             routing_policy=policy,
+            shared=shared,
         )
         done = threading.Event()
         outcome: list[HandlerOutcome] = []

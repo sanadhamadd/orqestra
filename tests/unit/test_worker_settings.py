@@ -1,4 +1,5 @@
 import os
+import uuid
 from datetime import timedelta
 from typing import Any
 
@@ -8,7 +9,13 @@ from pydantic import ValidationError
 from orqestra.config import Settings
 from orqestra.domain.leases import LeasePolicy
 from orqestra.domain.retry import RetryPolicy
-from orqestra.worker.settings import WorkerSettings
+from orqestra.domain.shared import MAX_SHARED_DATA_BYTES
+from orqestra.worker.settings import (
+    DEFAULT_SHARED_CACHE_BYTES,
+    MIN_SHARED_CACHE_BYTES,
+    WorkerSettings,
+)
+from orqestra.worker.shared_cache import ENTRY_OVERHEAD_BYTES, SharedCache
 
 pytestmark = pytest.mark.unit
 
@@ -304,6 +311,51 @@ def test_the_idle_stall_limit_is_read_from_the_environment(
         monkeypatch.setenv(f"ORQESTRA_WORKER_{name.upper()}", str(value))
     monkeypatch.setenv("ORQESTRA_WORKER_IDLE_STALL_LIMIT", "7")
     assert WorkerSettings(_env_file=None).idle_stall_limit == 7
+
+
+# --- the shared data cache (PLAN-P1b 2.3) ------------------------------------------------
+
+
+def test_the_shared_cache_defaults_to_sixteen_mebibytes() -> None:
+    assert settings().shared_cache_bytes == DEFAULT_SHARED_CACHE_BYTES == 16 * 1024 * 1024
+
+
+def test_the_shared_cache_size_is_read_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ORQESTRA_WORKER_SHARED_CACHE_BYTES", "2000000")
+    assert settings().shared_cache_bytes == 2_000_000
+
+
+def test_the_shared_cache_holds_at_least_one_largest_entry() -> None:
+    # D1: an entry costs its text plus its overhead, so the bound alone would refuse
+    # the largest shared data the schema allows.
+    assert MIN_SHARED_CACHE_BYTES == MAX_SHARED_DATA_BYTES + ENTRY_OVERHEAD_BYTES
+    assert settings(shared_cache_bytes=MIN_SHARED_CACHE_BYTES).shared_cache_bytes == (
+        MIN_SHARED_CACHE_BYTES
+    )
+    with pytest.raises(ValidationError) as info:
+        settings(shared_cache_bytes=MIN_SHARED_CACHE_BYTES - 1)
+    ((loc, msg),) = errors(info)
+    assert loc == ("shared_cache_bytes",)
+    assert f"at least {MIN_SHARED_CACHE_BYTES}" in msg
+
+
+def test_a_cache_at_the_minimum_takes_the_largest_shared_data() -> None:
+    cache = SharedCache(settings(shared_cache_bytes=MIN_SHARED_CACHE_BYTES).shared_cache_bytes)
+    prefix = '{"v":"'
+    text = prefix + "é" * ((MAX_SHARED_DATA_BYTES - len(prefix) - 2) // 2) + '"}'
+    assert len(text.encode()) == MAX_SHARED_DATA_BYTES  # exactly the bound in UTF-8 bytes
+    job = uuid.uuid4()
+    cache.put(job, text)
+    assert job in cache
+
+
+@pytest.mark.parametrize("value", [True, -1, 0, 1.5, "lots"])
+def test_the_shared_cache_size_is_a_whole_number_of_bytes(value: object) -> None:
+    with pytest.raises(ValidationError) as info:
+        settings(shared_cache_bytes=value)
+    assert [loc for loc, _ in errors(info)] == [("shared_cache_bytes",)]
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

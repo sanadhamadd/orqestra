@@ -1,0 +1,213 @@
+{
+  "bound_check": {
+    "bound_bytes": 1048576,
+    "fits": true,
+    "margin": 3,
+    "smallest_timeout_ms": 141.5688,
+    "timeout_ms": 2000.0,
+    "worst_ms": 47.1896
+  },
+  "combine": {
+    "baseline_bytes": 63438848,
+    "combine_input_bytes": 10485760,
+    "fan_in": 10,
+    "input_bytes": 10485760,
+    "peak_bytes": 97206272,
+    "shared_bytes": 1048576
+  },
+  "environment": {
+    "compose_project": "not_measured",
+    "cores": 8,
+    "cpu_model": "Apple M3",
+    "docker": {
+      "container": "orqestra-bench-b-p1b6",
+      "image": "postgres:16.15@sha256:9e2cf6287f25c3151f4c9421ccce2b17f3e60061c111a29165e0d2cdd9ff0a97",
+      "image_id": "sha256:9e2cf6287f25c3151f4c9421ccce2b17f3e60061c111a29165e0d2cdd9ff0a97",
+      "vm_cpus": 8,
+      "vm_memory_bytes": 4108828672
+    },
+    "git_dirty": false,
+    "git_sha": "e9c1ec54fafe00aa07d6698f751bb964a6badadb",
+    "memory_bytes": 8589934592,
+    "note": "P1b-6",
+    "platform": "macOS-26.4-arm64-arm-64bit",
+    "postgres": {
+      "fsync": "on",
+      "max_connections": "100",
+      "shared_buffers": "128MB",
+      "synchronous_commit": "on",
+      "version": "PostgreSQL 16.15 (Debian 16.15-1.pgdg13+2) on aarch64-unknown-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit",
+      "work_mem": "4MB"
+    },
+    "python": "3.12.12",
+    "uv_lock_sha256": "843119c60748bc464789268bf124cc18fbe3839bda8e1708320ddb552c139742"
+  },
+  "format": 1,
+  "kind": "shared_load",
+  "measurements": [
+    {
+      "cold_ms": [
+        7.8451,
+        6.0773,
+        6.3949
+      ],
+      "guarded_ms": {
+        "max": 1.8035,
+        "n": 30,
+        "p50": 0.356,
+        "p99": 1.8035
+      },
+      "hit_ms": {
+        "max": 0.0107,
+        "n": 30,
+        "p50": 0.0104,
+        "p99": 0.0107
+      },
+      "load_after": [
+        3.38,
+        2.93,
+        3.08
+      ],
+      "load_before": [
+        3.15,
+        2.88,
+        3.07
+      ],
+      "miss_ms": {
+        "max": 0.8917,
+        "n": 30,
+        "p50": 0.3843,
+        "p99": 0.8917
+      },
+      "noisy": false,
+      "size": 1024,
+      "size_bytes": 1024,
+      "stored_bytes": 1194
+    },
+    {
+      "cold_ms": [
+        6.0344,
+        10.9104,
+        7.1143
+      ],
+      "guarded_ms": {
+        "max": 7.9326,
+        "n": 30,
+        "p50": 1.748,
+        "p99": 7.9326
+      },
+      "hit_ms": {
+        "max": 3.1229,
+        "n": 30,
+        "p50": 0.6203,
+        "p99": 3.1229
+      },
+      "load_after": [
+        3.38,
+        2.93,
+        3.08
+      ],
+      "load_before": [
+        3.38,
+        2.93,
+        3.08
+      ],
+      "miss_ms": {
+        "max": 5.3155,
+        "n": 30,
+        "p50": 2.1087,
+        "p99": 5.3155
+      },
+      "noisy": false,
+      "size": 65536,
+      "size_bytes": 65536,
+      "stored_bytes": 36799
+    },
+    {
+      "cold_ms": [
+        9.41,
+        7.9335,
+        8.3883
+      ],
+      "guarded_ms": {
+        "max": 16.2589,
+        "n": 30,
+        "p50": 2.428,
+        "p99": 16.2589
+      },
+      "hit_ms": {
+        "max": 1.4007,
+        "n": 30,
+        "p50": 1.2946,
+        "p99": 1.4007
+      },
+      "load_after": [
+        3.59,
+        2.98,
+        3.1
+      ],
+      "load_before": [
+        3.38,
+        2.93,
+        3.08
+      ],
+      "miss_ms": {
+        "max": 25.4084,
+        "n": 30,
+        "p50": 5.0962,
+        "p99": 25.4084
+      },
+      "noisy": false,
+      "size": 262144,
+      "size_bytes": 262144,
+      "stored_bytes": 147004
+    },
+    {
+      "cold_ms": [
+        47.1896,
+        26.4924,
+        40.391
+      ],
+      "guarded_ms": {
+        "max": 19.4612,
+        "n": 30,
+        "p50": 10.1952,
+        "p99": 19.4612
+      },
+      "hit_ms": {
+        "max": 5.8857,
+        "n": 30,
+        "p50": 5.4175,
+        "p99": 5.8857
+      },
+      "load_after": [
+        4.82,
+        3.25,
+        3.19
+      ],
+      "load_before": [
+        3.59,
+        2.98,
+        3.1
+      ],
+      "miss_ms": {
+        "max": 67.2734,
+        "n": 30,
+        "p50": 23.6304,
+        "p99": 67.2734
+      },
+      "noisy": false,
+      "size": 1048576,
+      "size_bytes": 1048576,
+      "stored_bytes": 587812
+    }
+  ],
+  "recorded_at": "2026-12-17T09:13:36+00:00",
+  "settings": {
+    "cold_method": "server restart",
+    "cold_restarts": 3,
+    "runs": 30,
+    "seed": 1048576,
+    "warmups": 3
+  }
+}
