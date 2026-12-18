@@ -155,7 +155,20 @@ the run with exit 1 rather than holding it.
 
 ## Which role runs it
 
-The read needs `SELECT` only, and runs as `orqestra_app` from [docs/database-roles.md](database-roles.md). A
-separate read-only monitoring role is an open question.
+The read needs `SELECT` only. It runs as `orqestra_app` from [docs/database-roles.md](database-roles.md), but a
+monitoring host is better given the optional observer role,
+[`orqestra_observer`](database-roles.md#an-optional-read-only-observer). The observer can read only the columns the
+fleet commands read, and it can't write. Point the commands at it:
+
+```sh
+ORQESTRA_DATABASE_URL=postgresql://orqestra_observer@db.example.internal/orqestra orqestra fleet status --check
+ORQESTRA_DATABASE_URL=postgresql://orqestra_observer@db.example.internal/orqestra \
+    orqestra fleet metrics --output /var/lib/node_exporter/textfile/orqestra.prom
+```
+
+Keep its password out of the command line (a `~/.pgpass` file or `PGPASSWORD` in the job's environment). The
+observer can run no other `orqestra` command: `job status`, `job summary`, `job usage` and `job routing` read
+columns it isn't granted, and are refused with a permission error (exit 1). The observer can list which hosts ran
+attempts (`attempts.worker_id`), although the fleet read itself only counts them.
 
 <!-- Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE. -->

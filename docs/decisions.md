@@ -103,6 +103,7 @@ per-job-kind policy (DEC-034, DEC-040, DEC-053). No inbound API or framework is 
 | [DEC-089](#dec-089--routing-policy-caps-and-reporting-usage-and-the-call-budget-by-route-read-in-the-usage-reports-one-snapshot) | Routing policy, caps and reporting: usage and the call budget by route, read in the usage report's one snapshot | Proposed |
 | [DEC-090](#dec-090--routing-policy-caps-and-reporting-one-refusing-handler-for-a-task-this-worker-cannot-serve-and-the-policy-read-before-the-handler-starts) | Routing policy, caps and reporting: one refusing handler for a task this worker cannot serve, and the policy read before the handler starts | Proposed |
 | [DEC-091](#dec-091--fleet-health-is-a-read-only-command-with-text-metrics-and-no-service) | Fleet health is a read-only command with text metrics and no service | Proposed |
+| [DEC-094](#dec-094--an-optional-read-only-observer-role-with-column-level-grants-on-exactly-what-the-fleet-read-reads) | An optional read-only observer role, with column-level grants on exactly what the fleet read reads | Proposed |
 
 ## Repository foundation
 
@@ -2514,5 +2515,22 @@ These entries record P2's decisions: routing policy, caps and reporting, approve
   - `tests/unit/test_fleet_snapshot_sql.py` and `tests/integration/test_fleet_snapshot_pg.py`: one instant, no forbidden column, the read-only transaction, recovery lag exact for a lease ended 300 s earlier, running tasks equal to running attempts under concurrent completions, and a completion committed during the read.
   - `tests/unit/test_cli.py` and `tests/integration/test_cli_fleet_pg.py`: the exit codes, the claim look-back, the connect timeout, the atomic file and its mode, an unreachable database as exit 1 without the URL, and the JSON and metrics text agreeing for two kinds.
   - `benchmarks/fleet_read.py`: the read at 10,000, 100,000 and 1,000,000 tasks, cold and warm, per statement.
+
+### DEC-094 — An optional read-only observer role, with column-level grants on exactly what the fleet read reads
+- **Status:** Proposed · recorded by OBS-1 · answers X1's open question 3 (a read-only monitoring role) · builds on DEC-091 and the roles of `docs/database-roles.md`
+- **WHAT:**
+  - **An optional role.** `orqestra_observer` is `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT`, with `CONNECT` on the database and `USAGE` on the schema. It's created once by an administrator, and an operator who doesn't create it runs the fleet commands as `orqestra_app`, as before.
+  - **Column-level grants, nothing else.** After every migration the owner grants `SELECT` on exactly the 26 columns that `verify_current` and `read_fleet_snapshot` read: `schema_migrations` (3), `jobs` (2), `tasks` (6), `job_stages` (5) and `attempts` (10). There is no table-level privilege, no `INSERT`, `UPDATE` or `DELETE`, and no access to `job_shared_data`, `job_routing_policies`, `staged_jobs` or the provider usage ledger.
+  - **No code or schema change.** The fleet read already names only those columns. PostgreSQL checks column privileges when it plans a statement, so a statement that names an ungranted column fails before reading a row; `count(*)` needs only one granted column of its table.
+  - **Kept in step by a test.** The document's SQL is applied as written, and the real CLI runs both fleet commands as the observer. A fleet read that starts needing another column therefore fails the test until the document grants it.
+- **WHY:**
+  - A monitoring host otherwise holds `orqestra_app`'s password, which reads every payload, result and error message and can write every job's rows. The fleet read needs none of that.
+  - Column grants are enforced by PostgreSQL itself, need nothing from Orqestra's code, and fail loudly: a missing grant is a permission error, never a wider read.
+- **RUNNER-UP:** views (or `SECURITY DEFINER` functions) owned by the owner, exposing only the fleet aggregates, with `SELECT` granted on the views alone.
+- **WHY NOT:** the fleet read names base tables, so views would need a migration plus a second read path, or a change to the read, which would then depend on the views being current. A view runs with its owner's rights, so a mistake in a view widens access silently, while a missing column grant fails loudly. A table-level `SELECT` on the five tables was rejected outright: it reaches `tasks.payload`, `tasks.result` and `attempts.error_message`.
+- **TRADE-OFFS:**
+  - The observer can select its columns row by row, not only in aggregate. It can list which hosts ran attempts (`attempts.worker_id` holds a host name), and it can read each attempt's `error_type`, `failure_kind` and `revoked_reason`. Those three are closed sets, never free text. The read itself only counts workers (DEC-091).
+  - A column added to the fleet read needs a change to the document's grants, which the test enforces. A migration that recreates one of the five tables drops its grants until the block is run again, as for `orqestra_app`.
+- **VERIFICATION:** `tests/integration/test_database_roles_pg.py` applies both documented observer blocks as written. As the observer, the real `orqestra fleet status` and `fleet metrics` succeed; that is also the evidence that `count(*)` works under column grants. The role's flags are checked (not inheriting, no membership of `orqestra_app`). Payloads, results, error messages, other tables and every write are refused, and so is `orqestra job status`, with a permission error. The observer's column privileges equal the document's list, all 26, with no table-level privilege, and revoking any one of them breaks the read.
 
 <!-- Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE. -->
