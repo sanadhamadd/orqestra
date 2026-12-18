@@ -1288,6 +1288,167 @@ flowchart LR
   if the connection is already inside a transaction. A database error propagates and no
   partial report is returned.
 
+For a job with a stored routing policy, `orqestra job usage --by-route` adds the usage per
+route and checks the call budget against the stored caps: see
+[Routing policy, caps and reporting](#routing-policy-caps-and-reporting).
+
+## Routing policy, caps and reporting
+
+A job of kind `invoice_verification` can carry a routing policy (DEC-085 to DEC-090). It
+names the routes the job's provider calls may use, each route's timeout, and caps: one per
+attempt and, optionally, one per route. A worker that can serve the policy enforces those
+caps, and `orqestra job usage --by-route` reports the job's calls route by route. A policy
+changes no routing decision: the handler still picks the cheapest eligible route
+(DEC-055). When a route's cap is used up, the invoice goes to review (`needs_review`,
+`provider_call_cap_reached`), never to another route.
+
+Three files describe a submission, and three commands use them. The examples below need a
+local database and the benchmark worker on its offline double: no key, no network and no
+paid call.
+
+**The tasks.** As in [Submitting jobs](#submitting-jobs). Each amount written as text that
+is not a plain number (`"1,500"`) is ambiguous and costs one provider call, so this task
+needs 2 calls (`calls_per_task`, 2) and, with one retry per call, up to 4.
+
+<!-- routing-example: tasks -->
+```json
+[
+  {"task_key": "batch-0", "max_attempts": 2, "payload": {"offset": 0, "items": [
+    {"invoice_id": "INV-1", "lines": [{"line_id": "L1", "quantity": 2, "unit_amount": "1,500"}], "total": "3,000"}]}}
+]
+```
+
+**The policy file** (`--routing-policy FILE`). Version 1 has exactly these keys. Each route
+has a `route_id` and a `timeout_s` (whole seconds), and optionally its own
+`max_calls_per_attempt` and `prompt_version`. A route's cap may not exceed the attempt's.
+`retries_per_call` is the most retries a call may make. Any other key is refused, and
+`escalate_on` is no exception: there is no escalation.
+
+<!-- routing-example: policy -->
+```json
+{
+  "version": 1,
+  "routes": [
+    {"route_id": "reader", "timeout_s": 20, "max_calls_per_attempt": 4, "prompt_version": "bench-v1"}
+  ],
+  "max_calls_per_attempt": 8,
+  "retries_per_call": 1
+}
+```
+
+The policy is stored with the job, append-only. A resubmission with the same idempotency key
+is compared by `jsonb` equality, so key order and spacing don't matter. The stored
+`policy_sha256` is a label over the canonical text, never the test (DEC-086, DEC-087).
+
+**The fleet file** (`--routes FILE`) is your statement of the fleet that will serve the job:
+each route's provider, model and call timeout, and the workers' timing, in whole
+milliseconds. `usage_handoff_bound_ms` may not be less than three database bounds. It
+describes the fleet; nothing compares it with the running workers (see
+[Known limitations](limitations.md)).
+
+<!-- routing-example: fleet -->
+```json
+{
+  "version": 1,
+  "routes": {"reader": {"provider": "double", "model": "separator-reader", "timeout_ms": 20000}},
+  "execution_timeout_ms": 300000,
+  "fence_margin_ms": 1000,
+  "usage_handoff_bound_ms": 2400,
+  "db_operation_timeout_ms": 800
+}
+```
+
+**The price file** (`--estimate-prices FILE`) gives each route's price ceiling per call in
+dollars, as plain decimal text. It is used only to print an estimate before the job is
+stored, never a charge. `--max-estimated-spend USD` refuses the job if the estimate is
+above it.
+
+<!-- routing-example: prices -->
+```json
+{"version": 1, "per_call_ceiling_usd": {"reader": "0.0004"}}
+```
+
+**Submitting.** `orqestra job submit` checks the policy, then the fleet file against it,
+then the estimate, all before it touches the database, so a refusal stores nothing. The
+fleet must map every route the policy names, with a call timeout no longer than the
+policy's. Each cap must cover the largest task's worst case, and the attempt's worst-case
+call time must fit the execution timeout less the fence margin. A staged job can't carry a
+policy.
+
+```sh
+uv run orqestra job submit --kind invoice_verification --idempotency-key routing-demo \
+    --routing-policy policy.json --routes fleet.json \
+    --estimate-prices prices.json --max-estimated-spend 1.00 tasks.json
+# {"status": "ok", "job_id": "…", "kind": "invoice_verification", "idempotency_key": "routing-demo", "created": true, "created_at": "…", "routing": {"policy_sha256": "f2dfb9e228ae0f2b858424fd3cc2e79efd9c9e0d80ef0cdff406f603e6fed83a", "worst_case_calls": {"attempt": 4, "routes": {"reader": 4}}, "estimate": {"label": "estimate, not a charge", "per_route": {"reader": "0.0032"}, "total": "0.0032"}}}
+```
+
+The same submission against a fleet whose `reader` route waits longer than the policy
+allows:
+
+<!-- routing-example: fleet-too-slow -->
+```json
+{
+  "version": 1,
+  "routes": {"reader": {"provider": "double", "model": "separator-reader", "timeout_ms": 30000}},
+  "execution_timeout_ms": 300000,
+  "fence_margin_ms": 1000,
+  "usage_handoff_bound_ms": 2400,
+  "db_operation_timeout_ms": 800
+}
+```
+
+```sh
+uv run orqestra job submit --kind invoice_verification --routing-policy policy.json \
+    --routes fleet-too-slow.json tasks.json
+# {"status": "error", "error": "the fleet in --routes cannot serve the routing policy: route_timeout_above_policy (route reader)"}
+```
+
+**Serving the job.** A worker reads the policy when it claims the job's task, before the
+handler starts (DEC-090). Only a worker built with a `UsageSink` and a timeout per route
+(`Worker(..., usage=sink, route_timeouts={...})`) can serve it:
+- if a route the policy names has no provider or no timeout on the worker, the task fails
+  permanently as `route_unavailable`, with no call made. So it does if the policy sets a
+  `prompt_version` for the route and the worker's sink records another, or none; the
+  message then ends "the prompt version differs" and names neither version. Compare the
+  policy's `prompt_version` per route in `orqestra job routing JOB_ID` with the version the
+  worker is configured to record (for the benchmark worker, `--prompt-version`, by default
+  `bench-v1`). If a route's worker timeout is
+  above the policy's, or the attempt's worst case doesn't fit the worker's timing, it
+  fails as `routing_policy_exceeds_timing`. Both go through the normal completion;
+- otherwise the handler runs with the smaller of its own caps and the policy's. A route the
+  policy doesn't name gets a cap of 0.
+
+`orqestra worker run` can't serve a policy job ([Known limitations](limitations.md)). The
+benchmark worker can, on its offline double, with `--route`, `--route-cap` and
+`--prompt-version` ([Running the benchmarks](#running-the-benchmarks)):
+
+```sh
+# The ORQESTRA_WORKER_* settings of "Running a worker" above; --call-timeout is the fleet file's timeout_ms.
+uv run python -m benchmarks.worker --route reader --cap 8 --call-timeout PT20S
+# Stop it with Ctrl-C once `orqestra job status <job_id>` reports "job_status": "succeeded".
+```
+
+**Reading it back.** `orqestra job routing JOB_ID` prints the stored policy, and
+`orqestra job usage JOB_ID --by-route` adds `by_route`, one row per route and model, from
+the same snapshot as the report. For a job with a stored policy, the call budget is checked
+against the stored caps (`"cap_source": "job"`), and `--max-provider-calls-per-attempt` is
+not used. Each row's token sums leave out answered calls that recorded no token counts.
+`answered_without_tokens` counts those calls and `tokens_partial` flags them, so a partial
+sum is never read as a full one.
+
+```sh
+uv run orqestra job routing <job_id>
+# {"status": "ok", "job_id": "…", "policy_sha256": "f2dfb9e228ae0f2b858424fd3cc2e79efd9c9e0d80ef0cdff406f603e6fed83a", "policy": {"version": 1, "routes": [{"route_id": "reader", "timeout_s": 20, "max_calls_per_attempt": 4, "prompt_version": "bench-v1"}], "max_calls_per_attempt": 8, "retries_per_call": 1}}
+uv run orqestra job usage <job_id> --by-route
+# {"status": "ok", …, "finality": "closed", …, "calls": 2, "answered": 2, …, "reported_totals": {"tokens": {"amount": "10", "calls": 2}}, …, "by_route": [{"route_id": "reader", "model": null, "calls": 2, "answered": 2, "failed": 0, "unresolved": 0, "input_tokens": {"total": 0, "missing": 2, "complete": false}, "output_tokens": {"total": 0, "missing": 2, "complete": false}, "answered_without_tokens": 2, "tokens_partial": true, "reported_totals": {"tokens": {"amount": "10", "calls": 2}}}]}
+```
+
+The invoice's two ambiguous amounts took 2 calls, within the route's cap of 4, and the
+invoice verified. The offline double reports its usage as an amount in its own unit and
+no input or output token counts. So both answered calls are `answered_without_tokens`,
+and the route's token sums are marked partial (`"complete": false`) rather than read as
+zero.
+
 ## Fleet health
 
 `orqestra fleet status` and `orqestra fleet metrics` report on the whole fleet from one read-only snapshot of
@@ -1322,7 +1483,7 @@ The JSON is printed as one line; it is wrapped above for reading.
 | Flag | Commands | Default | Meaning |
 | --- | --- | --- | --- |
 | `--window DURATION` | both | `PT15M` | How far back finished, failed and revoked attempts and seen workers are counted. Claims are looked back over at least 15 minutes whatever the window, so a short window cannot report a kind as unclaimed. |
-| `--timeout DURATION` | both | `PT5S` | Each statement's timeout, and the connect timeout unless `ORQESTRA_DATABASE_URL` sets its own `connect_timeout`. |
+| `--timeout DURATION` | both | `PT5S` | Each statement's timeout, and the connect timeout too unless `ORQESTRA_DATABASE_URL` sets `connect_timeout` or `PGCONNECT_TIMEOUT` is set (an empty value counts as unset). `PGCONNECT_TIMEOUT=0` (libpq: wait forever) leaves the connection unbounded while `--timeout` still bounds each statement. |
 | `--check` | `status` | off | Exit 3 when a finding is at or above `--severity`. |
 | `--severity error\|warning` | `status` | `error` | With `--check` only: the least serious finding that fails the check. |
 | `--output PATH` | `metrics` | stdout | Replace `PATH` with the text atomically (a temporary file in the same directory, then a rename). Name it `*.prom` for node-exporter's textfile collector. |

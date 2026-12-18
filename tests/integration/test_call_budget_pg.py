@@ -6,8 +6,10 @@ to commit a task row that ``submit_job`` would never add to an existing job, so
 the snapshot test can show it stays unseen.
 """
 
+import dataclasses
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from datetime import UTC, datetime
 
 import psycopg
 import pytest
@@ -15,9 +17,19 @@ from psycopg.pq import TransactionStatus
 from psycopg.rows import TupleRow, tuple_row
 from psycopg.types.json import Jsonb
 
-from orqestra.aggregation.budget import BudgetVerdict, CallBudgetCheck, read_job_call_budget
+from orqestra.aggregation.budget import (
+    BudgetVerdict,
+    CallBudgetCheck,
+    read_job_call_budget,
+    read_job_route_budget,
+)
 from orqestra.aggregation.invoice import WrongJobKindError
-from orqestra.aggregation.usage import JobUsageReport, UsageFinality, read_job_usage
+from orqestra.aggregation.usage import (
+    JobUsageReport,
+    UsageFinality,
+    read_job_usage,
+    report_job_route_usage,
+)
 from orqestra.calls.route_policy import RoutingPolicy, parse_policy
 from orqestra.persistence import snapshots
 from orqestra.persistence.lifecycle import start_attempt
@@ -199,13 +211,19 @@ def test_a_revoked_attempt_with_an_unresolved_call_is_unknown_and_a_lower_bound(
 # --- refusals ----------------------------------------------------------------------
 
 
-def test_a_missing_job_is_none(db: Conn) -> None:
-    assert read_job_call_budget(db, uuid.uuid4(), cap=1) is None
+# Both readers share one body, so each refusal is shown through both names.
+READERS = pytest.mark.parametrize("reader", [read_job_call_budget, read_job_route_budget])
+
+
+@READERS
+def test_a_missing_job_is_none(db: Conn, reader: Callable[..., object]) -> None:
+    assert reader(db, uuid.uuid4(), cap=1) is None
     assert db.info.transaction_status is IDLE
 
 
+@READERS
 def test_another_kind_of_job_is_refused_before_any_ledger_row_or_task_is_read(
-    db: Conn, monkeypatch: pytest.MonkeyPatch
+    db: Conn, monkeypatch: pytest.MonkeyPatch, reader: Callable[..., object]
 ) -> None:
     (task,) = new_tasks(db, "x", kind="diagnostic.echo")
 
@@ -216,7 +234,7 @@ def test_another_kind_of_job_is_refused_before_any_ledger_row_or_task_is_read(
         monkeypatch.setattr(snapshots.JobBatchSnapshot, read, never_read)
 
     with pytest.raises(WrongJobKindError, match=r"diagnostic\.echo"):
-        read_job_call_budget(db, task.job_id, cap=1)
+        reader(db, task.job_id, cap=1)
 
     assert db.info.transaction_status is IDLE
 
@@ -232,8 +250,9 @@ def test_a_caller_open_transaction_is_refused(db: Conn) -> None:
     assert db.info.transaction_status is IDLE
 
 
+@READERS
 def test_an_invalid_cap_is_refused_before_anything_is_read(
-    db: Conn, monkeypatch: pytest.MonkeyPatch
+    db: Conn, monkeypatch: pytest.MonkeyPatch, reader: Callable[..., object]
 ) -> None:
     (task,) = new_tasks(db, "a")
 
@@ -243,7 +262,7 @@ def test_an_invalid_cap_is_refused_before_anything_is_read(
     monkeypatch.setattr("orqestra.aggregation.budget.job_batch_snapshot", never_opened)
 
     with pytest.raises(ValueError, match="cap"):
-        read_job_call_budget(db, task.job_id, cap=-1)
+        reader(db, task.job_id, cap=-1)
 
 
 # --- a job with a stored routing policy (P2-4) -----------------------------------------
@@ -331,6 +350,58 @@ def test_a_job_without_a_policy_is_still_checked_against_the_operator_cap(db: Co
         3,
         BudgetVerdict.EXCEEDED,
     )
+
+
+def unstamped(report: JobUsageReport) -> JobUsageReport:
+    """``report`` without its snapshot's time, to compare two reads of the same job."""
+    return dataclasses.replace(report, observed_at=datetime.min.replace(tzinfo=UTC))
+
+
+@pytest.mark.parametrize("policy_job", [True, False], ids=["policy job", "plain job"])
+def test_the_route_budget_read_is_the_call_budget_read_with_its_routes(
+    db: Conn, policy_job: bool
+) -> None:
+    """One body: the same report and check, and the routes of the same job."""
+    if policy_job:
+        job_id = one_closed_attempt(db, ["route-a", "route-a", "route-a", "route-c"])
+    else:
+        job_id = closed_with_calls(db, 3, max_attempts=1)
+
+    read = read_job_route_budget(db, job_id, cap=2)
+    assert read is not None
+    assert db.info.transaction_status is IDLE
+    report, routes, check = read
+
+    # Each read is its own snapshot with its own observed_at; everything else is equal.
+    again, again_check = budget_of(db, job_id, cap=2)
+    assert (unstamped(report), check) == (unstamped(again), again_check)
+    assert check.cap_source == ("job" if policy_job else "operator")
+    route_read = report_job_route_usage(db, job_id)
+    assert route_read is not None
+    assert (unstamped(report), routes) == (unstamped(route_read[0]), route_read[1])
+
+
+def test_the_routes_come_from_the_reports_own_snapshot(
+    db: Conn, other: Conn, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A call committed while the read is open is in neither the report nor its routes."""
+    (task,) = new_tasks(db, "t-0", max_attempts=1)
+    store_policy(db, task.job_id)
+    attempt = start_attempt(db, task.id, "w", policy=POLICY)
+    answered(db, attempt.id, 0, route_id="route-a")
+    summed = snapshots.JobBatchSnapshot.max_attempts_total
+
+    def late_call_then_sum(snapshot: snapshots.JobBatchSnapshot) -> int:
+        answered(other, attempt.id, 1, route_id="route-a")
+        return summed(snapshot)
+
+    monkeypatch.setattr(snapshots.JobBatchSnapshot, "max_attempts_total", late_call_then_sum)
+    read = read_job_route_budget(db, task.job_id, cap=1)
+    assert read is not None
+    report, routes, check = read
+
+    assert report.calls == check.calls == 1
+    assert sum(route.calls for route in routes.by_route.values()) == 1
 
 
 def test_an_extraction_job_is_refused_even_with_a_stored_policy(db: Conn) -> None:

@@ -236,26 +236,37 @@ _REFUSALS: dict[str, type[PermanentError]] = {
     ROUTE_UNAVAILABLE: RouteUnavailable,
     EXCEEDS_TIMING: RoutingPolicyExceedsTiming,
 }
+PROMPT_VERSION_DIFFERS = "prompt_version_differs"
+_DETAILS: dict[str, str] = {PROMPT_VERSION_DIFFERS: "the prompt version differs"}
 
 
-def refuse_routing_policy(code: str, worker_id: str, route_id: str | None) -> Handler:
+def refuse_routing_policy(
+    code: str, worker_id: str, route_id: str | None, detail: str | None = None
+) -> Handler:
     """The fixed handler for a task whose routing policy this worker cannot serve (DEC-090).
 
     ``code`` is a refusal code of ``orqestra.worker.usage.RefusalCode``, as its value:
-    ``route_unavailable`` or ``routing_policy_exceeds_timing``. The handler makes no
-    provider call and raises the matching permanent error, so the task fails through
-    the normal completion path, as ``refuse_missing_stage`` does, and the worker keeps
-    running. Its message names the worker and the route (or the attempt's calls as a
-    whole), never a value of the policy.
+    ``route_unavailable`` or ``routing_policy_exceeds_timing``. ``detail`` is a
+    ``RefusalDetail`` value or ``None``; only ``prompt_version_differs`` exists, and
+    only with ``route_unavailable``. The handler makes no provider call and raises
+    the matching permanent error, so the task fails through the normal completion
+    path, as ``refuse_missing_stage`` does, and the worker keeps running. Its message
+    names the worker and the route (or the attempt's calls as a whole) and the
+    detail's reason, never a value of the policy: not even a prompt version.
     """
     try:
         error = _REFUSALS[code]
     except KeyError:
         msg = "code must be a routing policy refusal code"
         raise ValueError(msg) from None
+    if detail is not None and (detail not in _DETAILS or error is not RouteUnavailable):
+        msg = "detail must be a route_unavailable refusal detail"
+        raise ValueError(msg)
     what = "the attempt's calls" if route_id is None else f"route {route_id!r}"
     if error is RouteUnavailable:
         reason = f"worker {worker_id!r} cannot serve {what} of the job's routing policy"
+        if detail is not None:
+            reason += f": {_DETAILS[detail]}"
     else:
         reason = (
             f"worker {worker_id!r} cannot serve {what} of the job's routing policy "

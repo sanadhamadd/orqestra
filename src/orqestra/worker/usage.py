@@ -194,17 +194,27 @@ class RefusalCode(StrEnum):
     EXCEEDS_TIMING = "routing_policy_exceeds_timing"
 
 
+class RefusalDetail(StrEnum):
+    """Why a route is unavailable, when it is not simply unmapped. Values are stable identifiers."""
+
+    PROMPT_VERSION_DIFFERS = "prompt_version_differs"
+
+
 @dataclass(frozen=True, slots=True)
 class Refusal:
     """One reason a worker cannot serve a policy.
 
-    ``route_id`` names the route concerned: the missing route, or the route whose
-    worker call timeout is above the policy's ``timeout_s``. It is ``None`` when
-    the attempt's calls as a whole do not fit in its execution time.
+    ``route_id`` names the route concerned: the missing route, the route whose
+    policy prompt version the sink does not record, or the route whose worker
+    call timeout is above the policy's ``timeout_s``. It is ``None`` when the
+    attempt's calls as a whole do not fit in its execution time. ``detail`` is
+    set only for ``route_unavailable`` on a prompt version mismatch; it names
+    the reason, never a version.
     """
 
     code: RefusalCode
     route_id: str | None = None
+    detail: RefusalDetail | None = None
 
 
 def _route_call_times(
@@ -275,6 +285,9 @@ def policy_fits_worker(
 
     - ``route_unavailable``, with the first route that the sink does not map or
       that has no call timeout in ``worker_route_timeouts``;
+    - ``route_unavailable`` with ``prompt_version_differs``, with the first route
+      whose policy sets a ``prompt_version`` that is not the one the sink records
+      for it (a sink that records none for the route does not match);
     - ``routing_policy_exceeds_timing``, with the first route whose worker call
       timeout is above the policy's ``timeout_s``, so a check with the policy's own
       timeouts is never looser than this one;
@@ -288,6 +301,12 @@ def policy_fits_worker(
     for route in policy.routes:
         if route.route_id not in sink.routes or route.route_id not in worker_route_timeouts:
             return Refusal(RefusalCode.ROUTE_UNAVAILABLE, route.route_id)
+    for route in policy.routes:
+        wanted = route.prompt_version
+        if wanted is not None and sink.prompt_version_for(route.route_id) != wanted:
+            return Refusal(
+                RefusalCode.ROUTE_UNAVAILABLE, route.route_id, RefusalDetail.PROMPT_VERSION_DIFFERS
+            )
     for route in policy.routes:
         timeout = worker_route_timeouts[route.route_id]
         check_duration("route call timeout", timeout)
@@ -447,6 +466,19 @@ class UsageSink:
         """The route ids this sink maps to a provider: the routes its worker can record."""
         return frozenset(self._providers)
 
+    def prompt_version_for(self, route_id: str) -> str | None:
+        """The prompt version this sink records for ``route_id``'s intents, or ``None``.
+
+        The one version for every route, or the map's entry (``None`` for a route
+        the map leaves out). ``ValueError`` for a route the sink does not map.
+        """
+        if route_id not in self._providers:
+            msg = "the route has no provider in the usage sink's wiring"
+            raise ValueError(msg)
+        if self._prompt_versions is None:
+            return self._prompt_version
+        return self._prompt_versions.get(route_id)
+
     @property
     def tiers(self) -> Mapping[str, CaptureTier]:
         """The kind-to-tier map recovery uses for this sink's kinds: T3 for each."""
@@ -468,11 +500,7 @@ class UsageSink:
             provider=provider,
             route_id=intent.route_id,
             capability=intent.capability,
-            prompt_version=(
-                self._prompt_version
-                if self._prompt_versions is None
-                else self._prompt_versions.get(intent.route_id)
-            ),
+            prompt_version=self.prompt_version_for(intent.route_id),
             model=self._models.get(intent.route_id),
             field_kind=intent.field_kind,
             item_index=intent.item_index,

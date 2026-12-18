@@ -1293,7 +1293,9 @@ class Worker:
             handler = refuse_unaccepted_shared
             policy = None
         elif refusal is not None:
-            handler = refuse_routing_policy(refusal.code.value, self.worker_id, refusal.route_id)
+            handler = refuse_routing_policy(
+                refusal.code.value, self.worker_id, refusal.route_id, refusal.detail
+            )
             policy = None  # a refused policy never reaches a handler
         cancel = threading.Event()  # this attempt's own, unset until a request is confirmed
         task_context = TaskContext(

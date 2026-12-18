@@ -1152,6 +1152,52 @@ def test_a_replay_adds_only_the_table_check_and_the_two_comparisons(
     assert sent[2:] == [jobs._HAS_EXTRA_TABLES, policies._SAME, shared_data._SAME]
 
 
+def conflicting_pair(case: str) -> tuple[JobSubmission, JobSubmission]:
+    """A stored request and a replay of its key whose content (tasks or items) differs."""
+    if case == "staged":
+
+        def staged(items: int) -> JobSubmission:
+            plan = plan_staged_job(
+                [{"n": i} for i in range(items)], batch_size=2, fan_in=2, max_attempts=3, params={}
+            )
+            return JobSubmission(
+                KIND,
+                plan,
+                idempotency_key="clash-staged",
+                max_result_bytes=100,
+                max_combine_input_bytes=200,
+            )
+
+        return staged(6), staged(8)
+    stored, replay = submission("a", key=f"clash-{case}"), submission("b", key=f"clash-{case}")
+    if case == "plain-with-extras":  # equal extras: only the tasks differ
+        stored = dataclasses.replace(stored, routing_policy=READER, shared=SHARED)
+        replay = dataclasses.replace(replay, routing_policy=READER, shared=SHARED)
+    return stored, replay
+
+
+@pytest.mark.parametrize("case", ["plain", "plain-with-extras", "staged"])
+def test_a_content_conflict_sends_the_key_lookup_and_nothing_that_compares_a_policy_or_shared_data(
+    db: Conn, sent: list[str], case: str
+) -> None:
+    """The policy and shared data are compared only after the content matches (P2-5, mutant c)."""
+    stored, replay = conflicting_pair(case)
+    submit_job(db, stored)
+    sent.clear()
+    with pytest.raises(IdempotencyConflictError):
+        submit_job(db, replay)
+    compared = {
+        "the table check": jobs._HAS_EXTRA_TABLES,
+        "the policy comparison": policies._SAME,
+        "the shared-data comparison": shared_data._SAME,
+    }
+    assert [name for name, text in compared.items() if text in sent] == []
+    if case == "staged":
+        assert sent == [jobs._INSERT_JOB, jobs._FIND_BY_KEY]
+    else:
+        assert sent == named("_INSERT_JOB", "_FIND_PLAIN_BY_KEY")
+
+
 # --- shared data (P1b-3, PLAN-P1b 2.2) ----------------------------------------------------
 
 SHARED: dict[str, JsonValue] = {"rates": {"EUR": 1, "USD": 2}, "note": "same for every task"}

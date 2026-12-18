@@ -321,6 +321,79 @@ def test_a_stored_policy_that_does_not_check_ends_the_worker_as_a_defect(
 # --- the caps: the smaller of the handler's and the policy's ------------------------------
 
 
+# --- the prompt version (PV-1, DEC-090 amended) -------------------------------------------
+
+
+def versioned_policy(version: str) -> RoutingPolicy:
+    return RoutingPolicy(
+        (RoutePolicy("r1", 5, max_calls_per_attempt=1, prompt_version=version),), 4, 0
+    )
+
+
+def ledger_versions(db: Conn, task: Task) -> list[tuple[str, str | None]]:
+    """The task's ledger rows as (route, prompt_version), in call order."""
+    return rows(
+        db,
+        "SELECT c.route_id, c.prompt_version FROM provider_calls c "
+        "JOIN attempts a ON a.id = c.attempt_id WHERE a.task_id = %s ORDER BY a.attempt_number, "
+        "c.call_seq",
+        task.id,
+    )
+
+
+def test_a_prompt_version_the_worker_does_not_record_is_refused_and_the_worker_goes_on(
+    schema_url: str, checked: Conn
+) -> None:
+    mock = MockProvider(["5"] * 2)
+    usage = sink()  # records test-v1 on every route
+    refused = submit_invoices(checked, 1, versioned_policy("test-v2"))
+    (later,) = submit(checked, PLAIN, {"after": True})
+    with running_worker(
+        schema_url,
+        {JOB_KIND: invoices(mock, usage=usage), PLAIN: plain},
+        usage=usage,
+        route_timeouts=TIMEOUTS,
+        worker_id=WORKER,
+    ) as probe:
+        eventually(lambda: task_states(checked, [later]) == [("succeeded", 1)], "the next job")
+        eventually(lambda: task_states(checked, [refused]) == [("failed", 1)], "the refusal")
+    assert probe.terminations == []
+    ((_, state, kind, stored_type, _, _),) = attempts_of(checked, refused)
+    assert (state, kind, stored_type) == ("failed", "permanent", UNAVAILABLE)
+    _, message = refusal_of(checked, refused)
+    assert message == (
+        "worker 'routing-worker-1' cannot serve route 'r1' of the job's routing policy: "
+        "the prompt version differs"
+    )
+    assert "test-v1" not in message  # the worker's version
+    assert "test-v2" not in message  # the policy's version
+    assert mock.requests == ()
+    assert ledger_rows(checked, refused) == 0
+
+
+@pytest.mark.parametrize(
+    ("recorded", "policy_version"),
+    [
+        ("test-v1", "test-v1"),  # one version for every route
+        ({"r1": "pv-a", "r2": "pv-b"}, "pv-a"),  # the route map's entry for r1
+    ],
+)
+def test_a_prompt_version_the_worker_records_is_served_and_the_ledger_shows_it(
+    schema_url: str, checked: Conn, recorded: str | dict[str, str], policy_version: str
+) -> None:
+    mock = MockProvider(["5"])
+    usage = UsageSink([JOB_KIND], {"r1": "mock", "r2": "mock"}, prompt_version=recorded)
+    task = submit_invoices(checked, 1, versioned_policy(policy_version))
+    with running_worker(
+        schema_url, {JOB_KIND: invoices(mock, usage=usage)}, usage=usage, route_timeouts=TIMEOUTS
+    ) as probe:
+        eventually(lambda: task_states(checked, [task]) == [("succeeded", 1)], "the job")
+    assert probe.terminations == []
+    assert statuses(checked, task) == [("verified", None)]
+    assert len(mock.requests) == 1
+    assert ledger_versions(checked, task) == [("r1", policy_version)]
+
+
 def run_one(
     schema_url: str,
     db: Conn,
