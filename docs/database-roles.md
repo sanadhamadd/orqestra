@@ -182,8 +182,9 @@ What the observer can and cannot do:
   ledger.
 - It can't insert, update or delete any row, and it can't change the schema.
 - It **can** select the granted columns row by row, not only in aggregate. `attempts.worker_id` holds the worker's
-  host name, so the observer can list which hosts ran attempts. `error_type`, `failure_kind` and `revoked_reason`
-  are closed sets (an error's class name and two fixed lists of values), never free text.
+  host name, so the observer can list which hosts ran attempts. `failure_kind` and `revoked_reason` hold values
+  from fixed lists. `error_type` holds the class name of the exception a handler raised: it is never the error's
+  message, but its author chooses the name, so it is not a fixed list.
 - Every other `orqestra` command reads a column it isn't granted, and is refused with a permission error.
 
 If a later version's fleet read needs another column, this block grants it, and a test applies this block as
