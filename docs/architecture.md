@@ -38,6 +38,7 @@ flowchart LR
     file["task file (JSON)"] --> submit["orqestra job submit<br/>submit_job"]
     submit -- "one transaction" --> jobs[(jobs)]
     submit -- "one transaction" --> tasks[(tasks)]
+    submit -- "one transaction,<br/>if any" --> shared[(job_shared_data)]
 
     subgraph worker["worker process, one task at a time"]
         supervisor["supervisor<br/>the only database connection"]
@@ -48,6 +49,7 @@ flowchart LR
     end
 
     tasks -- "claim_next_attempt<br/>FOR UPDATE SKIP LOCKED" --> supervisor
+    shared -- "read once per job,<br/>then cached" --> supervisor
     supervisor -- "claim, renew, complete,<br/>revoke expired" --> attempts[(attempts)]
     supervisor -- "UsageSink, if wired:<br/>intent, result, closure" --> ledger[("provider_calls<br/>provider_call_results<br/>attempt_usage_closures")]
 
@@ -59,8 +61,9 @@ flowchart LR
 ```
 
 - **Submission** ([`persistence/jobs.py`](../src/orqestra/persistence/jobs.py)): one READ
-  COMMITTED transaction that stores everything or nothing. An idempotency key returns the stored
-  job for the same request and refuses a different one (DEC-024, DEC-025, DEC-064).
+  COMMITTED transaction that stores everything or nothing, a job's shared data included. An
+  idempotency key returns the stored job for the same request and refuses a different one
+  (DEC-024, DEC-025, DEC-064, DEC-093).
 - **Claims** ([`persistence/lifecycle.py`](../src/orqestra/persistence/lifecycle.py)): the first
   queued task of a kind the worker runs, whose `available_at` has passed, that no other
   transaction has locked. A claim never waits for a row lock (DEC-033, DEC-043, DEC-053).
@@ -136,7 +139,11 @@ stage's `job_stages` row:
 A worker runs a staged kind with one handler per stage (DEC-083): the part handler for stage 0
 and the combine handler above it. Before a combine task's handler starts, the supervisor reads
 its inputs in one bounded statement and passes them in the payload's order; a broken input ends
-the worker as a defect. Before a staged success is first written, the supervisor measures it
+the worker as a defect. Beside them, for any job with shared data (DEC-093), the supervisor learns
+the data's size from the claim's own job read, then, only for a kind that accepts shared data,
+reads the data once per job in one bounded statement and keeps it in a byte-bounded cache; each
+attempt gets its own parsed copy in `context.shared`. A kind that does not accept shared data
+fails such a task without reading it. Before a staged success is first written, the supervisor measures it
 against `max_result_bytes`, and that outcome, or `ResultTooLarge`, is the one every write and
 rewrite records.
 
