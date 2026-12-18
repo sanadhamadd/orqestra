@@ -13,6 +13,7 @@ and ``job_stages``.
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -186,6 +187,22 @@ def test_the_same_key_and_form_return_the_job_already_submitted(
     assert count == 1
 
 
+# Any UUID in its canonical text form, as the CLI prints job and task ids.
+_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def _echoes(value: str, output: object) -> bool:
+    """Whether ``value`` appears in ``output``'s JSON once every id is taken out."""
+    return value in _UUID.sub("<id>", json.dumps(output))
+
+
+def test_an_id_that_happens_to_hold_the_value_is_not_an_echo() -> None:
+    job_id = "12345678-1e31-4abc-8def-0123456789ab"
+    output = {"job_id": job_id, "error": f"job {job_id} has not succeeded"}
+    assert not _echoes("1e3", output)
+    assert _echoes("1e3", {**output, "stages": [{"total": "1e3"}]})
+
+
 def settled(capsys: pytest.CaptureFixture[str], job_id: str) -> bool:
     counts = run(capsys, "job", "status", job_id)["task_counts"]
     return all(counts[state] == 0 for state in ("queued", "blocked", "running"))
@@ -215,7 +232,9 @@ def test_a_part_that_fails_for_good_fails_the_job_and_cancels_the_stages_above(
     ]
     counts = output["task_counts"]
     assert (counts["succeeded"], counts["failed"], counts["cancelled"]) == (3, 1, 3)
-    assert "1e3" not in json.dumps(output)  # the refused value is never echoed
+    # The refused value is never echoed, anywhere in the output. Ids are taken out first:
+    # a random UUID holds "1e3" about one time in two hundred, which is not an echo.
+    assert not _echoes("1e3", output)
 
 
 def test_a_combine_result_past_the_bound_fails_the_job_late(

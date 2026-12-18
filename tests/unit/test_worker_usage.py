@@ -54,6 +54,7 @@ from orqestra.worker.runtime import Step, Timing, Worker, next_step
 from orqestra.worker.usage import (
     Refusal,
     RefusalCode,
+    RefusalDetail,
     Reply,
     UsageHandoffExpiredError,
     UsageSink,
@@ -1396,6 +1397,96 @@ def test_a_kind_the_sink_does_not_cover_is_not_judged_g2() -> None:
     """Its handler makes no provider call, so the stored policy is ignored."""
     three = policy(route("route-c"))
     assert policy_fits_worker(three, two_route_sink(), SETTINGS, {}, kind="other") is None
+
+
+# --- the prompt version (PV-1, DEC-090 amended) -------------------------------------------
+
+DIFFERS = RefusalDetail.PROMPT_VERSION_DIFFERS
+
+
+def versioned(route_id: str, version: str | None, timeout_s: int = 60) -> RoutePolicy:
+    return RoutePolicy(route_id, timeout_s, None, version)
+
+
+@pytest.mark.parametrize(
+    ("sink_version", "policy_version", "fits"),
+    [
+        ("pv-1", "pv-1", True),  # the one version for every route
+        ({"route-a": "pv-1", "route-b": "pv-9"}, "pv-1", True),  # the route map's entry
+        ("pv-1", "pv-2", False),
+        ({"route-a": "pv-2", "route-b": "pv-1"}, "pv-1", False),  # another route's version
+        (None, "pv-1", False),  # the sink records none
+        ({"route-b": "pv-1"}, "pv-1", False),  # the map leaves route-a out: none
+        ("pv-1", None, True),  # the policy sets none: not checked
+        (None, None, True),
+    ],
+)
+def test_a_policy_prompt_version_must_be_the_one_the_sink_records(
+    sink_version: Any, policy_version: str | None, fits: bool
+) -> None:
+    one = policy(versioned("route-a", policy_version))
+    found = policy_fits_worker(one, two_route_sink(sink_version), SETTINGS, FITS, kind="k")
+    assert found == (None if fits else Refusal(RefusalCode.ROUTE_UNAVAILABLE, "route-a", DIFFERS))
+
+
+def test_the_first_mismatched_route_by_id_is_named() -> None:
+    two = policy(versioned("route-b", "pv-2"), versioned("route-a", "pv-1"))
+    sink = two_route_sink({"route-a": "pv-1", "route-b": "pv-1"})
+    assert policy_fits_worker(two, sink, SETTINGS, FITS, kind="k") == Refusal(
+        RefusalCode.ROUTE_UNAVAILABLE, "route-b", DIFFERS
+    )
+
+
+def test_an_unmapped_route_comes_before_a_version_mismatch() -> None:
+    two = policy(versioned("route-a", "pv-2"), versioned("route-c", None))
+    found = policy_fits_worker(two, two_route_sink("pv-1"), SETTINGS, FITS, kind="k")
+    assert found == Refusal(RefusalCode.ROUTE_UNAVAILABLE, "route-c")  # no detail
+
+
+def test_a_version_mismatch_comes_before_timing() -> None:
+    two = policy(versioned("route-a", None), versioned("route-b", "pv-2"))
+    slow = {"route-a": 61 * SECONDS, "route-b": SECONDS}  # route-a over its timeout_s
+    found = policy_fits_worker(two, two_route_sink("pv-1"), SETTINGS, slow, kind="k")
+    assert found == Refusal(RefusalCode.ROUTE_UNAVAILABLE, "route-b", DIFFERS)
+
+
+def test_a_version_mismatch_on_a_kind_the_sink_does_not_cover_is_not_judged() -> None:
+    one = policy(versioned("route-a", "pv-2"))
+    assert policy_fits_worker(one, two_route_sink("pv-1"), SETTINGS, FITS, kind="other") is None
+
+
+def test_the_other_refusals_carry_no_detail() -> None:
+    assert Refusal(RefusalCode.ROUTE_UNAVAILABLE, "route-c").detail is None
+    over = {"route-a": 61 * SECONDS, "route-b": SECONDS}
+    found = policy_fits_worker(policy(route("route-a")), two_route_sink(), SETTINGS, over, kind="k")
+    assert found == Refusal(RefusalCode.EXCEEDS_TIMING, "route-a")
+    assert found is not None
+    assert found.detail is None
+
+
+@pytest.mark.parametrize(
+    ("sink_version", "expected"),
+    [
+        ("pv-1", {"route-a": "pv-1", "route-b": "pv-1"}),
+        ({"route-a": "pv-1"}, {"route-a": "pv-1", "route-b": None}),
+        (None, {"route-a": None, "route-b": None}),
+    ],
+)
+def test_prompt_version_for_is_what_the_sink_records(
+    sink_version: Any, expected: dict[str, str | None]
+) -> None:
+    sink = two_route_sink(sink_version)
+    assert {r: sink.prompt_version_for(r) for r in ("route-a", "route-b")} == expected
+
+
+def test_prompt_version_for_refuses_a_route_the_sink_does_not_map() -> None:
+    with pytest.raises(ValueError, match="no provider") as caught:
+        two_route_sink("pv-1").prompt_version_for("route-z")
+    assert "route-z" not in str(caught.value)
+
+
+def test_the_detail_value_is_stable() -> None:
+    assert RefusalDetail.PROMPT_VERSION_DIFFERS.value == "prompt_version_differs"
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

@@ -101,10 +101,12 @@
     counted at the full attempt cap, in the call bounds and in the worst-case call time.
     This is conservative: it can refuse a policy that would fit, never accept one that
     does not.
-  - **A policy's `prompt_version` is stored but not enforced.** It is part of the stored
-    policy and its hash, but no worker compares it at claim: a worker serves the route with
-    its own sink's prompt version, and the ledger records the version actually used. A
-    mismatch shows only by comparing `orqestra job routing` with the ledger.
+  - **A policy's `prompt_version` is checked against the worker's statement, not the
+    prompt.** At claim, a worker refuses a route whose policy sets a `prompt_version` its
+    `UsageSink` does not record for that route (`route_unavailable`, "the prompt version
+    differs"). What is checked is the version the worker says it uses, the one the ledger
+    records. Nothing checks that the handler's prompt really is that version, and the
+    refusal names neither version.
   - **Token sums may be partial.** A provider reply without usable usage data records no
     token counts. A route's token sums leave those calls out, and `answered_without_tokens`
     beside them counts them (`tokens_partial`), so a partial sum is never a full one.
@@ -296,6 +298,31 @@
   so the job stalls at that stage. A broken input (missing, not succeeded, or over the
   bound) is a defect: it ends each worker that claims the task (exit 7), up to
   `max_attempts` workers, before recovery fails the task and the stages above are cancelled.
+- **Shared job data** ([usage](usage.md#shared-data), DEC-093). Its limits:
+  - **The bound is 1 MiB, fixed in the schema.** A job's shared data is at most 1,048,576
+    bytes as PostgreSQL renders the stored `jsonb`. A larger object needs a new migration;
+    there is no chunking, and data that does not fit must be split across jobs or kept out of
+    Orqestra.
+  - **Rolling out migration 0009 (S3).** A worker from before 0009 does not know the table: it
+    would run a handler without the job's shared data, for any kind it registers. A current
+    `orqestra worker run` refuses to start on an older schema, but a worker already running is
+    not stopped. Stop every worker, apply 0009 with `orqestra migrate`, then start only code
+    that includes it, before anything submits shared data; and register a kind in
+    `uses_shared` only on current workers.
+  - **A slow read is a poison job (S4).** A worker reads a job's shared data in one statement
+    inside `db_operation_timeout`. A read slower than that ends the worker (exit 4) and caches
+    nothing, so every worker that claims any task of that job ends the same way, until the
+    tasks run out of attempts. On one machine at a 1-minute load of 3 to 5, the worst read of
+    1 MiB took 47.19 ms, so a `db_operation_timeout` of at least 141.57 ms kept a 3x margin
+    ([docs/performance.md](performance.md#shared-job-data-the-load-and-the-bound)). That figure
+    holds for that machine only: on a busier or slower server, run `benchmarks/shared_load.py`
+    against it and keep the margin.
+  - **The packaged worker accepts none.** `orqestra worker run` lists no kind in `uses_shared`,
+    so a job with shared data of its kinds (`supplier_totals`, the diagnostics) fails each
+    task with `SharedDataNotAccepted`. Only an unpackaged worker can accept shared data today.
+  - **Each attempt parses its own copy.** That costs time (5.42 ms at 1 MiB on the measured
+    machine) and memory: a combine step holds its inputs, the shared data's text in the cache
+    and the attempt's parsed copy at once.
 - A staged task's success is measured before it is written, in one more bounded read; one
   over `max_result_bytes` fails for good as `ResultTooLarge`, and its handler's work is lost.
 - The staged-job figures (DEC-084, `performance.md`) are measurements on one machine, not

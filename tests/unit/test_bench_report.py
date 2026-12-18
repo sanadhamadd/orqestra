@@ -972,6 +972,22 @@ def test_staged_figures_render_in_their_own_section(tmp_path: Path) -> None:
     assert "`staged/a.json`" in section
 
 
+def test_each_staged_group_has_its_own_heading_below_the_section(tmp_path: Path) -> None:
+    # The page once had "## Staged jobs" straight above "### Staged jobs" (TIDY-4).
+    directory = tmp_path / "staged"
+    directory.mkdir()
+    (directory / "a.json").write_text(json.dumps(staged_record()), encoding="utf-8")
+    other = staged_record()
+    other["environment"] = {**other["environment"], "git_sha": "f" * 40}
+    (directory / "b.json").write_text(json.dumps(other), encoding="utf-8")
+    text = report.render(tmp_path)
+    assert "\n## Staged jobs\n\n### Staged jobs: the measurements\n" in text
+    lines = text.splitlines()
+    assert lines.count("## Staged jobs") == 1
+    assert lines.count("### Staged jobs: the measurements") == 2  # one per commit and machine
+    assert "### Staged jobs" not in lines
+
+
 def test_a_dirty_trees_staged_figures_stay_out_of_the_tables(tmp_path: Path) -> None:
     record = staged_record()
     record["environment"] = {**record["environment"], "git_dirty": True}

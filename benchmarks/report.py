@@ -723,7 +723,7 @@ def staged_sections(loaded: Sequence[Loaded]) -> list[str]:
     for key in sorted(groups):
         records = [item.record for item in groups[key]]
         lines += [
-            "### Staged jobs",
+            "### Staged jobs: the measurements",
             "",
             _environment_line(*key),
             "",

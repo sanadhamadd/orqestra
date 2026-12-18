@@ -3,7 +3,10 @@
 Every timing value is required: there are no defaults, because operational
 values are deliberately undecided (DEC-034), so none is invented here. The one count with
 a default, ``idle_stall_limit`` (5, DEC-074), is not a timing value: it bounds
-how many idle calls in a row a worker abandons before it ends itself. Values come
+how many idle calls in a row a worker abandons before it ends itself. Nor is the one
+size with a default, ``shared_cache_bytes`` (16 MiB): it bounds the worker's cache of
+jobs' shared data (PLAN-P1b 2.3), a performance setting only, so workers may differ in
+it with no effect on what any task computes. Values come
 from the environment with the prefix ``ORQESTRA_WORKER_`` (or a local
 ``.env``). Durations there are ISO 8601 durations such as ``PT30S`` (or
 ``HH:MM:SS``); a bare number has no unit and is refused.
@@ -49,6 +52,13 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from orqestra.domain.leases import LeasePolicy, check_duration
 from orqestra.domain.retry import RetryPolicy
+from orqestra.domain.shared import MAX_SHARED_DATA_BYTES
+from orqestra.worker.shared_cache import ENTRY_OVERHEAD_BYTES
+
+DEFAULT_SHARED_CACHE_BYTES = 16 * 1024 * 1024
+# One entry of the largest shared data the schema allows must fit: its text plus the
+# entry's overhead (SharedCache).
+MIN_SHARED_CACHE_BYTES = MAX_SHARED_DATA_BYTES + ENTRY_OVERHEAD_BYTES
 
 # PostgreSQL's statement_timeout and lock_timeout count whole milliseconds, and 0
 # disables them.
@@ -117,12 +127,26 @@ class WorkerSettings(BaseSettings):
     # while it owns a task; 0 ends it at the first, as before (DEC-074). It acts only
     # while nothing is owned, so it has no relationship to the lease rules (DEC-070).
     idle_stall_limit: int = Field(default=5, ge=0, le=20)
+    # The most bytes the worker's cache of jobs' shared data holds (SharedCache): at
+    # least one entry of the largest shared data the schema allows (PLAN-P1b 2.3).
+    shared_cache_bytes: int = Field(default=DEFAULT_SHARED_CACHE_BYTES)
 
-    @field_validator("idle_stall_limit", mode="before")
+    @field_validator("idle_stall_limit", "shared_cache_bytes", mode="before")
     @classmethod
-    def _a_count(cls, value: object) -> object:
+    def _a_count(cls, value: object, info: ValidationInfo) -> object:
         if isinstance(value, bool):
-            msg = "idle_stall_limit must be a whole number, not a bool"
+            msg = f"{info.field_name} must be a whole number, not a bool"
+            raise ValueError(msg)
+        return value
+
+    @field_validator("shared_cache_bytes")
+    @classmethod
+    def _one_entry_fits(cls, value: int) -> int:
+        if value < MIN_SHARED_CACHE_BYTES:
+            msg = (
+                f"shared_cache_bytes must be at least {MIN_SHARED_CACHE_BYTES}, got {value}: "
+                "one entry of the largest shared data must fit"
+            )
             raise ValueError(msg)
         return value
 
