@@ -2446,14 +2446,15 @@ These entries record P2's decisions: routing policy, caps and reporting, approve
   - `tests/integration/test_job_usage_report_pg.py` and `tests/integration/test_call_budget_pg.py`: the per-route figures and bounds over a real ledger, and the weakened-isolation test, which expects the refusal.
 
 ### DEC-090 — Routing policy, caps and reporting: one refusing handler for a task this worker cannot serve, and the policy read before the handler starts
-- **Status:** Proposed · recorded by P2-7 · builds on DEC-043 (P1's note on a stage the registry cannot serve), DEC-045, DEC-046, DEC-047, DEC-059, DEC-083 and DEC-086 to DEC-088 · answers PLAN-P2's open question 2 and PLAN-P1's question 9 with one mechanism (FINAL-AUDIT-P2 G3).
+- **Status:** Proposed · recorded by P2-7, amended by PV-1 (the prompt version check) · builds on DEC-043 (P1's note on a stage the registry cannot serve), DEC-045, DEC-046, DEC-047, DEC-059, DEC-083 and DEC-086 to DEC-088 · answers PLAN-P2's open question 2 and PLAN-P1's question 9 with one mechanism (FINAL-AUDIT-P2 G3).
 - **WHAT:**
   - **One refusing mechanism.** A claimed task this worker cannot serve runs a fixed refusing handler in place of the registered one. It serves P1's stage mismatch (`refuse_missing_stage`, `StageHandlerMissing`) and P2's routing mismatch (`refuse_routing_policy`). The handler raises a `PermanentError`, `RouteUnavailable` or `RoutingPolicyExceedsTiming`, whose class name is the stored `error_type`. The task fails through `run_handler` and the normal completion. The usage capture closes as for any attempt, with no call and no intent. The worker keeps running. `_complete` gains no branch, so DEC-046 and DEC-047 are untouched.
   - **The refusal.** `policy_fits_worker` (P2-3) decides, over the routes in `route_id` order:
     - `route_unavailable`, for a route the sink does not map or that has no call timeout here;
+    - *(PV-1)* `route_unavailable` with the detail `prompt_version_differs`, for a route whose policy sets a `prompt_version` that is not the one the sink records for it (`UsageSink.prompt_version_for`). A sink that records no version for the route does not match. It is checked after the unmapped routes and before timing, because a version mismatch is about which route the worker can serve, like a missing route;
     - `routing_policy_exceeds_timing`, for a route whose call timeout here is above the policy's;
     - `routing_policy_exceeds_timing` with no route, when the attempt's calls do not fit `execution_timeout - fence_margin`.
-  - **The message** names the worker id and the route, or "the attempt's calls", and never a value of the policy.
+  - **The message** names the worker id and the route, or "the attempt's calls", and never a value of the policy. *(PV-1)* A prompt version mismatch adds its reason, never a version: `worker 'W' cannot serve route 'R' of the job's routing policy: the prompt version differs`. The detail is a closed value (`RefusalDetail`) that `refuse_routing_policy` turns into that text. The operator compares `orqestra job routing` with the worker's configured version.
   - **Who reads (G2).** Only a worker with a usage sink reads the policy, and only for a kind its sink covers. Any other worker, or a kind the sink does not cover, sends no statement and runs the task as today, since its handler makes no provider call.
   - **The worker's timings.** A worker's call timeout per route is `Worker(route_timeouts=...)`, given beside the sink and only with it, for routes the sink maps. A sink worker without it refuses every policy job of a sink kind as `route_unavailable`.
   - **The read is a pre-start read.** `read_policy` is one primary-key read in the claim's step, beside `read_task`, `read_job` and `read_inputs` (DEC-083):
@@ -2469,14 +2470,16 @@ These entries record P2's decisions: routing policy, caps and reporting, approve
   - Running a refusing handler reuses the completion, the usage closure and the lost-answer reconciliation unchanged. The other two mechanisms `_claim` has both cost more (G3).
   - One mechanism for P1 and P2 gives the operator one answer, and gives `_complete` one path.
   - A worker without a sink has no provider calls to bound, so reading a policy there would only add a statement to every plain job's path.
-- **RUNNER-UP:** hold the attempt unstarted, leaving the task for another worker (PLAN-P2 open question 2).
-- **WHY NOT:** a hold costs one attempt of the budget per incident and states no cause. On a fleet where that worker keeps claiming, the task runs out of attempts anyway, revoked rather than failed, and the stored reason doesn't name the worker. Ending the worker as a defect (exit 7) is worse still: one bad job would stop a worker that serves every other job correctly.
+  - *(PV-1)* Before PV-1 a policy's `prompt_version` was stored and hashed but never compared, so a field the operator reads as binding was silently ignored (A-P2-8-plan-review.md). Refusing at claim makes it binding the same way as a route's timeout. The ledger keeps recording the version actually used.
+- **RUNNER-UP:** hold the attempt unstarted, leaving the task for another worker (PLAN-P2 open question 2). *(PV-1)* For the prompt version: a refusal code of its own, `routing_policy_prompt_version_mismatch`.
+- **WHY NOT:** *(PV-1)* A new code would add a new error type that every reader of `error_type` must learn, for what is one more way a route is unavailable; the detail gives the operator the reason without it. Quoting the two versions in the message was also considered and rejected: it would break this decision's rule that the message carries no value of the policy. A hold costs one attempt of the budget per incident and states no cause. On a fleet where that worker keeps claiming, the task runs out of attempts anyway, revoked rather than failed, and the stored reason doesn't name the worker. Ending the worker as a defect (exit 7) is worse still: one bad job would stop a worker that serves every other job correctly.
 - **TRADE-OFFS:**
   - One misconfigured worker fails a policy job's task for good, even if another worker could have served it. The fleet check makes that rare, and the diagnostic makes it visible.
   - A sink worker reads one more row per claimed task of a sink kind.
   - A worker from before this change still ignores the policy. Only the ledger shows it (`over_bound`, DEC-089).
 - **VERIFICATION:**
-  - `tests/unit/test_worker_handlers.py`: the refusing handler's error types and message, which carries no policy value; and `TaskContext.routing_policy`.
+  - `tests/unit/test_worker_handlers.py`: the refusing handler's error types and message, which carries no policy value; and `TaskContext.routing_policy`. *(PV-1)* The exact message with `prompt_version_differs`, quoting no version; an unknown detail, or one given with `routing_policy_exceeds_timing`, refused.
+  - *(PV-1)* `tests/unit/test_worker_usage.py`: the version check as a table (one version or a route map, equal or not, none on either side), the first mismatched route by id, its place between the unmapped check and timing, an uncovered kind not judged, and `prompt_version_for`.
   - `tests/unit/test_worker_runtime.py`: the `route_timeouts` checks; no read without a sink or for an uncovered kind; the refusal, the fit, the hold, the stall and the defect, with a fake connection.
   - `tests/integration/test_worker_routing_pg.py`, through a real worker, PostgreSQL and the `PgProxy`, on the offline mock provider:
     - a missing route, a route timeout and a whole-attempt timing refusal;
@@ -2486,7 +2489,8 @@ These entries record P2's decisions: routing policy, caps and reporting, approve
     - the defect;
     - the caps, each side binding;
     - an unnamed route with no call, no intent and no failover;
-    - equal caps giving identical results and ledger rows.
+    - equal caps giving identical results and ledger rows;
+    - *(PV-1)* a prompt version mismatch refused with the exact message, no call, no intent and the worker going on; and a matching version, given as one version or a route map, served, with the ledger row carrying that version.
   - `tests/unit/test_invoice_handler.py`: the cap minimum as a table (the handler's route cap set or not × the policy's set or not, the attempt's minimum, an unnamed route at 0), and the handler under a policy.
 
 ## Fleet health

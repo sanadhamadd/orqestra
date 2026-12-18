@@ -1407,7 +1407,12 @@ uv run orqestra job submit --kind invoice_verification --routing-policy policy.j
 handler starts (DEC-090). Only a worker built with a `UsageSink` and a timeout per route
 (`Worker(..., usage=sink, route_timeouts={...})`) can serve it:
 - if a route the policy names has no provider or no timeout on the worker, the task fails
-  permanently as `route_unavailable`, with no call made. If a route's worker timeout is
+  permanently as `route_unavailable`, with no call made. So it does if the policy sets a
+  `prompt_version` for the route and the worker's sink records another, or none; the
+  message then ends "the prompt version differs" and names neither version. Compare the
+  policy's `prompt_version` per route in `orqestra job routing JOB_ID` with the version the
+  worker is configured to record (for the benchmark worker, `--prompt-version`, by default
+  `bench-v1`). If a route's worker timeout is
   above the policy's, or the attempt's worst case doesn't fit the worker's timing, it
   fails as `routing_policy_exceeds_timing`. Both go through the normal completion;
 - otherwise the handler runs with the smaller of its own caps and the policy's. A route the
