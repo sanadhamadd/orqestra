@@ -26,7 +26,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -58,13 +58,13 @@ from tests.integration.pg_proxy import PgProxy
 from tests.integration.test_worker_runtime import (
     WAIT,
     backend_alive,
-    eventually,
     row_locked,
     rows,
     submit,
     submit_staged,
     task_states,
 )
+from tests.integration.test_worker_runtime import eventually as eventually_in_state
 from tests.integration.worker_process import HANDLER_RUNS, PROVIDER_INVOCATIONS
 
 pytestmark = pytest.mark.integration
@@ -100,6 +100,31 @@ FENCING = {"ORQESTRA_WORKER_LEASE": "PT6S", "ORQESTRA_WORKER_FENCE_MARGIN": "PT3
 FENCING_LEASE = timedelta(seconds=6)
 
 
+# How much of a worker's stderr a failure message shows, from its end: enough for the
+# events that led to an exit, bounded so a chatty worker cannot bury the failure.
+LOG_TAIL = 4000
+
+
+def log_tail(text: str) -> str:
+    """The end of a worker's stderr, at most ``LOG_TAIL`` characters, headed with its size."""
+    shown = text[-LOG_TAIL:]
+    return f"worker stderr, last {len(shown):,} of {len(text):,} characters:\n{shown}"
+
+
+_live: list["WorkerProcess"] = []  # the workers the running test started, for eventually
+
+
+def eventually[T](check: Callable[[], T | None], what: str, timeout: float = WAIT) -> T:
+    """``eventually``, whose timeout also shows the stderr of every worker the test started."""
+    try:
+        return eventually_in_state(check, what, timeout)
+    except pytest.fail.Exception as timed_out:
+        if not _live:
+            raise
+        logs = "\n".join(worker.log_tail() for worker in _live)
+        pytest.fail(f"{timed_out.msg}\n{logs}")
+
+
 class WorkerProcess:
     def __init__(
         self, worker_url: str, handler_url: str, overrides: dict[str, str] | None = None
@@ -123,11 +148,11 @@ class WorkerProcess:
         )
         self._read = ""  # log text read before the process ended
 
-    def wait_for(self, *events: str) -> dict[str, Any]:
+    def wait_for(self, *events: str, timeout: float = WAIT) -> dict[str, Any]:
         """Read the log (bounded) until a line with one of ``events`` appears; return it."""
         assert self.process.stderr is not None
         fd = self.process.stderr.fileno()  # read raw, so no text buffer hides a line
-        deadline = time.monotonic() + WAIT
+        deadline = time.monotonic() + timeout
         while (left := deadline - time.monotonic()) > 0:
             *complete, _ = self._read.split("\n")
             for line in complete:
@@ -138,7 +163,9 @@ class WorkerProcess:
                 if not chunk:
                     break
                 self._read += chunk.decode()
-        pytest.fail(f"the worker logged none of {events}")
+        ended = self.process.poll()
+        why = "" if ended is None else f" (it exited {ended})"
+        pytest.fail(f"the worker logged none of {events}{why}\n{self.log_tail()}")
 
     def pump(self) -> None:
         """Read what the worker has logged so far without waiting, so its stderr pipe never fills.
@@ -156,12 +183,24 @@ class WorkerProcess:
                 return
             self._read += chunk.decode()
 
-    def exit(self) -> tuple[int, list[dict[str, Any]]]:
+    def exit(self, timeout: float = WAIT) -> tuple[int, list[dict[str, Any]]]:
         """Wait (bounded) for the process to end; its exit code and its JSON log lines."""
-        _, stderr = self.process.communicate(timeout=WAIT)
-        text = self._read + stderr
-        lines = [json.loads(line) for line in text.splitlines() if line.startswith("{")]
+        try:
+            _, stderr = self.process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            _, stderr = self.process.communicate(timeout=WAIT)
+            self._read += stderr
+            pytest.fail(f"the worker did not exit within {timeout:g} s\n{self.log_tail()}")
+        self._read += stderr
+        lines = [json.loads(line) for line in self._read.splitlines() if line.startswith("{")]
         return self.process.returncode, lines
+
+    def log_tail(self) -> str:
+        """What the worker has logged so far, bounded, for a failure message."""
+        if self.process.stderr is not None and not self.process.stderr.closed:
+            self.pump()
+        return log_tail(self._read)
 
     def kill(self) -> None:
         if self.process.poll() is None:
@@ -184,9 +223,11 @@ def start(schema_url: str) -> Iterator[Any]:
     ) -> WorkerProcess:
         process = WorkerProcess(worker_url or schema_url, schema_url, overrides)
         started.append(process)
+        _live.append(process)
         return process
 
     yield launch
+    _live.clear()
     for process in started:
         process.kill()
 
@@ -208,6 +249,57 @@ def gate(schema_url: str) -> Iterator[Gate]:
         key = secrets.randbits(62)
         holder.execute("SELECT pg_advisory_lock(%s)", (key,))
         yield Gate(key, holder)
+
+
+# --- a failing worker test shows the worker's stderr (TIDY-8) ------------------------------
+
+
+def test_a_failure_shows_only_the_end_of_a_long_worker_log() -> None:
+    shown = log_tail("a" * 5000 + "b" * LOG_TAIL)
+    header, body = shown.split("\n", 1)
+    assert header == f"worker stderr, last {LOG_TAIL:,} of {5000 + LOG_TAIL:,} characters:"
+    assert body == "b" * LOG_TAIL
+    assert log_tail("") == "worker stderr, last 0 of 0 characters:\n"
+
+
+def test_an_exit_that_does_not_come_in_time_fails_showing_the_log(
+    handler_db: Conn, start: Any
+) -> None:
+    worker = start()
+    worker.wait_for("worker_started")
+    with pytest.raises(pytest.fail.Exception) as failed:
+        worker.exit(timeout=0.5)
+    assert str(failed.value).startswith("the worker did not exit within 0.5 s\nworker stderr,")
+    assert '"worker_started"' in str(failed.value)
+    assert worker.process.poll() is not None  # killed, so it does not outlive the test
+
+
+def test_an_event_never_logged_fails_showing_the_log(handler_db: Conn, start: Any) -> None:
+    worker = start()
+    worker.wait_for("worker_started")
+    with pytest.raises(pytest.fail.Exception) as failed:
+        worker.wait_for("no_such_event", timeout=0.5)
+    assert str(failed.value).startswith("the worker logged none of ('no_such_event',)\n")
+    assert '"worker_started"' in str(failed.value)
+
+
+def test_a_state_never_reached_fails_showing_the_workers_log(handler_db: Conn, start: Any) -> None:
+    worker = start()
+    worker.wait_for("worker_started")
+    with pytest.raises(pytest.fail.Exception) as failed:
+        eventually(lambda: False, "nothing", timeout=0.2)
+    assert str(failed.value).startswith("timed out waiting for nothing\nworker stderr,")
+    assert '"worker_started"' in str(failed.value)
+
+
+def test_the_log_after_an_exit_holds_what_the_exit_read(handler_db: Conn, start: Any) -> None:
+    worker = start()
+    worker.wait_for("worker_started")
+    worker.process.send_signal(signal.SIGTERM)
+    code, _ = worker.exit()
+    assert code == 0, worker.log_tail()
+    assert worker.log_tail().rstrip().endswith("}")  # the last line logged, read by the exit
+    assert '"worker_stopped"' in worker.log_tail()
 
 
 def runs(db: Conn) -> int:
@@ -260,7 +352,7 @@ def test_a_stalled_supervisor_call_ends_the_process_before_its_lease_ends(
         proxy.stall()  # the next supervisor call never gets an answer
         code, lines = worker.exit()
     assert before_lease_end(handler_db, task)
-    assert code == ExitCode.STALLED
+    assert code == ExitCode.STALLED, worker.log_tail()
     assert lines[-1]["event"] == "operation_deadline_passed"
     assert lines[-1]["operation"] in {"renew_lease", "revoke_next_expired"}  # schedule-dependent
     assert task_states(handler_db, [task]) == [("running", 1)]
@@ -278,7 +370,7 @@ def test_refused_connections_fence_the_process_before_its_lease_ends(
         proxy.refuse()  # every heartbeat now fails at once: none is confirmed
         code, lines = worker.exit()
     assert before_lease_end(handler_db, task)
-    assert code == ExitCode.FENCED
+    assert code == ExitCode.FENCED, worker.log_tail()
     assert lines[-1]["event"] == "ownership_deadline_passed"
     assert any(line.get("event") == "heartbeat_unconfirmed" for line in lines)
     assert no_failure_recorded(handler_db, task)
@@ -293,7 +385,7 @@ def test_lost_ownership_ends_the_process_at_the_next_heartbeat(
     # A request with a 1 µs grace ends the lease at once: the next heartbeat is refused.
     request_cancellation(handler_db, task.id, grace=timedelta(microseconds=1))
     code, lines = worker.exit()
-    assert code == ExitCode.FENCED
+    assert code == ExitCode.FENCED, worker.log_tail()
     assert lines[-1]["event"] == "ownership_lost"
     assert "LeaseExpiredError" in lines[-1]["message"]
     assert no_failure_recorded(handler_db, task)
@@ -309,7 +401,7 @@ def test_a_cancellation_request_fences_the_process_at_the_end_of_its_grace(
     request_cancellation(handler_db, task.id, grace=timedelta(seconds=5))
     code, lines = worker.exit()
     assert before_lease_end(handler_db, task)  # the lease now ends with the grace period
-    assert code == ExitCode.FENCED
+    assert code == ExitCode.FENCED, worker.log_tail()
     assert lines[-1]["event"] == "ownership_deadline_passed"
     assert any(line.get("event") == "cancellation_requested" for line in lines)
     # Recovery then cancels the task (DEC-040).
@@ -334,9 +426,9 @@ def test_a_grace_longer_than_the_lease_fences_the_process_at_the_grace_end_not_t
         lambda: past(handler_db, task, FENCING_LEASE + timedelta(milliseconds=500)),
         "the old lease",
     )
-    assert worker.process.poll() is None
+    assert worker.process.poll() is None, worker.log_tail()
     code, lines = worker.exit()
-    assert code == ExitCode.FENCED
+    assert code == ExitCode.FENCED, worker.log_tail()
     assert lines[-1]["event"] == "ownership_deadline_passed"
     assert any(line.get("event") == "cancellation_requested" for line in lines)
     assert before_lease_end(handler_db, task)  # still before the grace's lease end
@@ -362,7 +454,7 @@ def test_a_valid_outcome_the_database_rejects_ends_the_process_as_a_defect(
     eventually(lambda: runs(handler_db) == 1, "the handler")
     gate.release()
     code, lines = worker.exit()
-    assert code == ExitCode.DEFECT
+    assert code == ExitCode.DEFECT, worker.log_tail()
     assert lines[-1]["event"] == "completion_rejected"
     assert "23514" in lines[-1]["message"]
     (attempt_id,) = rows(handler_db, "SELECT id FROM attempts WHERE task_id = %s", task.id)[0]
@@ -389,7 +481,7 @@ def test_an_outcome_that_cannot_be_recorded_by_the_deadline_ends_the_process_unr
         gate.release()
         code, lines = worker.exit()
         holder.rollback()
-    assert code == ExitCode.UNRECORDED
+    assert code == ExitCode.UNRECORDED, worker.log_tail()
     assert lines[-1]["event"] == "completion_unrecorded"
     events = [line.get("event") for line in lines]
     assert "completion_retry" in events
@@ -405,7 +497,7 @@ def test_a_control_plane_signal_ends_the_process_without_recording_anything(
     (task,) = submit(handler_db, "abort", {})
     worker = start()
     code, lines = worker.exit()
-    assert code == ExitCode.HANDLER_ABORTED
+    assert code == ExitCode.HANDLER_ABORTED, worker.log_tail()
     assert lines[-1]["event"] == "handler_aborted"
     assert "builtins.SystemExit" in lines[-1]["message"]
     assert task_states(handler_db, [task]) == [("running", 1)]  # left to recovery
@@ -426,7 +518,9 @@ def test_a_lost_completion_answer_is_reconciled_and_the_process_carries_on(
             lambda: task_states(handler_db, [first, second]) == [("succeeded", 1)] * 2,
             "both tasks",
         )
-        assert worker.process.poll() is None  # reconciled: the process did not exit
+        assert worker.process.poll() is None, (
+            worker.log_tail()
+        )  # reconciled: the process did not exit
     assert proxy.drop_count == 1
     assert runs(handler_db) == 2  # once per task, never again for the first
 
@@ -442,7 +536,7 @@ def test_an_unresolved_reconciliation_ends_the_process_at_the_deadline(
         proxy.drop_completion(committed=False, then_refuse=True)  # never reachable again
         gate.release()
         code, lines = worker.exit()
-    assert code == ExitCode.AMBIGUOUS
+    assert code == ExitCode.AMBIGUOUS, worker.log_tail()
     assert lines[-1]["event"] == "reconciliation_unresolved"
     assert any(line.get("event") == "completion_ambiguous" for line in lines)
     assert task_states(handler_db, [task]) == [
@@ -463,7 +557,7 @@ def test_a_cooperative_handler_is_cancelled_and_the_process_carries_on(
     assert rows(
         handler_db, "SELECT state, revoked_reason FROM attempts WHERE task_id = %s", task.id
     ) == [("cancelled", None)]  # recorded by the worker, not revoked by recovery
-    assert worker.process.poll() is None  # no exit: the worker carries on
+    assert worker.process.poll() is None, worker.log_tail()  # no exit: the worker carries on
     assert no_failure_recorded(handler_db, task)
     assert runs(handler_db) == 1
 
@@ -476,14 +570,16 @@ def test_a_cooperative_handler_winding_down_past_its_lease_is_not_fenced(
     eventually(lambda: runs(handler_db) == 1, "the handler")
     request_cancellation(handler_db, task.id, grace=timedelta(seconds=30))
     eventually(lambda: past(handler_db, task, LEASE + timedelta(milliseconds=500)), "the old lease")
-    assert worker.process.poll() is None  # still winding down within its grace (DEC-068)
+    assert worker.process.poll() is None, (
+        worker.log_tail()
+    )  # still winding down within its grace (DEC-068)
     gate.release()
     eventually(lambda: task_states(handler_db, [task]) == [("cancelled", 1)], "the cancellation")
     assert rows(
         handler_db, "SELECT state, revoked_reason FROM attempts WHERE task_id = %s", task.id
     ) == [("cancelled", None)]  # recorded by the worker, not revoked by recovery
     assert no_failure_recorded(handler_db, task)
-    assert worker.process.poll() is None  # no exit: the worker carries on
+    assert worker.process.poll() is None, worker.log_tail()  # no exit: the worker carries on
     worker.pump()
     assert '"ownership_deadline_passed"' not in worker._read
 
@@ -497,7 +593,7 @@ def test_a_lost_connection_is_never_mistaken_for_a_cancellation(
         eventually(lambda: renewed(handler_db, task), "a renewal")
         proxy.refuse()  # heartbeats now fail unconfirmed; nothing was requested
         code, lines = worker.exit()
-    assert code == ExitCode.FENCED
+    assert code == ExitCode.FENCED, worker.log_tail()
     assert lines[-1]["event"] == "ownership_deadline_passed"
     assert not any(line.get("event") == "cancellation_requested" for line in lines)
     assert rows(handler_db, "SELECT cancel_requested_at FROM tasks WHERE id = %s", task.id) == [
@@ -525,7 +621,7 @@ def test_a_handler_outliving_the_execution_timeout_is_fenced_and_revoked_as_dead
     code, lines = worker.exit()
     events = [line.get("event") for line in lines]
     # Fenced by the deadline, not by a lost connection, a lost lease or a cancellation.
-    assert code == ExitCode.FENCED
+    assert code == ExitCode.FENCED, worker.log_tail()
     assert events[-1] == "ownership_deadline_passed"
     for other in ("ownership_lost", "heartbeat_unconfirmed", "cancellation_requested"):
         assert other not in events
@@ -573,7 +669,7 @@ def test_a_signal_while_idle_stops_the_process_cleanly(
     worker.wait_for("worker_started")  # the handlers are installed before this
     worker.process.send_signal(sig)
     code, lines = worker.exit()
-    assert code == 0
+    assert code == 0, worker.log_tail()
     assert [line["event"] for line in lines][-2:] == ["shutdown_requested", "worker_stopped"]
 
 
@@ -587,7 +683,7 @@ def test_a_task_settled_within_the_drain_ends_the_process_cleanly(
     worker.wait_for("shutdown_requested")
     gate.release()
     code, lines = worker.exit()
-    assert code == 0
+    assert code == 0, worker.log_tail()
     assert lines[-1]["event"] == "worker_stopped"
     # Which of the two is claimed first depends on its random id; the other is untouched.
     assert sorted(task_states(handler_db, [first, second])) == [("queued", 0), ("succeeded", 1)]
@@ -604,7 +700,7 @@ def test_a_task_not_settled_in_time_ends_the_process_with_exit_9(
     worker.process.send_signal(signal.SIGTERM)
     requested = worker.wait_for("shutdown_requested")
     code, lines = worker.exit()
-    assert code == ExitCode.SHUTDOWN
+    assert code == ExitCode.SHUTDOWN, worker.log_tail()
     assert lines[-1]["event"] == "drain_deadline_passed"
     # Timed by the worker's own clock: the drain deadline, plus scheduling.
     drained = (logged_at(lines[-1]) - logged_at(requested)).total_seconds()
@@ -634,7 +730,7 @@ def test_a_second_signal_ends_a_draining_process_at_once(
     requested = worker.wait_for("shutdown_requested")
     worker.process.send_signal(signal.SIGINT)
     code, lines = worker.exit()
-    assert code == ExitCode.SHUTDOWN
+    assert code == ExitCode.SHUTDOWN, worker.log_tail()
     assert lines[-1]["event"] == "shutdown_forced"
     assert (logged_at(lines[-1]) - logged_at(requested)).total_seconds() < 5.0  # not 30 s
     assert task_states(handler_db, [task]) == [("running", 1)]
@@ -649,7 +745,7 @@ def test_a_zero_shutdown_timeout_ends_a_busy_process_at_once(
     eventually(lambda: runs(handler_db) == 1, "the handler")
     worker.process.send_signal(signal.SIGTERM)
     code, lines = worker.exit()
-    assert code == ExitCode.SHUTDOWN
+    assert code == ExitCode.SHUTDOWN, worker.log_tail()
     assert lines[-1]["event"] == "drain_deadline_passed"
     assert task_states(handler_db, [task]) == [("running", 1)]
     assert no_failure_recorded(handler_db, task)
@@ -705,7 +801,7 @@ def test_a_worker_frozen_mid_heartbeat_is_recovered_and_cannot_overwrite(
         eventually(lambda: runs(handler_db) == 2, "recovery and a rerun")
         gate.release()
         eventually(lambda: task_states(handler_db, [task]) == [("succeeded", 2)], "the task")
-        assert healthy.process.poll() is None  # it never died
+        assert healthy.process.poll() is None, healthy.log_tail()  # it never died
         settled = rows(
             handler_db,
             "SELECT attempt_number, state, revoked_reason, finished_at FROM attempts "
@@ -725,7 +821,7 @@ def test_a_worker_frozen_mid_heartbeat_is_recovered_and_cannot_overwrite(
         ended["ownership_deadline_passed"] = ExitCode.FENCED
         line = frozen.wait_for(*ended, "outcome_discarded")
         if line["event"] in ended:
-            assert frozen.exit()[0] == ended[line["event"]]
+            assert frozen.exit()[0] == ended[line["event"]], frozen.log_tail()
     assert (
         rows(
             handler_db,
@@ -739,7 +835,7 @@ def test_a_worker_frozen_mid_heartbeat_is_recovered_and_cannot_overwrite(
     assert rows(handler_db, "SELECT count(*) FROM attempts WHERE state = 'succeeded'") == [(1,)]
     healthy.process.send_signal(signal.SIGTERM)
     code, lines = healthy.exit()
-    assert code == 0
+    assert code == 0, healthy.log_tail()
     assert not any(line.get("event") == "operation_deadline_passed" for line in lines)
 
 
@@ -773,7 +869,7 @@ def assert_spaced(db: Conn, task: Task, policy: RetryPolicy) -> None:
 def stop(worker: WorkerProcess) -> list[dict[str, Any]]:
     worker.process.send_signal(signal.SIGTERM)
     code, lines = worker.exit()
-    assert code == 0
+    assert code == 0, worker.log_tail()
     return lines
 
 
@@ -907,7 +1003,7 @@ def assert_alive(worker: WorkerProcess, db: Conn, task: Task | None = None) -> N
         state = f", task {task_states(db, [task])}" if task is not None else ""
         pytest.fail(
             f"the worker ended (exit {code}, last event {events[-1] if events else None}) "
-            f"after {invocations(db)} calls{state}"
+            f"after {invocations(db)} calls{state}\n{worker.log_tail()}"
         )
 
 
@@ -1007,7 +1103,7 @@ def test_competing_work_and_a_stall_never_let_a_call_run_without_its_row(
     assert (code, lines[-1]["event"]) in {
         (ExitCode.STALLED, "operation_deadline_passed"),
         (ExitCode.FENCED, "ownership_deadline_passed"),
-    }
+    }, first.log_tail()
     assert no_failure_recorded(usage_db, task)
     assert no_call_without_its_row(usage_db)
     # Recovery by another worker closes the revoked attempt at T3; the retry numbers from 0.
@@ -1045,7 +1141,7 @@ def test_a_fence_during_a_stalled_call_leaves_it_unresolved_for_recovery(
         eventually(lambda: invocations(usage_db) == 1, "the call in flight")
         proxy.refuse()  # heartbeats are never confirmed again
         code, lines = worker.exit()
-    assert code == ExitCode.FENCED
+    assert code == ExitCode.FENCED, worker.log_tail()
     assert lines[-1]["event"] == "ownership_deadline_passed"
     assert no_failure_recorded(usage_db, task)
     revocation = eventually(
@@ -1069,7 +1165,7 @@ def test_a_stalled_intent_write_ends_the_process_before_any_call(
         proxy.hold_on(INTENT_WRITE)  # the intent's write never gets an answer
         worker = start(proxy.url(schema_url), METERED)
         code, lines = worker.exit()
-    assert code == ExitCode.STALLED
+    assert code == ExitCode.STALLED, worker.log_tail()
     assert lines[-1]["event"] == "operation_deadline_passed"
     assert lines[-1]["operation"] == "record_call_intent"
     assert lines[-1]["call_seq"] == "0"
@@ -1085,7 +1181,9 @@ def test_a_killed_worker_mid_batch_leaves_no_call_without_its_row(
     worker = start(overrides=MID_BATCH)
     eventually(lambda: calling(worker, usage_db, 20), "calls under way")
     worker.pump()
-    assert worker.process.poll() is None  # the kill lands on a worker still calling
+    assert worker.process.poll() is None, (
+        worker.log_tail()
+    )  # the kill lands on a worker still calling
     worker.kill()  # SIGKILL: no exit path runs
     revocation = eventually(
         lambda: revoke_next_expired(usage_db, retry_policy=RETRY, usage_capture=T3),
