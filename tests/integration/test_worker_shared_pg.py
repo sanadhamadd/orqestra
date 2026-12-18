@@ -16,6 +16,7 @@ import logging
 import threading
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Any, NoReturn
 
 import psycopg
@@ -23,9 +24,12 @@ import pytest
 from psycopg.rows import TupleRow
 
 from orqestra.domain.jobs import JobSubmission, JsonValue, Task, TaskSpec
+from orqestra.domain.shared import MAX_SHARED_DATA_BYTES
 from orqestra.domain.stages import plan_staged_job
 from orqestra.persistence import shared_data
 from orqestra.persistence.jobs import list_tasks, submit_job
+from orqestra.persistence.lifecycle import start_attempt
+from orqestra.worker import runtime
 from orqestra.worker.fence import ExitCode, Expiry, Guard, Watchdog
 from orqestra.worker.handlers import (
     HandlerRegistry,
@@ -34,9 +38,11 @@ from orqestra.worker.handlers import (
     TaskContext,
 )
 from orqestra.worker.runtime import Worker, connect_supervisor
-from orqestra.worker.settings import WorkerSettings
+from orqestra.worker.settings import MIN_SHARED_CACHE_BYTES, WorkerSettings
+from orqestra.worker.usage import UsageSink
 from tests.integration.pg_proxy import PgProxy
-from tests.integration.test_attempt_lifecycle import assert_invariants
+from tests.integration.test_attempt_lifecycle import POLICY, SUCCESS, assert_invariants, complete
+from tests.integration.test_shared_data_pg import sized
 from tests.integration.test_worker_runtime import (
     SETTINGS,
     WAIT,
@@ -73,6 +79,8 @@ def shared_worker(
     handlers: Mapping[str, Registered],
     uses_shared: Iterable[str] = (),
     settings: WorkerSettings = SETTINGS,
+    usage: UsageSink | None = None,
+    route_timeouts: Mapping[str, timedelta] | None = None,
 ) -> Iterator[Probe]:
     """A running worker whose registry lists ``uses_shared``; as ``running_worker``."""
     expiries: list[Expiry] = []
@@ -88,6 +96,8 @@ def shared_worker(
         connect=functools.partial(connect_supervisor, url, settings),
         watchdog=Watchdog(terminate=expiries.append),
         terminate=terminate,
+        usage=usage,
+        route_timeouts=route_timeouts,
     )
     failures: list[BaseException] = []
 
@@ -244,6 +254,88 @@ def test_every_task_of_a_staged_job_sees_its_shared_data(schema_url: str, checke
     assert probe.terminations == []
     assert task_states(checked, tasks) == [("succeeded", 1)] * 3
     assert seen.shared[STAGED] == [SHARED] * 3  # the combine got its inputs too
+
+
+def recorded(monkeypatch: pytest.MonkeyPatch, name: str) -> list[Any]:
+    """Every call of ``runtime.<name>``, recorded, then passed to the real function."""
+    calls: list[Any] = []
+    real = getattr(runtime, name)
+
+    def recording(*args: Any, **kwargs: Any) -> Any:
+        calls.append(args[1:])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(runtime, name, recording)
+    return calls
+
+
+def test_shared_data_at_exactly_the_bound_reaches_the_handler(
+    schema_url: str, checked: Conn
+) -> None:
+    data = sized(MAX_SHARED_DATA_BYTES)
+    (task,) = submit(checked, ACCEPTS, 1, data)
+    # At the bound as stored: the row's generated size and the job read's size.
+    assert rows(
+        checked, "SELECT size_bytes FROM job_shared_data WHERE job_id = %s", task.job_id
+    ) == [(MAX_SHARED_DATA_BYTES,)]
+    read = shared_data.read_job_for_attempt(checked, task.job_id)
+    assert read is not None
+    assert read[1] == MAX_SHARED_DATA_BYTES
+    seen: list[JsonValue] = []
+
+    def handler(ctx: TaskContext, payload: JsonValue) -> JsonValue:
+        seen.append(ctx.shared)
+        return None
+
+    # The smallest cache: exactly one entry of the largest shared data.
+    settings = SETTINGS.model_copy(update={"shared_cache_bytes": MIN_SHARED_CACHE_BYTES})
+    with shared_worker(
+        schema_url, {ACCEPTS: handler}, uses_shared=[ACCEPTS], settings=settings
+    ) as probe:
+        eventually(lambda: done(checked, [task]) or None, "the task")
+    assert probe.terminations == []
+    assert task_states(checked, [task]) == [("succeeded", 1)]
+    assert seen == [data]
+
+
+def test_a_refused_combine_task_reads_neither_its_policy_its_inputs_nor_the_shared_data(
+    schema_url: str, checked: Conn, sent: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = Seen()
+    plan = plan_staged_job(
+        [{"n": i} for i in range(4)], batch_size=2, fan_in=2, max_attempts=3, params={}
+    )
+    job = submit_job(
+        checked,
+        JobSubmission(
+            STAGED, plan, max_result_bytes=1000, max_combine_input_bytes=2000, shared=SHARED
+        ),
+    ).job
+    tasks = sorted(list_tasks(checked, job.id), key=lambda task: (task.stage or 0, task.task_key))
+    *parts, combine = tasks
+    assert [task.stage for task in tasks] == [0, 0, 1]
+    for part in parts:  # finished here, so the combine is released to the worker below
+        complete(checked, start_attempt(checked, part.id, "w", policy=POLICY), SUCCESS)
+    assert task_states(checked, [combine]) == [("queued", 0)]
+    policy_reads = recorded(monkeypatch, "read_routing_policy")
+    input_reads = recorded(monkeypatch, "read_combine_inputs")
+    # A sink covering the kind: without the refusal, its claim would read the policy.
+    sink = UsageSink([STAGED], {"r1": "mock"}, prompt_version="test-v1")
+    staged = {STAGED: StagedHandlers(seen.part, seen.combine)}
+    with shared_worker(
+        schema_url, staged, usage=sink, route_timeouts={"r1": timedelta(seconds=5)}
+    ) as probe:
+        eventually(lambda: done(checked, [combine]) or None, "the combine")
+    assert probe.terminations == []
+    assert task_states(checked, [combine]) == [("failed", 1)]
+    ((error_type, message),) = failures_of(checked, [combine])
+    assert error_type == NOT_ACCEPTED
+    assert f"{STAGED!r}" in message
+    assert CANARY not in message
+    assert sent == [shared_data._READ_JOB]  # the job read only: no shared data read
+    assert policy_reads == []
+    assert input_reads == []
+    assert seen.shared == {}  # no handler ran
 
 
 # --- N2: the worker's parse is the payload's ----------------------------------------------
