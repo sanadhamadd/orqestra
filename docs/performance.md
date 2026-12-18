@@ -347,7 +347,7 @@ Commit `eac0c04164ea` · machine: macOS-26.4-arm64-arm-64bit, 8 CPUs · server: 
 
 ## Staged jobs
 
-### Staged jobs
+### Staged jobs: the measurements
 
 Commit `5742f7689e56` · machine: Apple M3, 8 cores, 8.0 GiB memory · server: PostgreSQL 16.15 (Debian 16.15-1.pgdg13+2) (fsync on, max_connections 100, shared_buffers 128MB, synchronous_commit on, work_mem 4MB) · Docker VM: not measured
 
