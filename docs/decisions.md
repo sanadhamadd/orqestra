@@ -2555,7 +2555,7 @@ These entries record P2's decisions: routing policy, caps and reporting, approve
   - S3's residual and S4's poison job above.
   - Changing the bound is a migration; there is no chunking (PLAN-P1b part B is gated on P1-7).
   - `orqestra worker run` lists no kind in `uses_shared`, so its kinds refuse a job with shared data; only unpackaged workers can accept it today.
-- **PROOF** (what each covers; the two gaps are on the tidy list):
+- **PROOF** (what each covers):
   - `tests/integration/test_migration_0009.py`: an upgrade keeps every row; the migration fails at once while a session writes `jobs` and passes one that does not; the CHECK's bound is the library constant and both size expressions are `result_size`'s; the generated size is the rendered size.
   - `tests/integration/test_shared_data_pg.py`: exactly the bound stored and one byte more refused, counted in UTF-8 bytes; only an object; one row per existing job; `UPDATE`, `DELETE` and `TRUNCATE` refused; a job with shared data never deleted; replay by `jsonb` equality; the stored text read back; the job read with its size in one statement; the worker's parse equal to the payload loader's.
   - `tests/integration/test_database_roles_pg.py`: the application role inserts and reads shared data and cannot change it.
@@ -2564,7 +2564,7 @@ These entries record P2's decisions: routing policy, caps and reporting, approve
   - `tests/unit/test_worker_runtime.py`: the four cases with the exact reads each sends, the full read order, the three precedence pairings, a cache hit and an eviction, each attempt's own copy, a failed read holding the attempt and caching nothing, a read past its bound, both exit-7 paths, no shared value in any log line or termination message, and that `worker run` requires 0009.
   - `tests/integration/test_worker_shared_pg.py`: the four cases end to end with real submissions, a staged job whose parts and combine all see the data, the parse equal to psycopg's for `1.0`, `1e2`, an integer above 2^63, `-0` and a non-BMP character, statement capture (a plain job's claim sends only the job read; a job's text is read once for three tasks), and a stalled read ended by the operation guard as `read_shared`, caching nothing.
   - `benchmarks/shared_load.py` and its tests: the measurement above.
-  - **Not yet covered (tidy list):** no claim test at exactly `MAX_SHARED_DATA_BYTES` through the worker (only the cache and the schema are tested at the bound), and the check that a refused task reads nothing does not cover a staged combine task.
+  - **Not yet covered:** nothing known. The two gaps once listed here are closed in `tests/integration/test_worker_shared_pg.py` (TIDY-7): a claim of shared data at exactly `MAX_SHARED_DATA_BYTES` as stored, on a worker whose cache holds exactly that one entry, reaches the handler; and a staged combine task refused for shared data, on a worker whose usage sink covers its kind, reads neither its policy, its inputs nor the shared data.
 
 ## Read-only observer role
 
