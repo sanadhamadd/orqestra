@@ -25,7 +25,7 @@ from pydantic import SecretStr
 
 import orqestra
 import orqestra.providers
-from orqestra.calls import route_policy, routing
+from orqestra.calls import escalation, route_policy, routing
 from orqestra.calls.provider import FieldKind, make_request
 from orqestra.persistence import provider_usage
 from orqestra.persistence.provider_usage import CallIntent, CallOutcome, CallResult
@@ -313,7 +313,11 @@ def test_an_answer_at_every_limit_can_be_recorded_in_the_ledger() -> None:
 ROUTE_POLICY_STDLIB = frozenset(
     {"collections", "dataclasses", "datetime", "decimal", "enum", "hashlib", "json", "re", "types"}
 )
-ROUTE_POLICY_ORQESTRA = ("orqestra.calls.recording", "orqestra.domain")
+ROUTE_POLICY_ORQESTRA = (
+    "orqestra.calls.escalation",
+    "orqestra.calls.recording",
+    "orqestra.domain",
+)
 
 
 def route_policy_violations(source: str) -> list[str]:
@@ -341,6 +345,23 @@ def route_policy_violations(source: str) -> list[str]:
 def test_the_route_policy_imports_only_the_standard_library_and_the_contracts() -> None:
     source = Path(route_policy.__file__ or "").read_text(encoding="utf-8")
     assert route_policy_violations(source) == []
+
+
+def test_the_escalation_ladder_imports_only_the_standard_library() -> None:
+    """The ladder is pure: route_policy may import it, and it imports no orqestra module."""
+    source = Path(escalation.__file__ or "").read_text(encoding="utf-8")
+    assert route_policy_violations(source) == []
+    imported = {
+        node.module or ""
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.ImportFrom)
+    } | {
+        alias.name
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Import)
+        for alias in node.names
+    }
+    assert not any(module.split(".")[0] == "orqestra" for module in imported)
 
 
 @pytest.mark.parametrize(

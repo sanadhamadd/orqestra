@@ -8,7 +8,10 @@ canonical text: a label, never the comparison (FINAL-AUDIT-P2 H2).
 - ``insert_routing_policy`` writes on the caller's cursor and opens no transaction,
   so ``submit_job`` can write the policy in the job's own transaction (P2-5). It
   raises what PostgreSQL raises: a second policy for a job is a unique violation,
-  and a policy without its job a foreign-key violation.
+  and a policy without its job a foreign-key violation. Until the engine runs
+  ladders (P2c-3a) it stores only a version 1 policy: a version 2 policy is
+  refused before anything is sent, naming only the job, because no worker can
+  read it back yet and each worker that claimed its job would end.
 - ``same_stored_policy`` compares by ``jsonb`` equality on the caller's cursor, for
   an idempotent resubmission (DEC-025): a missing policy on one side is a difference.
 - ``read_routing_policy`` reads and parses a job's policy in one statement, or
@@ -24,6 +27,7 @@ calls ``insert_routing_policy`` yet.
 import uuid
 
 from orqestra.calls.route_policy import (
+    POLICY_VERSION,
     RoutingPolicy,
     canonical_policy_text,
     parse_policy,
@@ -46,8 +50,15 @@ def _check_policy(policy: object) -> RoutingPolicy:
 
 
 def insert_routing_policy(cur: Cursor, job_id: uuid.UUID, policy: RoutingPolicy) -> None:
-    """Store ``policy`` for ``job_id`` on ``cur``, inside the caller's transaction."""
+    """Store ``policy`` for ``job_id`` on ``cur``, inside the caller's transaction.
+
+    ``ValueError``, naming only the job and sending nothing, for a policy that is
+    not version 1: ``read_routing_policy`` could not read it back (P2c-3a).
+    """
     checked = _check_policy(policy)
+    if checked.version != POLICY_VERSION:
+        msg = f"job {job_id}: only a version 1 routing policy can be stored"
+        raise ValueError(msg)
     cur.execute(_INSERT, (job_id, canonical_policy_text(checked), policy_sha256(checked)))
 
 

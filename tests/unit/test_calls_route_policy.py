@@ -5,6 +5,7 @@ import copy
 import itertools
 import json
 import random
+import re
 from collections.abc import Callable
 from datetime import timedelta
 from decimal import Decimal
@@ -12,9 +13,11 @@ from typing import Any
 
 import pytest
 
+from orqestra.calls.escalation import LadderPolicy, Signal
 from orqestra.calls.recording import MAX_CALL_SEQ
 from orqestra.calls.route_policy import (
     ESTIMATE_LABEL,
+    LADDER_MAX_RETRIES_PER_CALL,
     MAX_RETRIES_PER_CALL,
     MAX_ROUTES,
     MAX_TIMEOUT_S,
@@ -434,7 +437,9 @@ def test_the_dataclasses_check_themselves() -> None:
     with pytest.raises(PolicyError, match="duplicate_route"):
         RoutingPolicy((RoutePolicy("a", 1), RoutePolicy("a", 2)), 1, 0)
     with pytest.raises(PolicyError, match="unsupported_version"):
-        RoutingPolicy((RoutePolicy("a", 1),), 1, 0, version=2)
+        RoutingPolicy((RoutePolicy("a", 1),), 1, 0, version=3)
+    with pytest.raises(PolicyError, match="refused at ladder: missing_key"):
+        RoutingPolicy((RoutePolicy("a", 1),), 1, 0, version=2)  # version 2 needs its ladder
     with pytest.raises(PolicyError, match="unsupported_version"):
         RoutingPolicy((RoutePolicy("a", 1),), 1, 0, version=True)
     with pytest.raises(PolicyError, match="route_cap_exceeds_attempt_cap"):
@@ -1021,6 +1026,330 @@ def test_every_combination_of_ceilings_sums_exactly() -> None:
     for ca, cb in itertools.product(("0", "0.1", "0.000000000000000001"), ("0", "0.3", "999")):
         result = estimate(built, {"a": Decimal(ca), "b": Decimal(cb)}, 11)
         assert result.total == 33 * Decimal(ca) + 77 * Decimal(cb)
+
+
+# --- Version 2: the escalation ladder (P2c-1) ----------------------------------------------
+
+
+def ladder_example(**extra: object) -> dict[str, Any]:
+    """A-ROUTING-NEXT section 3's version 2 policy, with ``extra`` keys set over it."""
+    data: dict[str, Any] = {
+        "version": 2,
+        "routes": [
+            {"route_id": "reader", "max_calls_per_attempt": 60, "timeout_s": 20},
+            {"route_id": "hard_reader", "max_calls_per_attempt": 10, "timeout_s": 40},
+        ],
+        "ladder": ["reader", "hard_reader"],
+        "escalate_on": ["reply_unusable"],
+        "agreement_triggers": [],
+        "second_read_on_rung0": False,
+        "max_calls_per_attempt": 70,
+        "retries_per_call": 3,
+    }
+    data.update(extra)
+    return data
+
+
+def ladders(data: object) -> RoutingPolicy:
+    return parse_policy(data, ladders=True)
+
+
+def test_version_2_is_refused_unless_ladders_are_asked_for() -> None:
+    # Every reader of today (the CLI, the stored policy, the worker's claim) calls
+    # parse_policy without ladders, so none can accept a ladder and then ignore it.
+    for parse in (parse_policy, lambda d: parse_policy_text(json.dumps(d))):
+        error = refused(parse, ladder_example())
+        assert (error.code, error.location) == (PolicyErrorCode.UNSUPPORTED_VERSION, "version")
+    assert parse_policy_text(json.dumps(ladder_example()), ladders=True) == ladders(
+        ladder_example()
+    )
+
+
+def test_version_1_parses_exactly_as_before_with_or_without_ladders() -> None:
+    for data in (plan_example(), policy_document(policy())):
+        plain = parse_policy(data)
+        assert ladders(data) == plain
+        assert plain.ladder is None
+        assert canonical_policy_text(ladders(data)) == canonical_policy_text(plain)
+    # Version 1 still knows no ladder key, whoever reads it.
+    for key in ("ladder", "escalate_on", "agreement_triggers", "second_read_on_rung0"):
+        data = plan_example()
+        data[key] = []
+        for parse in (parse_policy, ladders):
+            error = refused(parse, data)
+            assert (error.code, error.location) == (PolicyErrorCode.UNKNOWN_KEY, "policy")
+
+
+def test_a_ladder_parses_with_the_owners_defaults() -> None:
+    minimal = ladder_example()
+    for key in ("escalate_on", "agreement_triggers", "second_read_on_rung0"):
+        del minimal[key]
+    parsed = ladders(minimal)
+    assert parsed.version == 2
+    assert parsed.ladder == LadderPolicy(("reader", "hard_reader"), retries_per_call=3)
+    assert parsed.ladder.escalate_on == frozenset({Signal.REPLY_UNUSABLE})
+    assert parsed.ladder.agreement_triggers == frozenset()
+    assert parsed.ladder.second_read_on_rung0 is False
+    assert ladders(ladder_example()) == parsed
+
+
+def test_the_ladder_canonical_text_round_trips_and_keeps_ladder_order() -> None:
+    parsed = ladders(
+        ladder_example(
+            ladder=["hard_reader", "reader"],
+            escalate_on=["reads_disagree", "doubtful_value", "reply_unusable"],
+            agreement_triggers=["rule_failed", "field_missing"],
+            second_read_on_rung0=True,
+        )
+    )
+    document = policy_document(parsed)
+    assert document["ladder"] == ["hard_reader", "reader"]  # an order, so never sorted
+    assert document["escalate_on"] == ["doubtful_value", "reads_disagree", "reply_unusable"]
+    assert document["agreement_triggers"] == ["field_missing", "rule_failed"]
+    assert document["second_read_on_rung0"] is True
+    assert ladders(document) == parsed
+    assert parse_policy_text(canonical_policy_text(parsed), ladders=True) == parsed
+    assert policy_sha256(parsed) != policy_sha256(ladders(ladder_example()))
+    plain = parse_policy(plan_example())
+    assert set(policy_document(plain)) == {
+        "version",
+        "routes",
+        "max_calls_per_attempt",
+        "retries_per_call",
+    }
+    assert '"ladder"' not in canonical_policy_text(plain)
+
+
+LADDER_REFUSALS: list[tuple[str, dict[str, Any], PolicyErrorCode, str]] = [
+    ("no ladder", {"ladder": None}, PolicyErrorCode.INVALID_LADDER, "ladder"),
+    ("empty", {"ladder": []}, PolicyErrorCode.INVALID_LADDER, "ladder"),
+    ("four rungs", {"ladder": ["a", "b", "c", "d"]}, PolicyErrorCode.INVALID_LADDER, "ladder"),
+    ("repeated", {"ladder": ["reader", "reader"]}, PolicyErrorCode.INVALID_LADDER, "ladder"),
+    ("not a string", {"ladder": ["reader", 1]}, PolicyErrorCode.INVALID_LADDER, "ladder"),
+    ("bad id", {"ladder": ["reader", "a b"]}, PolicyErrorCode.INVALID_LADDER, "ladder"),
+    ("unknown signal", {"escalate_on": ["x"]}, PolicyErrorCode.INVALID_LADDER, "ladder"),
+    (
+        "transient_exhausted",
+        {"escalate_on": ["transient_exhausted"]},
+        PolicyErrorCode.INVALID_LADDER,
+        "ladder",
+    ),
+    (
+        "agreement signal escalates",
+        {"escalate_on": ["rule_failed"]},
+        PolicyErrorCode.INVALID_LADDER,
+        "ladder",
+    ),
+    (
+        "second read alone",
+        {"second_read_on_rung0": True},
+        PolicyErrorCode.INVALID_LADDER,
+        "ladder",
+    ),
+    (
+        "reads_disagree alone",
+        {"escalate_on": ["reply_unusable", "reads_disagree"]},
+        PolicyErrorCode.INVALID_LADDER,
+        "ladder",
+    ),
+    ("not a boolean", {"second_read_on_rung0": 1}, PolicyErrorCode.INVALID_LADDER, "ladder"),
+    (
+        "unknown route",
+        {"ladder": ["reader", "other"]},
+        PolicyErrorCode.LADDER_ROUTE_UNKNOWN,
+        "ladder[1]",
+    ),
+    (
+        "uncapped route",
+        {"routes": [{"route_id": "reader", "timeout_s": 20}], "ladder": ["reader"]},
+        PolicyErrorCode.LADDER_ROUTE_UNCAPPED,
+        "ladder[0]",
+    ),
+    (
+        "retries past the ladder's limit",
+        {"retries_per_call": LADDER_MAX_RETRIES_PER_CALL + 1},
+        PolicyErrorCode.OUT_OF_RANGE,
+        "retries_per_call",
+    ),
+    ("unknown key", {"failover": True}, PolicyErrorCode.UNKNOWN_KEY, "policy"),
+    ("version 3", {"version": 3}, PolicyErrorCode.UNSUPPORTED_VERSION, "version"),
+]
+
+
+@pytest.mark.parametrize(
+    ("change", "code", "location"),
+    [pytest.param(c, code, loc, id=name) for name, c, code, loc in LADDER_REFUSALS],
+)
+def test_each_ladder_refusal_has_a_closed_code_and_a_location(
+    change: dict[str, Any], code: PolicyErrorCode, location: str
+) -> None:
+    error = refused(ladders, ladder_example(**change))
+    assert (error.code, error.location) == (code, location)
+
+
+def test_a_version_2_document_without_a_ladder_is_refused() -> None:
+    data = ladder_example()
+    del data["ladder"]
+    error = refused(ladders, data)
+    assert (error.code, error.location) == (PolicyErrorCode.MISSING_KEY, "ladder")
+
+
+def test_ladder_refusals_never_quote_a_value() -> None:
+    for change in (
+        {"ladder": ["reader", SECRET]},
+        {"ladder": [SECRET]},
+        {"escalate_on": [SECRET]},
+        {"agreement_triggers": [SECRET]},
+        {"second_read_on_rung0": SECRET},
+        {SECRET: 1},
+    ):
+        error = refused(ladders, ladder_example(**change))
+        assert SECRET not in str(error)
+        assert error.code.value in str(error)
+
+
+def test_the_version_1_retries_limit_stands() -> None:
+    data = plan_example()
+    data["retries_per_call"] = MAX_RETRIES_PER_CALL
+    assert parse_policy(data).retries_per_call == MAX_RETRIES_PER_CALL > LADDER_MAX_RETRIES_PER_CALL
+
+
+def test_a_ladder_built_in_python_is_checked_too() -> None:
+    routes = (RoutePolicy("reader", 20, 60), RoutePolicy("hard_reader", 40))
+    ladder = LadderPolicy(("reader", "hard_reader"), retries_per_call=3)
+    cases: list[tuple[dict[str, Any], str]] = [
+        ({"retries_per_call": 3, "version": 2}, "refused at ladder[1]: ladder_route_uncapped"),
+        ({"retries_per_call": 2, "version": 2}, "refused at ladder: invalid_ladder"),
+        ({"retries_per_call": 3, "version": 1}, "refused at policy: unknown_key"),
+    ]
+    for kwargs, message in cases:
+        with pytest.raises(PolicyError, match=re.escape(message)):
+            RoutingPolicy(routes, 60, ladder=ladder, **kwargs)
+    with pytest.raises(PolicyError, match="refused at ladder: invalid_ladder"):
+        RoutingPolicy(routes[:1], 60, 0, 2, ("reader",))  # type: ignore[arg-type]
+    with pytest.raises(PolicyError, match="refused at retries_per_call: out_of_range"):
+        RoutingPolicy(
+            (RoutePolicy("reader", 20, 60),),
+            60,
+            LADDER_MAX_RETRIES_PER_CALL + 1,
+            2,
+            LadderPolicy(("reader",), retries_per_call=LADDER_MAX_RETRIES_PER_CALL),
+        )
+
+
+# --- Version 2 sizing: every reachable rung, with its reads and retries ---------------------
+
+
+def test_worst_case_counts_each_reachable_rungs_reads() -> None:
+    parsed = ladders(ladder_example())  # retries 3: a read costs 4 calls
+    assert worst_case_calls(parsed, "reader", items=5, calls_per_item=1) == 20
+    assert worst_case_calls(parsed, "hard_reader", items=5, calls_per_item=1) == 20
+    second = ladders(
+        ladder_example(escalate_on=["reply_unusable", "reads_disagree"], second_read_on_rung0=True)
+    )
+    assert worst_case_calls(second, "reader", items=5, calls_per_item=1) == 40  # two reads
+    assert worst_case_calls(second, "hard_reader", items=5, calls_per_item=2) == 40
+    assert second.ladder is not None
+    for rung, route in enumerate(second.ladder.ladder):
+        assert worst_case_calls(second, route, items=1, calls_per_item=1) == (
+            second.ladder.calls_for(rung)
+        )
+
+
+def test_a_route_off_the_ladder_or_past_its_reach_counts_as_in_version_1() -> None:
+    extra = {"route_id": "spare", "max_calls_per_attempt": 50, "timeout_s": 5}
+    parsed = ladders(ladder_example(routes=[*ladder_example()["routes"], extra]))
+    assert worst_case_calls(parsed, "spare", items=5, calls_per_item=1) == 20
+    # Nothing triggers, so only rung 0 is reached; rung 1's route may still be chosen.
+    flat = ladders(ladder_example(escalate_on=[]))
+    assert flat.ladder is not None
+    assert flat.ladder.reachable_rungs() == range(1)
+    assert worst_case_calls(flat, "hard_reader", items=5, calls_per_item=1) == 20
+
+
+def test_the_attempt_must_cover_one_item_climbing_every_reachable_rung() -> None:
+    parsed = ladders(ladder_example(max_calls_per_attempt=60))  # 4 + 4 calls per item
+    assert cap_shortfalls(parsed, largest_batch=2, calls_per_item=1) == ()
+    assert cap_shortfalls(parsed, largest_batch=8, calls_per_item=1) == (
+        CapShortfall(None, 60, 64),  # 32 + 32: the sum of the rungs, not the larger
+        CapShortfall("hard_reader", 10, 32),
+    )
+    assert cap_shortfalls(parsed, largest_batch=3, calls_per_item=1) == (
+        CapShortfall("hard_reader", 10, 12),
+    )
+    # The same caps in version 1 need only the largest single route.
+    plain_keys = {"version", "routes", "max_calls_per_attempt", "retries_per_call"}
+    example = ladder_example(version=1, max_calls_per_attempt=60)
+    flat = parse_policy({k: v for k, v in example.items() if k in plain_keys})
+    assert cap_shortfalls(flat, largest_batch=8, calls_per_item=1) == (
+        CapShortfall("hard_reader", 10, 32),
+    )
+
+
+def test_property_no_ladder_walk_within_the_sizing_passes_a_cap() -> None:
+    """Caps sized by ``cap_shortfalls`` hold every item climbing every reachable rung."""
+    rng = random.Random(20261218)
+    for _ in range(300):
+        rungs = rng.randrange(1, 4)
+        second = rng.random() < 0.5
+        escalate = (["reply_unusable"] if rng.random() < 0.8 else []) + (
+            ["reads_disagree"] if second else []
+        )
+        data = ladder_example(
+            routes=[
+                {"route_id": f"r{i}", "max_calls_per_attempt": 1, "timeout_s": 1}
+                for i in range(rungs)
+            ],
+            ladder=[f"r{i}" for i in range(rungs)],
+            escalate_on=escalate,
+            agreement_triggers=rng.sample(["field_missing", "rule_failed"], rng.randrange(3)),
+            second_read_on_rung0=second,
+            retries_per_call=rng.randrange(LADDER_MAX_RETRIES_PER_CALL + 1),
+            max_calls_per_attempt=1,
+        )
+        items = rng.randrange(1, 6)
+        for shortfall in cap_shortfalls(ladders(data), largest_batch=items, calls_per_item=1):
+            if shortfall.route_id is None:
+                data["max_calls_per_attempt"] = shortfall.needed
+        data["max_calls_per_attempt"] = max(data["max_calls_per_attempt"], 1)
+        for shortfall in cap_shortfalls(ladders(data), largest_batch=items, calls_per_item=1):
+            assert shortfall.route_id is not None  # the attempt's cap is now sized
+            data["routes"][int(shortfall.route_id[1:])]["max_calls_per_attempt"] = shortfall.needed
+        fitted = ladders(data)
+        assert cap_shortfalls(fitted, largest_batch=items, calls_per_item=1) == ()
+        assert fitted.ladder is not None
+        spent = dict.fromkeys(fitted.route_ids, 0)
+        for _item in range(items):
+            for rung in fitted.ladder.reachable_rungs():
+                spent[fitted.ladder.ladder[rung]] += fitted.ladder.calls_for(rung)
+        for route_id, calls in spent.items():
+            assert calls <= fitted.cap_for(route_id)
+        assert sum(spent.values()) <= fitted.max_calls_per_attempt
+
+
+def test_the_time_bound_covers_the_slowest_ladder_walk() -> None:
+    parsed = ladders(
+        ladder_example(
+            routes=[
+                {"route_id": "a", "max_calls_per_attempt": 8, "timeout_s": 10},
+                {"route_id": "b", "max_calls_per_attempt": 4, "timeout_s": 30},
+                {"route_id": "c", "max_calls_per_attempt": 4, "timeout_s": 60},
+            ],
+            ladder=["a", "b", "c"],
+            escalate_on=["reply_unusable", "reads_disagree"],
+            second_read_on_rung0=True,
+            retries_per_call=1,
+            max_calls_per_attempt=16,
+        )
+    )
+    assert parsed.ladder is not None
+    handoff = timedelta(seconds=2)
+    timeouts_by_route = {r.route_id: r.timeout for r in parsed.routes}
+    walk = timedelta(0)
+    for rung, route in enumerate(parsed.ladder.ladder):
+        walk += parsed.ladder.calls_for(rung) * (timeouts_by_route[route] + 2 * handoff)
+    bound = worst_case_call_time(parsed, timeouts_by_route, handoff)
+    assert walk // timedelta(microseconds=1) <= bound
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

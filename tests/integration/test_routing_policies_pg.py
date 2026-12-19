@@ -11,6 +11,7 @@ import pytest
 from psycopg import errors
 from psycopg.rows import TupleRow, tuple_row
 
+from orqestra.calls.escalation import LadderPolicy
 from orqestra.calls.route_policy import (
     RoutePolicy,
     RoutingPolicy,
@@ -309,6 +310,54 @@ def test_a_staged_job_carries_its_policy_and_the_two_do_not_interact(db: Conn) -
     assert (again.job, again.created) == (with_it, False)
     with pytest.raises(IdempotencyConflictError):
         submit_job(db, staged("staged-policy", None))
+    assert count(db) == 1
+
+
+# --- Version 2 is not stored until the engine runs ladders (P2c-1, until P2c-3a) ------------
+
+LADDER = RoutingPolicy(
+    (RoutePolicy("reader", 20, 60), RoutePolicy("hard_reader", 40, 10)),
+    70,
+    3,
+    2,
+    LadderPolicy(("reader", "hard_reader"), retries_per_call=3),
+)
+
+
+def jobs_count(db: Conn) -> int:
+    row = db.execute("SELECT count(*) FROM jobs").fetchone()
+    assert row is not None
+    return int(row[0])
+
+
+def test_a_ladder_policy_is_refused_at_the_store_and_nothing_is_written(db: Conn) -> None:
+    job_id = new_job(db)
+    with pytest.raises(ValueError, match="only a version 1 routing policy") as caught:
+        store(db, job_id, LADDER)
+    assert str(caught.value) == f"job {job_id}: only a version 1 routing policy can be stored"
+    assert "reader" not in str(caught.value)  # the job's id only, never the policy
+    assert count(db) == 0
+    assert read_routing_policy(db, job_id) is None
+
+
+def tasks_count(db: Conn) -> int:
+    row = db.execute("SELECT count(*) FROM tasks").fetchone()
+    assert row is not None
+    return int(row[0])
+
+
+def test_a_job_submitted_with_a_ladder_policy_is_not_stored_at_all(db: Conn) -> None:
+    before = (jobs_count(db), tasks_count(db))
+    with pytest.raises(ValueError, match="only a version 1 routing policy") as caught:
+        submit_job(db, with_policy(LADDER, key="ladder", keys=("t0", "t1")))
+    assert "reader" not in str(caught.value)  # ids only
+    assert jobs_with_key(db, "ladder") == 0  # the job's own transaction rolled back
+    assert (jobs_count(db), tasks_count(db)) == before
+    assert count(db) == 0
+    # A replay of a stored version 1 job with the ladder is a conflict, and writes nothing.
+    submit_job(db, with_policy(POLICY, key="replayed"))
+    with pytest.raises(IdempotencyConflictError):
+        submit_job(db, with_policy(LADDER, key="replayed"))
     assert count(db) == 1
 
 
