@@ -88,7 +88,7 @@ from benchmarks.worker import (
     workload_refusal,
 )
 from orqestra.aggregation.budget import BudgetVerdict
-from orqestra.calls.provider import FieldKind, ProviderRequest
+from orqestra.calls.provider import FieldKind, ProviderRequest, ProviderTransientError
 from orqestra.domain.jobs import JobProgress, JobStatus, JsonValue
 from orqestra.domain.retry import RetryPolicy
 from orqestra.domain.stages import MAX_STAGE_WIDTH, plan_staged_job
@@ -1563,6 +1563,16 @@ def test_exactly_one_rung_1_call_per_job_holds_until_the_release_row() -> None:
     assert held.interpret(_request("1,2,3,4")).value == "1234"
     # One job-wide claim, never one per item: a second item claims nothing new.
     assert {row for row in table.rows if row.startswith("climb-hold")} == {"climb-hold"}
+
+
+def test_an_unmarked_item_on_a_later_route_never_holds_or_claims_the_hold() -> None:
+    """Only a climb mark holds: a worker with two routes and no marks never blocks."""
+    table = _Table()
+    reader = _TableReader(table, rung=1, wait=lambda seconds: pytest.fail("held"))
+    for raw in ("1,234", "5_6", "7 8", "4,321"):  # unmarked, always, once and unmarked again
+        with contextlib.suppress(ProviderTransientError):
+            reader.interpret(_request(raw))
+    assert benchmarks.faults.HOLD_KEY not in table.rows
 
 
 def test_d6_releases_at_its_deadline_without_a_held_call_and_is_not_injected() -> None:

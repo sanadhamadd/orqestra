@@ -15,11 +15,12 @@ kinds of marked raw strings:
 
 - **climb** (drill d6, a version 2 policy's ladder): on the ladder's first route
   (rung 0) every call gets an unusable reply, so the item climbs on
-  ``reply_unusable``. On a higher rung, the first call of the whole job holds until
-  the drill writes the release row: the call that creates the job-wide ``HOLD_KEY``
-  row in the fault table holds, every other call (the retry's included) answers at
-  once. The hold has no timeout of its own: the drill releases it after its kill, at
-  its deadline, and before the workers stop.
+  ``reply_unusable``. On a higher rung, the job's first climb-marked call holds
+  until the drill writes the release row: the call that creates the job-wide
+  ``HOLD_KEY`` row in the fault table holds, every other call (the retry's included)
+  answers at once. An unmarked string never holds, on any route. The hold has no
+  timeout of its own: the drill releases it after its kill, at its deadline, and
+  before the workers stop.
 
 A marked string writes a total's digits one per group (``poison_total``):
 ``1_2_3_4`` for always, ``1 2 3 4`` for once and ``1,2,3,4`` for climb. The
@@ -158,7 +159,7 @@ class FaultingReader:
         if fault is Fault.CLIMB and self._rung == 0:
             usage = ProviderUsage(str(len(request.raw)), USAGE_UNIT)
             return ProviderResponse(value=UNUSABLE_REPLY, usage=usage)
-        if self._rung > 0 and self._first(HOLD_KEY):  # the job's one held call
+        if fault is Fault.CLIMB and self._rung > 0 and self._first(HOLD_KEY):  # the one hold
             while not self._released():
                 self._wait(HOLD_POLL)
         return self._reader.interpret(request)
