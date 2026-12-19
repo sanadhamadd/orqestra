@@ -148,6 +148,33 @@ GROUP BY GROUPING SETS ((c.route_id, c.model), (c.route_id, c.model, r.reported_
 ORDER BY 1 DESC, c.route_id COLLATE "C", c.model COLLATE "C" NULLS FIRST, 4
 """
 
+# A ladder job's calls by rung (migration 0010). A call recorded without a rung is rung 0:
+# a ladder's rung-0 calls are recorded that way, so a run that never climbs records
+# exactly what a job without a ladder does.
+_RUNG_USAGE = """
+SELECT
+    coalesce(c.rung, 0)::integer,
+    count(*),
+    count(*) FILTER (WHERE r.outcome = 'answered'),
+    count(*) FILTER (WHERE r.outcome = 'failed'),
+    count(*) FILTER (WHERE r.attempt_id IS NULL)
+FROM provider_calls c
+LEFT JOIN provider_call_results r ON r.attempt_id = c.attempt_id AND r.call_seq = c.call_seq
+WHERE c.job_id = %s
+GROUP BY 1
+ORDER BY 1
+"""
+
+# A ladder job's climbs by trigger. Every call of one climb, retries and each field's call
+# included, names the same origin call at the same rung, so a climb counts once.
+_ESCALATIONS = """
+SELECT escalation_trigger COLLATE "C", count(DISTINCT (attempt_id, escalated_from_seq, rung))
+FROM provider_calls
+WHERE job_id = %s AND escalation_trigger IS NOT NULL
+GROUP BY 1
+ORDER BY 1
+"""
+
 
 # One row per attempt of the job, with its calls counted and its closure, if any.
 # A call is unresolved while it has no result.
@@ -300,16 +327,48 @@ class RouteUnitRow:
 
 
 @dataclass(frozen=True, slots=True)
+class RungCallRow:
+    """One rung's call counts, as one snapshot reads them; a call without a rung is rung 0."""
+
+    rung: int
+    calls: int
+    answered: int
+    failed: int
+    unresolved: int
+
+    def __post_init__(self) -> None:
+        for name in ("rung", "calls", "answered", "failed", "unresolved"):
+            _count(name, getattr(self, name))
+        if self.calls != self.answered + self.failed + self.unresolved:
+            msg = "calls must equal answered + failed + unresolved"
+            raise ValueError(msg)
+
+
+@dataclass(frozen=True, slots=True)
+class EscalationRow:
+    """How many times the job's items climbed a rung on one trigger."""
+
+    trigger: str
+    climbs: int
+
+    def __post_init__(self) -> None:
+        _count("climbs", self.climbs)
+
+
+@dataclass(frozen=True, slots=True)
 class RouteUsageRead:
     """A job's ledger by route and model, and its stored routing policy, from one snapshot.
 
     ``policy`` is the stored policy, parsed, when it was asked for and the job has
-    one, and ``None`` otherwise.
+    one, and ``None`` otherwise. ``rungs`` and ``escalations`` are read only when
+    that policy has a ladder, and are empty otherwise.
     """
 
     calls: tuple[RouteCallRow, ...]
     units: tuple[RouteUnitRow, ...]
     policy: RoutingPolicy | None = None
+    rungs: tuple[RungCallRow, ...] = ()
+    escalations: tuple[EscalationRow, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -420,7 +479,9 @@ class JobBatchSnapshot:
         Its size is bounded by the routes, models and units the job used, so it is
         fetched at once. With ``read_policy``, the stored routing policy is read
         too, with ``read_routing_policy`` on this snapshot's connection, so in the
-        same snapshot; without it nothing outside the ledger is read.
+        same snapshot; without it nothing outside the ledger is read. When that
+        policy has a ladder, the calls by rung and the climbs by trigger are read in
+        the same snapshot too; otherwise the statements are exactly those before.
         """
         self._check_open()
         calls: list[RouteCallRow] = []
@@ -435,7 +496,16 @@ class JobBatchSnapshot:
                     units.append(RouteUnitRow(route, model, unit, reported, amount))
         if read_policy:
             policy = read_routing_policy(self._conn, self.job.id)
-        return RouteUsageRead(tuple(calls), tuple(units), policy)
+        if policy is None or policy.ladder is None:
+            return RouteUsageRead(tuple(calls), tuple(units), policy)
+        with tuple_cursor(self._conn) as cur:
+            rungs = tuple(
+                RungCallRow(*row) for row in cur.execute(_RUNG_USAGE, (self.job.id,)).fetchall()
+            )
+            escalations = tuple(
+                EscalationRow(*row) for row in cur.execute(_ESCALATIONS, (self.job.id,)).fetchall()
+            )
+        return RouteUsageRead(tuple(calls), tuple(units), policy, rungs, escalations)
 
     def _check_open(self) -> None:
         if self._closed:

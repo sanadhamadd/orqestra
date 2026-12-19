@@ -34,6 +34,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, NoReturn, cast
 
 import psycopg
@@ -721,13 +722,18 @@ EXCEEDS_TIMING = "routing_policy_exceeds_timing"
 class RoutingCheck:
     """A routing policy that passed the fleet check, and what ``job submit`` prints for it.
 
-    ``worst_case_calls`` is the most calls one attempt of the largest task can make.
-    The estimate is printed and compared, never stored (DEC-062).
+    ``worst_case_calls`` is the most calls one attempt of the largest task can make,
+    and ``route_worst_case_calls`` the most on each route. Without a ladder any route
+    may serve every item, so every route's figure is the attempt's. With one, each
+    route counts its rung's reads, and the attempt the larger of the largest route's
+    figure and the sum over every reachable rung (``cap_shortfalls``'s rule). The
+    estimate is printed and compared, never stored (DEC-062).
     """
 
     policy: RoutingPolicy
     worst_case_calls: int
     estimate: Estimate | None
+    route_worst_case_calls: Mapping[str, int]
 
 
 def _check_routing_arguments(args: argparse.Namespace) -> None:
@@ -832,7 +838,9 @@ def check_routing(args: argparse.Namespace, submission: JobSubmission) -> Routin
     if submission.max_result_bytes is not None:
         msg = "a routing policy is not accepted for a staged job"
         raise _Refused(msg)
-    policy = _read_document("--routing-policy", args.routing_policy, parse_policy_text)
+    policy = _read_document(
+        "--routing-policy", args.routing_policy, functools.partial(parse_policy_text, ladders=True)
+    )
     fleet = _read_document("--routes", args.routes, parse_fleet_text)
     calls_per_task = max(
         _task_calls(index, task.payload) for index, task in enumerate(submission.tasks)
@@ -854,9 +862,18 @@ def check_routing(args: argparse.Namespace, submission: JobSubmission) -> Routin
         if limit is not None and figure.exceeds(limit):
             msg = f"the {figure.label} is {_usd(figure.total)} USD, above --max-estimated-spend"
             raise _Refused(msg)
-    route_id = policy.routes[0].route_id  # any route may serve every item: one figure
-    worst = worst_case_calls(policy, route_id, items=1, calls_per_item=calls_per_task)
-    return RoutingCheck(policy, worst, figure)
+    per_route = {
+        route.route_id: worst_case_calls(
+            policy, route.route_id, items=1, calls_per_item=calls_per_task
+        )
+        for route in policy.routes
+    }
+    worst = max(per_route.values())
+    if policy.ladder is not None:  # climbing reads every reachable rung in one attempt
+        ladder = policy.ladder
+        climb = sum(per_route[ladder.ladder[rung]] for rung in ladder.reachable_rungs())
+        worst = max(worst, climb)
+    return RoutingCheck(policy, worst, figure, MappingProxyType(per_route))
 
 
 def _usd(amount: Decimal) -> str:
@@ -871,7 +888,10 @@ def routing_document(check: RoutingCheck) -> dict[str, object]:
         "policy_sha256": policy_sha256(check.policy),
         "worst_case_calls": {
             "attempt": check.worst_case_calls,
-            "routes": {route.route_id: check.worst_case_calls for route in check.policy.routes},
+            "routes": {
+                route.route_id: check.route_worst_case_calls[route.route_id]
+                for route in check.policy.routes
+            },
         },
         "estimate": None
         if figure is None
@@ -1089,6 +1109,20 @@ def _tokens(total: TokenTotal) -> dict[str, object]:
     return {"total": total.total, "missing": total.missing, "complete": total.complete}
 
 
+def by_rung_document(routes: RouteUsageReport) -> list[dict[str, object]]:
+    """``routes.by_rung`` as JSON values, in rung order; a call without a rung is rung 0."""
+    return [
+        {
+            "rung": usage.rung,
+            "calls": usage.calls,
+            "answered": usage.answered,
+            "failed": usage.failed,
+            "unresolved": usage.unresolved,
+        }
+        for usage in (routes.by_rung or {}).values()
+    ]
+
+
 def by_route_document(routes: RouteUsageReport) -> list[dict[str, object]]:
     """``routes.by_route`` as JSON values, in route order (FINAL-AUDIT-P2 G6)."""
     return [
@@ -1204,7 +1238,11 @@ def _usage_by_route(
 ) -> dict[str, object]:
     if cap is None:
         report, routes = _read_invoice_job(job_id, lambda: report_job_route_usage(conn, job_id))
-        return {**usage_document(report), "by_route": by_route_document(routes)}
+        document = {**usage_document(report), "by_route": by_route_document(routes)}
+        if routes.by_rung is not None:  # only a job whose stored policy has a ladder
+            document["by_rung"] = by_rung_document(routes)
+            document["escalations"] = dict(routes.escalations or {})
+        return document
     report, routes, check = _read_invoice_job(
         job_id, lambda: read_job_route_budget(conn, job_id, cap=cap)
     )
