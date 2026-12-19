@@ -5,8 +5,9 @@
 -- escalated_from_seq is the call_seq, in the same attempt, of the call whose result made
 -- the item climb, and escalation_trigger the signal that made it. Every existing row, and
 -- every call made without a ladder, keeps NULL in all three; rung 0 of a ladder is
--- rung = 0 with no escalation. A retry at rung 1 or 2 carries the same
--- escalated_from_seq and trigger as the first call at that rung.
+-- rung = 0 with no escalation. Every call at rung k > 0, retries included, names the
+-- call whose signal moved the item to rung k, and that signal: a rung-1 retry repeats the
+-- first rung-1 call's escalated_from_seq and trigger.
 --
 -- The trigger list is the signals that can escalate, escalation.ESCALATING | AGREEMENT,
 -- pinned by a test. transient_exhausted is not in it: moving to another route after
@@ -20,6 +21,9 @@
 -- existing row once under the lock; that read grows with the ledger's size, and nothing
 -- in it can fail, since every new value is NULL. No other table is locked or altered.
 -- The append-only triggers are untouched and still refuse UPDATE, DELETE and TRUNCATE.
+-- The new foreign key needs no index on its referencing columns: the table is
+-- append-only, so its ON DELETE RESTRICT can never fire, and nothing looks calls up by
+-- the call they escalated from.
 --
 -- Rollout: stop all application processes, apply this migration, then start code from
 -- this slice or later. Code from before it never writes the new columns, and a call it

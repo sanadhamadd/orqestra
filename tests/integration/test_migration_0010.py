@@ -3,9 +3,10 @@
 The upgrade starts from a populated schema at the migration before it. It must keep every
 stored row, reading NULL in the three new columns, never rewrite provider_calls, leave every
 new constraint validated, keep the ledger append-only, and fail at once, changing nothing,
-while another session uses provider_calls. A call without a rung records and replays on the
-schema before it, since it sends the statements from before it. The migration is found by
-name, so these tests hold whatever number it has.
+while another session uses provider_calls. A call without a rung records on the schema
+before it, since it sends the insert from before it; its replay compares the new columns,
+so it needs the migration. The migration is found by name, so these tests hold whatever
+number it has.
 """
 
 import threading
@@ -187,12 +188,14 @@ def test_fails_at_once_while_a_session_reads_provider_calls(
     assert labels(migrate(schema_url, THROUGH)) == [RUNGS.label]  # the retry
 
 
-def test_a_call_without_a_rung_records_and_replays_before_the_migration(
-    at_previous: Conn,
+def test_a_call_without_a_rung_records_before_the_migration_and_replays_after_it(
+    schema_url: str, at_previous: Conn
 ) -> None:
-    attempt = some_calls(at_previous, 1)
-    again = record_call_intent(at_previous, an_intent(attempt))
-    assert again.created is False  # the replay's select runs without 0010's columns
+    attempt = some_calls(at_previous, 1)  # the insert runs without 0010's columns
+    with pytest.raises(errors.UndefinedColumn):  # a replay compares them, so it needs 0010
+        record_call_intent(at_previous, an_intent(attempt))
+    migrate(schema_url, THROUGH)
+    assert record_call_intent(at_previous, an_intent(attempt)).created is False
 
 
 # --- what the constraints refuse -----------------------------------------------------------

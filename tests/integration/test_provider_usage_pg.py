@@ -284,8 +284,7 @@ def test_an_intent_with_different_content_is_a_conflict(
 
 RUNG_1 = {"rung": 1, "escalated_from_seq": 0, "escalation_trigger": Signal.REPLY_UNUSABLE}
 
-# The statements a call without a rung sends, as they were before migration 0010: kept
-# byte for byte, so they still run on a schema without its columns.
+# The insert a call without a rung sends, as it was before migration 0010, byte for byte.
 INSERT_BEFORE_0010 = """
 INSERT INTO provider_calls (
     attempt_id, call_seq, job_id, task_id, provider, route_id, prompt_version, capability,
@@ -298,12 +297,6 @@ WHERE a.id = %s::uuid
 FOR KEY SHARE OF a
 ON CONFLICT (attempt_id, call_seq) DO NOTHING
 RETURNING job_id, task_id, attempt_state_at_record, recorded_at
-"""
-SELECT_BEFORE_0010 = """
-SELECT provider, route_id, prompt_version, capability, model, field_kind, item_index,
-    estimated_cost_units, job_id, task_id, attempt_state_at_record, recorded_at
-FROM provider_calls
-WHERE attempt_id = %s AND call_seq = %s
 """
 
 
@@ -320,13 +313,13 @@ def sent_statements(conn: Conn) -> list[str]:
     return sent
 
 
-def test_a_call_without_a_rung_sends_the_statements_from_before_0010(checked: Conn) -> None:
+def test_a_call_without_a_rung_sends_the_insert_from_before_0010(checked: Conn) -> None:
+    """This pins the insert only: a replay's select reads 0010's columns for every call."""
     _, attempt = running(checked)
     sent = sent_statements(checked)
     record_call_intent(checked, an_intent(attempt.id))
-    record_call_intent(checked, an_intent(attempt.id))  # a replay: the conflict select
-    ledger = [statement for statement in sent if "provider_calls" in statement]
-    assert ledger == [INSERT_BEFORE_0010, INSERT_BEFORE_0010, SELECT_BEFORE_0010]
+    inserts = [statement for statement in sent if "INSERT INTO provider_calls" in statement]
+    assert inserts == [INSERT_BEFORE_0010]
 
 
 def test_a_rung_1_call_is_recorded_with_its_escalation_and_replayed(checked: Conn) -> None:
@@ -360,12 +353,17 @@ def test_a_ladder_call_replayed_with_another_escalation_is_a_conflict(
     record_call_intent(checked, an_intent(attempt.id))
     record_call_intent(checked, an_intent(attempt.id, 1, **RUNG_1))
     before = rows(checked, "provider_calls")
-    replay = an_intent(attempt.id, 1, **(RUNG_1 | change))
-    if replay.on_ladder:
-        with pytest.raises(UsageReplayConflictError, match=f"attempt {attempt.id} call 1"):
-            record_call_intent(checked, replay)
-    else:  # the documented gap: a repeat without a rung is not compared on the rung columns
-        assert record_call_intent(checked, replay).created is False
+    with pytest.raises(UsageReplayConflictError, match=f"attempt {attempt.id} call 1"):
+        record_call_intent(checked, an_intent(attempt.id, 1, **(RUNG_1 | change)))
+    assert rows(checked, "provider_calls") == before
+
+
+def test_a_call_without_a_rung_replayed_with_one_is_a_conflict(checked: Conn) -> None:
+    _, attempt = running(checked)
+    record_call_intent(checked, an_intent(attempt.id))
+    before = rows(checked, "provider_calls")
+    with pytest.raises(UsageReplayConflictError, match=f"attempt {attempt.id} call 0"):
+        record_call_intent(checked, an_intent(attempt.id, rung=0))
     assert rows(checked, "provider_calls") == before
 
 

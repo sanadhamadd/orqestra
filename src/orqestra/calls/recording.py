@@ -168,8 +168,10 @@ class ProviderCallIntent:
     ``rung`` is the ladder rung the call is made at, ``None`` for a call made
     without a ladder. A call above rung 0 names the earlier call whose result made
     the item climb (``escalated_from_seq``) and the signal that did
-    (``escalation_trigger``); a retry at rung 1 or 2 carries the same two values as
-    the first call at that rung. The rules are ``check_escalation``'s.
+    (``escalation_trigger``). Every call at rung k > 0, retries included, names the
+    call whose signal moved the item to rung k, and that signal: a rung-1 retry
+    repeats the first rung-1 call's origin and trigger. The rules are
+    ``check_escalation``'s.
     """
 
     attempt_id: uuid.UUID

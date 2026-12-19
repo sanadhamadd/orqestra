@@ -519,8 +519,7 @@ RETURNING job_id, task_id, attempt_state_at_record, recorded_at
 """
 
 # A call on a ladder: the same statement with migration 0010's three columns. A call
-# without one sends _INSERT_INTENT and _SELECT_INTENT, unchanged from before 0010, so
-# they still run on a schema without the columns.
+# without one sends _INSERT_INTENT, unchanged from before 0010.
 _INSERT_INTENT_RUNG = """
 INSERT INTO provider_calls (
     attempt_id, call_seq, job_id, task_id, provider, route_id, prompt_version, capability,
@@ -537,17 +536,12 @@ ON CONFLICT (attempt_id, call_seq) DO NOTHING
 RETURNING job_id, task_id, attempt_state_at_record, recorded_at
 """
 
-_SELECT_INTENT_RUNG = """
+# A replay's stored intent, with migration 0010's columns for every call, so a repeat
+# is compared on its rung, its origin and its trigger, rung or none.
+_SELECT_INTENT = """
 SELECT provider, route_id, prompt_version, capability, model, field_kind, item_index,
     estimated_cost_units, rung, escalated_from_seq, escalation_trigger,
     job_id, task_id, attempt_state_at_record, recorded_at
-FROM provider_calls
-WHERE attempt_id = %s AND call_seq = %s
-"""
-
-_SELECT_INTENT = """
-SELECT provider, route_id, prompt_version, capability, model, field_kind, item_index,
-    estimated_cost_units, job_id, task_id, attempt_state_at_record, recorded_at
 FROM provider_calls
 WHERE attempt_id = %s AND call_seq = %s
 """
@@ -626,9 +620,12 @@ _ATTEMPT_EXISTS_CONSTRAINT = "attempt_usage_closures_attempt_exists"
 def _intent_content(intent: CallIntent) -> tuple[object, ...]:
     """The fields of an intent the caller supplies, other than its key, as stored.
 
-    A call on a ladder adds its rung, the call it escalated from and the trigger.
+    Its rung, the call it escalated from and the trigger follow, ``None`` for a call
+    without a rung: the columns ``_INSERT_INTENT_RUNG`` writes and ``_SELECT_INTENT``
+    reads. ``_INSERT_INTENT`` writes only the fields before them.
     """
-    content: tuple[object, ...] = (
+    trigger = intent.escalation_trigger
+    return (
         intent.provider,
         intent.route_id,
         intent.prompt_version,
@@ -637,16 +634,14 @@ def _intent_content(intent: CallIntent) -> tuple[object, ...]:
         None if intent.field_kind is None else intent.field_kind.value,
         intent.item_index,
         intent.estimated_cost_units,
-    )
-    if not intent.on_ladder:
-        return content
-    trigger = intent.escalation_trigger
-    return (
-        *content,
         intent.rung,
         intent.escalated_from_seq,
         None if trigger is None else trigger.value,
     )
+
+
+# The fields _INSERT_INTENT writes: every one before migration 0010's three columns.
+_COLUMNS_BEFORE_0010 = 8
 
 
 def _result_identity(content: tuple[object, ...]) -> tuple[object, ...]:
@@ -700,23 +695,22 @@ def record_call_intent(conn: Conn, intent: CallIntent) -> Recorded[StoredCall]:
     ``NotFoundError`` if the attempt does not exist, and ``RuntimeError`` if the
     caller already has a transaction open on ``conn``.
 
-    A call without a rung sends the statements from before migration 0010, byte for
-    byte, so they run on a schema without its columns. One gap follows: a repeat
-    without a rung of a call stored with one is not compared on the rung columns, so
-    it is not refused. Only a caller that reuses a ``call_seq`` for another call can
-    make one.
+    A call without a rung is inserted with the statement from before migration 0010,
+    byte for byte. A replay's comparison reads 0010's columns for every call, so a
+    repeat is refused if its rung, origin or trigger differ, rung or none; a replay
+    therefore needs migration 0010 applied.
     """
     content = _intent_content(intent)
-    insert, select = (
-        (_INSERT_INTENT_RUNG, _SELECT_INTENT_RUNG)
+    insert, written = (
+        (_INSERT_INTENT_RUNG, content)
         if intent.on_ladder
-        else (_INSERT_INTENT, _SELECT_INTENT)
+        else (_INSERT_INTENT, content[:_COLUMNS_BEFORE_0010])
     )
     with owned_transaction(conn, "record_call_intent") as cur:
-        row = cur.execute(insert, (intent.call_seq, *content, intent.attempt_id)).fetchone()
+        row = cur.execute(insert, (intent.call_seq, *written, intent.attempt_id)).fetchone()
         created = row is not None
         if row is None:
-            row = cur.execute(select, (intent.attempt_id, intent.call_seq)).fetchone()
+            row = cur.execute(_SELECT_INTENT, (intent.attempt_id, intent.call_seq)).fetchone()
             if row is None:
                 raise NotFoundError("attempt", intent.attempt_id)
             *stored, job_id, task_id, state, recorded_at = row
