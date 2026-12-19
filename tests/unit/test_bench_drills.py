@@ -1,5 +1,6 @@
 """The drills' D3b checks and command-line refusals, without a database or Docker."""
 
+import argparse
 import contextlib
 import json
 import signal
@@ -16,13 +17,17 @@ import psycopg
 import pytest
 
 import benchmarks.drills
+import benchmarks.faults
 import benchmarks.run
 import benchmarks.worker
 from benchmarks.database import BENCH_DATABASE_URL_ENV, UnsafeBenchDatabaseError
 from benchmarks.documents import generate_documents
 from benchmarks.drills import (
+    CLIMB_COMMAND,
+    CLIMB_POLICY,
     D5_COMBINE,
     D5_PARTS,
+    DRILLS,
     IDENTITY_COMMAND,
     RESTART_COMMAND,
     Drill,
@@ -34,13 +39,16 @@ from benchmarks.drills import (
     Poll,
     RestartDrill,
     RestartRefusedError,
+    RungKillDrill,
     StagedDrill,
     StageRow,
     Victim,
     _process_state,
     check_restart_target,
+    climb_workload,
     d5_answer_check,
     d5_injection_due,
+    exceeded_routes,
     expected_staged_text,
     freeze_victims,
     freeze_window,
@@ -53,8 +61,10 @@ from benchmarks.drills import (
     standard_workload,
     wait_over,
 )
+from benchmarks.faults import Fault, fault_of, poison_total
 from benchmarks.generate import generate_invoices
 from benchmarks.live import BUDGET_FILE_NAME, DOUBLE, ProviderChoice, ProviderName
+from benchmarks.provider import SeparatorReader
 from benchmarks.result import DirtyTreeError
 from benchmarks.run import (
     BATCHED,
@@ -77,6 +87,8 @@ from benchmarks.worker import (
     staged_slowed,
     workload_refusal,
 )
+from orqestra.aggregation.budget import BudgetVerdict
+from orqestra.calls.provider import FieldKind, ProviderRequest
 from orqestra.domain.jobs import JobProgress, JobStatus, JsonValue
 from orqestra.domain.retry import RetryPolicy
 from orqestra.domain.stages import MAX_STAGE_WIDTH, plan_staged_job
@@ -1455,6 +1467,171 @@ def test_staged_figures_is_its_own_command(
         benchmarks.run.main(["staged-figures", "everything"])
     assert benchmarks.run.main(["staged-figures"]) == 1  # no measurement named: all of them
     assert "refused: refusing: dirty" in capsys.readouterr().err
+
+
+# --- d6: a kill between the rung-1 intent and its result (P2c-6) --------------------------
+
+
+class _Table:
+    """The fault table of one job, shared by readers as PostgreSQL's would be."""
+
+    def __init__(self) -> None:
+        self.rows: set[str] = set()
+
+
+HOLD_DEADLINE = 2.0  # seconds a unit test lets a call hold before it fails
+
+
+def _bounded_wait() -> Any:
+    """A wait that fails the test once a hold has lasted ``HOLD_DEADLINE``: never a hang."""
+    waited = [0.0]
+
+    def wait(seconds: float) -> None:
+        waited[0] += seconds
+        if waited[0] > HOLD_DEADLINE:
+            pytest.fail("a call held with no release row")
+        time.sleep(seconds)
+
+    return wait
+
+
+class _TableReader(benchmarks.faults.FaultingReader):
+    """A ``FaultingReader`` whose fault table is ``table``, with no database."""
+
+    def __init__(self, table: _Table, rung: int, wait: Any = None) -> None:
+        super().__init__("unused", rung, wait or _bounded_wait())
+        self.table = table
+
+    def _first(self, raw: str) -> bool:
+        created = raw not in self.table.rows
+        self.table.rows.add(raw)
+        return created
+
+    def _released(self) -> bool:
+        return benchmarks.faults.RELEASE_KEY in self.table.rows
+
+
+def _request(raw: str) -> Any:
+    return ProviderRequest(
+        request_id="r",
+        route_id="route-a",
+        capability="amount.parse",
+        field_kind=FieldKind.TOTAL,
+        raw=raw,
+        timeout=timedelta(seconds=1),
+    )
+
+
+def test_a_climb_mark_reads_to_its_digits_and_is_no_other_fault() -> None:
+    raw = poison_total(1234, Fault.CLIMB)
+    assert raw == "1,2,3,4"
+    assert fault_of(raw) is Fault.CLIMB
+    assert fault_of("1,234") is None  # the generator's grouping is never a mark
+    assert {fault_of(poison_total(56, f)) for f in Fault} == set(Fault)
+    with pytest.raises(ValueError, match="two digits"):
+        poison_total(7, Fault.CLIMB)
+    assert SeparatorReader().interpret(_request(raw)).value == "1234"
+
+
+def test_rung_0_answers_a_climb_mark_with_an_unusable_reply_and_the_rest_as_today() -> None:
+    table = _Table()
+    reader = _TableReader(table, rung=0)
+    unusable = reader.interpret(_request("1,2,3,4"))
+    assert unusable.value == benchmarks.faults.UNUSABLE_REPLY
+    assert unusable.usage is not None
+    assert unusable.usage.amount == "7"  # one token per character, as every read
+    assert reader.interpret(_request("1,234")).value == "1234"
+    assert table.rows == set()  # a rung-0 call never claims the job's hold
+
+
+def test_exactly_one_rung_1_call_per_job_holds_until_the_release_row() -> None:
+    table = _Table()
+    waits: list[float] = []
+
+    def wait(seconds: float) -> None:  # the drill releases on the third look
+        waits.append(seconds)
+        if len(waits) == 3:
+            table.rows.add(benchmarks.faults.RELEASE_KEY)
+
+    held = _TableReader(table, rung=1, wait=wait)
+    assert held.interpret(_request("1,2,3,4")).value == "1234"
+    assert len(waits) == 3
+    assert {row for row in table.rows if row.startswith("climb-hold")} == {"climb-hold"}
+    # A second marked item, on another process's reader, and the retry: never held.
+    other = _TableReader(table, rung=1, wait=lambda seconds: pytest.fail("held twice"))
+    assert other.interpret(_request("5,6,7,8")).value == "5678"
+    assert held.interpret(_request("1,2,3,4")).value == "1234"
+    # One job-wide claim, never one per item: a second item claims nothing new.
+    assert {row for row in table.rows if row.startswith("climb-hold")} == {"climb-hold"}
+
+
+def test_d6_releases_at_its_deadline_without_a_held_call_and_is_not_injected() -> None:
+    released: list[object] = []
+
+    class Conn:
+        def execute(self, query: str, params: object = None) -> Any:
+            if "climb" not in str(params):
+                return type("Rows", (), {"fetchone": staticmethod(lambda: None)})()
+            released.append(params)
+            return type("Rows", (), {"fetchone": staticmethod(lambda: None)})()
+
+    harness = type("H", (), {"conn": Conn()})()
+    poll = cast(Poll, type("P", (), {"conn": Conn(), "job_id": uuid.uuid4(), "harness": harness})())
+    drill = RungKillDrill("unused", 2, expected_calls={}, deadline=0.0)
+    drill.step(poll)
+    assert (drill.injected, drill.gave_up) == (False, True)
+    assert released == [(benchmarks.faults.RELEASE_KEY,)]
+    drill.step(poll)  # given up: nothing more
+    assert len(released) == 1
+
+
+def test_d6_is_a_named_drill_with_a_ladder_job_and_the_climbs_in_its_oracle() -> None:
+    assert "d6" in DRILLS
+    invoices = generate_invoices(300)
+    workload, calls = climb_workload(invoices, 50)
+    standard = standard_workload(invoices, 50)
+    items: list[dict[str, Any]] = []
+    for task in workload.tasks:
+        items += cast(dict[str, Any], task["payload"])["items"]
+    marked = [i for i, item in enumerate(items) if fault_of(str(item["total"])) is Fault.CLIMB]
+    assert len(marked) == 2
+    assert workload.routing_policy is CLIMB_POLICY
+    assert CLIMB_POLICY.ladder is not None
+    assert workload.oracle.calls == standard.oracle.calls + 2
+    assert all(calls[index] == 2 for index in marked)
+    args = argparse.Namespace(invoices=300, batch=50)
+    ((drill, job, given),) = benchmarks.drills._jobs("d6", args, "postgresql:///x")
+    assert isinstance(drill, RungKillDrill)
+    command = list(given or ())
+    assert (drill.climbs, job.routing_policy, command) == (2, CLIMB_POLICY, list(CLIMB_COMMAND))
+    assert command[command.index("--call-timeout") + 1] == "PT60S"
+    assert [command[i + 1] for i, part in enumerate(command) if part == "--route"] == [
+        "route-a",
+        "route-b",
+    ]
+
+
+def test_the_boundary_kill_counts_every_unresolved_intent_rung_1_included() -> None:
+    """DEC-076's boundary kill skips a victim with any call in flight, a held rung-1 one too."""
+    assert "rung" not in benchmarks.drills._UNRESOLVED
+    assert "NOT EXISTS" in benchmarks.drills._UNRESOLVED
+
+
+def test_d6_names_every_route_over_its_bound_and_the_job() -> None:
+    def route(route_id: str | None, verdict: BudgetVerdict) -> Any:
+        return type("R", (), {"route_id": route_id, "verdict": verdict})()
+
+    def budget(verdict: BudgetVerdict, *routes: Any) -> Any:
+        return type("B", (), {"verdict": verdict, "routes": routes})()
+
+    within, over, unknown = BudgetVerdict.WITHIN, BudgetVerdict.EXCEEDED, BudgetVerdict.UNKNOWN
+    assert (
+        exceeded_routes(budget(within, route("route-a", within), route("route-b", unknown))) == []
+    )
+    assert exceeded_routes(budget(within, route("route-a", within), route("route-b", over))) == [
+        "route-b"
+    ]
+    assert exceeded_routes(budget(over, route("route-a", within))) == [None]
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

@@ -24,7 +24,7 @@ import psycopg
 import pytest
 from psycopg.rows import TupleRow
 
-from benchmarks import extract
+from benchmarks import drills, extract
 from benchmarks.documents import generate_documents
 from benchmarks.drills import (
     D5_COMBINE,
@@ -53,8 +53,13 @@ from benchmarks.result import Status, write_result
 from benchmarks.run import Cell, Profile, bench_settings, worker_command
 from benchmarks.sysload import METRICS
 from benchmarks.worker import DEFAULT_CAP
+from orqestra.calls.escalation import Signal
+from orqestra.calls.route_policy import parse_policy
+from orqestra.persistence.lifecycle import start_attempt
 from orqestra.persistence.migrate import migrate
+from tests.integration.test_attempt_lifecycle import POLICY
 from tests.integration.test_bench_smoke_pg import DRILL_SETTINGS
+from tests.integration.test_job_usage_report_pg import LADDER, climbed, policy_job, unresolved
 
 pytestmark = pytest.mark.integration
 
@@ -425,6 +430,67 @@ def test_d5_kills_a_part_and_a_combine_step_and_the_answer_is_unchanged(
         ([victim["attempt_id"] for victim in measured["victims"]],),
     ).fetchall()
     assert sorted(rows) == [("revoked", "lease_expired")] * 2
+
+
+def test_d6_kills_between_the_rung1_intent_and_its_result_and_loses_nothing(
+    db: psycopg.Connection[TupleRow],
+    schema_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2c-6: d6 through the drills command and ``run_named``, on the test schema.
+
+    Only the run schema's creation is replaced: the test's migrated schema stands in for a
+    fresh one of the benchmark database. Everything else is the command's own path.
+    """
+    monkeypatch.setattr(drills, "require_bench_database_url", lambda environ: schema_url)
+    monkeypatch.setattr(
+        drills, "connect_verified", lambda url: psycopg.connect(url, autocommit=True)
+    )
+    monkeypatch.setattr(drills, "create_run_schema", lambda admin, schema: None)
+    monkeypatch.setattr(drills, "schema_url", lambda admin, url, schema: schema_url)
+    monkeypatch.setattr(drills, "migrate", lambda url: None)  # already migrated
+    monkeypatch.setattr(drills, "RAW_DIR", tmp_path / "raw")
+    out = tmp_path / "out"
+    argv = ["d6", "--invoices", "300", "--batch", "50", "--workers", "2", "--stop-after", "300"]
+    code = drills.main([*argv, "--allow-dirty", "--keep-schema", "--out-dir", str(out)])
+
+    (path,) = list(out.rglob("*.json"))
+    record = json.loads(path.read_text("utf-8"))
+    failed = [check for check in record["gate"] if not check["passed"]]
+    assert failed == []
+    assert code == 0
+    assert record["drill"]["name"] == "d6"
+    assert record["drill"]["injected"] is True
+    checks = {check["name"]: check for check in record["gate"]}
+    for name in (
+        "victim_one_unresolved_rung1",
+        "victim_held_the_hold",
+        "victim_lower_bound",
+        "retry_rereads",
+        "routes_within_bound",
+        "report_counts_climbs",
+        "no_lost_tasks",
+        "no_duplicate_calls",
+    ):
+        assert checks[name]["passed"], name
+    assert checks["report_counts_climbs"]["detail"]["escalations"] == {"reply_unusable": 3}
+    # The workers ran with d6's long call timeout, so the held call never timed out first.
+    started = db.execute("SELECT count(*) FROM provider_call_results WHERE outcome = 'failed'")
+    assert started.fetchone() == (0,)
+    assert drills.CLIMB_COMMAND[drills.CLIMB_COMMAND.index("--call-timeout") + 1] == "PT60S"
+
+
+def test_d6_chooses_only_an_attempt_holding_a_rung1_intent(
+    db: psycopg.Connection[TupleRow],
+) -> None:
+    """A rung-0 call in flight is never d6's victim; a rung-1 one is."""
+    task = policy_job(db, parse_policy(LADDER, ladders=True))
+    attempt = start_attempt(db, task.id, "host:1:a", policy=POLICY)
+    unresolved(db, attempt.id, 0)
+    assert db.execute(drills._HELD_RUNG1, (task.job_id,)).fetchall() == []
+    climbed(db, attempt.id, 1, 0, Signal.REPLY_UNUSABLE, "unresolved")
+    assert db.execute(drills._HELD_RUNG1, (task.job_id,)).fetchall() == [(attempt.id, "host:1:a")]
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.
