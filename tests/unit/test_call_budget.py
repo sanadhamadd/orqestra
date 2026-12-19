@@ -27,7 +27,7 @@ from orqestra.aggregation.usage import (
     UsageFinality,
 )
 from orqestra.calls.recording import MAX_CALL_SEQ
-from orqestra.calls.route_policy import RoutePolicy, RoutingPolicy
+from orqestra.calls.route_policy import RoutePolicy, RoutingPolicy, parse_policy
 from orqestra.domain.states import AttemptState, TaskState
 from tests.unit.test_usage_report import (
     attempt,
@@ -270,6 +270,31 @@ def test_a_policy_check_needs_the_reports_own_routes() -> None:
     _, other_routes = routed_report(3)
     with pytest.raises(ValueError, match="by_route"):
         check_policy_call_budget(report, other_routes, max_attempts_total=1, policy=POLICY)
+
+
+def test_every_ladder_route_is_checked_a_rung_that_never_ran_at_zero_calls() -> None:
+    """P2c-5: a ladder route's bound is its cap, which covers every reachable rung (P2c-1)."""
+    ladder = parse_policy(
+        {
+            "version": 2,
+            "routes": [
+                {"route_id": "cheap", "timeout_s": 30, "max_calls_per_attempt": 2},
+                {"route_id": "dear", "timeout_s": 30, "max_calls_per_attempt": 1},
+            ],
+            "ladder": ["cheap", "dear"],
+            "escalate_on": ["reply_unusable"],
+            "agreement_triggers": [],
+            "second_read_on_rung0": False,
+            "max_calls_per_attempt": 3,
+            "retries_per_call": 0,
+        },
+        ladders=True,
+    )
+    check = check_policy_call_budget(*routed_report(2), max_attempts_total=2, policy=ladder)
+    assert by_route(check) == {
+        "cheap": (4, 2, BudgetVerdict.WITHIN),
+        "dear": (2, 0, BudgetVerdict.WITHIN),
+    }
 
 
 def test_without_a_policy_the_check_is_todays() -> None:

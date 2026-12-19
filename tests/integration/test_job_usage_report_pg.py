@@ -35,6 +35,7 @@ from orqestra.aggregation.usage import (
     AttemptCapture,
     JobUsageReport,
     ProvenanceUsage,
+    RungUsage,
     UnitTotal,
     UsageAnomaly,
     UsageAnomalyCode,
@@ -43,10 +44,21 @@ from orqestra.aggregation.usage import (
     report_job_route_usage,
     report_job_usage,
 )
-from orqestra.domain.jobs import Attempt, AttemptOutcome, AttemptSucceeded, JobStatus, Task
+from orqestra.calls.escalation import Signal
+from orqestra.calls.route_policy import RoutingPolicy, parse_policy, policy_sha256
+from orqestra.cli import main
+from orqestra.domain.jobs import (
+    Attempt,
+    AttemptOutcome,
+    AttemptSucceeded,
+    JobStatus,
+    JobSubmission,
+    Task,
+    TaskSpec,
+)
 from orqestra.domain.states import AttemptState
 from orqestra.persistence import snapshots
-from orqestra.persistence.jobs import list_tasks
+from orqestra.persistence.jobs import list_tasks, submit_job
 from orqestra.persistence.lifecycle import (
     complete_attempt,
     list_attempts,
@@ -65,11 +77,13 @@ from orqestra.persistence.provider_usage import (
     record_call_result,
     record_usage_closure,
 )
+from orqestra.persistence.routing_policies import read_routing_policy
 from orqestra.persistence.snapshots import job_batch_snapshot
 from orqestra.worker.handlers import Handler, run_handler
 from tests.integration.test_attempt_lifecycle import (
     EXPIRING,
     GRACE,
+    KIND,
     PERMANENT,
     POLICY,
     RETRY,
@@ -99,6 +113,8 @@ from tests.integration.test_provider_usage_pg import (
     incomplete,
     rows,
 )
+from tests.unit.test_cli import LADDER_FLEET, LADDER_POLICY, POLICY_TASKS
+from tests.unit.test_cli import POLICY as POLICY_V1
 from tests.unit.test_invoice_verify import ambiguous_unit
 from tests.unit.test_usage_report import assert_conserved
 
@@ -1333,6 +1349,150 @@ def test_by_route_adds_up_to_the_job_totals_across_a_revocation_and_a_retry(db: 
     assert dict(report.reported_totals) == {"credits": UnitTotal(Decimal("2.00"), 3)}
     assert comparable(report) == comparable(report_of(db, task.job_id))
     assert_invariants(db)
+
+
+# --- a ladder job's calls by rung and climbs by trigger (P2c-5) ---------------------------
+
+LADDER = {
+    "version": 2,
+    "routes": [
+        {"route_id": "route-a", "timeout_s": 20, "max_calls_per_attempt": 4},
+        {"route_id": "route-b", "timeout_s": 40, "max_calls_per_attempt": 4},
+    ],
+    "ladder": ["route-a", "route-b"],
+    "escalate_on": ["reply_unusable"],
+    "agreement_triggers": ["rule_failed"],
+    "second_read_on_rung0": False,
+    "max_calls_per_attempt": 8,
+    "retries_per_call": 1,
+}
+
+
+def policy_job(db: Conn, policy: RoutingPolicy) -> Task:
+    spec = TaskSpec("t-0", {"invoice": "t-0"}, 3)
+    job = submit_job(db, JobSubmission(KIND, (spec,), routing_policy=policy)).job
+    (task,) = list_tasks(db, job.id)
+    return task
+
+
+def climbed(
+    db: Conn, attempt_id: uuid.UUID, seq: int, origin: int, trigger: Signal, outcome: str
+) -> None:
+    """A rung-1 call on route-b climbing from call ``origin``; ``outcome`` is its result."""
+    intent = an_intent(
+        attempt_id,
+        seq,
+        route_id="route-b",
+        rung=1,
+        escalated_from_seq=origin,
+        escalation_trigger=trigger,
+    )
+    record_call_intent(db, intent)
+    if outcome == "answered":
+        record_call_result(db, an_answer(attempt_id, seq))
+    elif outcome == "failed":
+        failure = CallResult(
+            attempt_id=attempt_id,
+            call_seq=seq,
+            outcome=CallOutcome.FAILED,
+            failure_code=CallFailure.RATE_LIMITED,
+        )
+        record_call_result(db, failure)
+
+
+def test_a_ladder_job_reports_its_calls_by_rung_and_each_climb_once(db: Conn) -> None:
+    """Rung 0 is recorded without a rung; a climb retried after a failure counts once.
+
+    Item 0: answered at rung 0 (seq 0), climbs on reply_unusable; its rung-1 call fails
+    (seq 1) and its retry answers (seq 2). Item 1: answered at rung 0 (seq 3), climbs on
+    rule_failed, and its rung-1 call (seq 4) is unresolved.
+    """
+    task = policy_job(db, parse_policy(LADDER, ladders=True))
+    attempt = start_attempt(db, task.id, "w", policy=POLICY)
+    answered(db, attempt.id, 0)
+    climbed(db, attempt.id, 1, 0, Signal.REPLY_UNUSABLE, "failed")
+    climbed(db, attempt.id, 2, 0, Signal.REPLY_UNUSABLE, "answered")
+    answered(db, attempt.id, 3, item_index=1)
+    climbed(db, attempt.id, 4, 3, Signal.RULE_FAILED, "unresolved")
+
+    read = report_job_route_usage(db, task.job_id)
+
+    assert read is not None
+    report, routes = read
+    assert routes.by_rung == {0: RungUsage(0, 2, 2, 0, 0), 1: RungUsage(1, 3, 1, 1, 1)}
+    assert list(routes.escalations or {}) == ["reply_unusable", "rule_failed"]
+    assert routes.escalations == {"reply_unusable": 1, "rule_failed": 1}
+    assert sum(r.calls for r in (routes.by_rung or {}).values()) == report.calls == 5
+
+
+def test_a_job_whose_policy_has_no_ladder_reads_no_rungs(db: Conn) -> None:
+    v1 = {key: LADDER[key] for key in ("routes", "max_calls_per_attempt", "retries_per_call")}
+    task = policy_job(db, parse_policy({"version": 1, **v1}))
+    attempt = start_attempt(db, task.id, "w", policy=POLICY)
+    answered(db, attempt.id, 0)
+    read = report_job_route_usage(db, task.job_id)
+    assert read is not None
+    assert (read[1].by_rung, read[1].escalations) == (None, None)
+
+
+@pytest.fixture
+def cli_env(monkeypatch: pytest.MonkeyPatch, schema_url: str, db: Conn) -> Conn:
+    """The CLI's database is the migrated test schema ``db`` is connected to."""
+    monkeypatch.setenv("ORQESTRA_DATABASE_URL", schema_url)
+    return db
+
+
+def run(capsys: pytest.CaptureFixture[str], *argv: str, code: int = 0) -> dict[str, Any]:
+    assert main(list(argv)) == code
+    out: dict[str, Any] = json.loads(capsys.readouterr().out)
+    return out
+
+
+def submit(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, policy: object, code: int = 0
+) -> dict[str, Any]:
+    """``job submit`` of the CLI tests' batch with ``policy`` and the ladder's fleet."""
+    files = []
+    for content in (policy, LADDER_FLEET, POLICY_TASKS):
+        path = tmp_path / f"{uuid.uuid4().hex}.json"
+        path.write_text(json.dumps(content), "utf-8")
+        files.append(str(path))
+    argv = ["job", "submit", "--kind", KIND, "--routing-policy", files[0], "--routes", files[1]]
+    return run(capsys, *argv, files[2], code=code)
+
+
+def test_the_cli_stores_a_version_2_policy_and_reports_its_rungs(
+    cli_env: Conn, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The CLI accepts a ladder, ``job routing`` prints it, and usage adds its rungs."""
+    out = submit(capsys, tmp_path, LADDER_POLICY)
+    job_id = uuid.UUID(out["job_id"])
+    policy = parse_policy(LADDER_POLICY, ladders=True)
+    assert read_routing_policy(cli_env, job_id) == policy
+    assert out["routing"]["worst_case_calls"] == {
+        "attempt": 12,
+        "routes": {"cheap": 8, "strong": 4},
+    }
+    shown = run(capsys, "job", "routing", str(job_id))
+    assert (shown["policy_sha256"], shown["policy"]) == (policy_sha256(policy), LADDER_POLICY)
+
+    usage = run(capsys, "job", "usage", str(job_id), "--by-route")
+    assert (usage["by_rung"], usage["escalations"]) == ([], {})
+    plain = run(capsys, "job", "usage", submit(capsys, tmp_path, POLICY_V1)["job_id"], "--by-route")
+    assert "by_rung" not in plain
+    assert "escalations" not in plain
+
+
+def test_the_cli_refuses_an_invalid_version_2_policy_storing_nothing(
+    cli_env: Conn, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bad = {**LADDER_POLICY, "ladder": ["cheap", "SECRET-ROUTE"]}
+    out = submit(capsys, tmp_path, bad, code=1)
+    assert out == {
+        "status": "error",
+        "error": "--routing-policy is refused: refused at ladder[1]: ladder_route_unknown",
+    }
+    assert cli_env.execute("SELECT count(*) FROM jobs").fetchone() == (0,)
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.
