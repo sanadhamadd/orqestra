@@ -95,7 +95,7 @@ summarises the measured throughput; every table, the latency and the measured li
 - A CLI: `orqestra version`, `health`, `migrate`, `worker run` (built-in diagnostic handlers and the staged
   `supplier_totals` workload), `job submit` (a task list or a staged job's plan, either with optional shared data), `job status` (per stage for a
   staged job, or with a routing policy), `job result`, `job routing`, `job summary`, `job usage` (per route with
-  `--by-route`), `fleet status` and `fleet metrics`.
+  `--by-route`, and per rung for a ladder), `fleet status` and `fleet metrics`.
 - Fleet health from one read-only snapshot: queue depth and age per kind, recovery lag, deadline pressure, failures
   and revocations, with findings that `orqestra fleet status --check` turns into an exit code and metrics text for a
   scraper, without a service ([docs/observability.md](docs/observability.md), DEC-091).
@@ -105,6 +105,9 @@ summarises the measured throughput; every table, the latency and the measured li
   checked against a stated fleet at submission and by each worker at claim, enforced per route and reported per
   route ([docs/usage.md](docs/usage.md#routing-policy-caps-and-reporting), DEC-085 to DEC-090). It changes no
   routing decision: the cheapest eligible route is still chosen.
+- An escalation ladder (version 2 policies): an item whose read fails Orqestra's own checks may be read again on a
+  stronger route, reserved in full in advance; a later read only confirms or sends the item to review, and there is
+  still no failover ([docs/usage.md](docs/usage.md#escalation-ladder-version-2-policies), DEC-095).
 - Shared job data: one immutable JSON object per job, up to 1 MiB, stored with the job and read once per worker
   into a byte-bounded cache; a kind opts in, and any other kind refuses such a task
   ([docs/usage.md](docs/usage.md#shared-data), DEC-093).
@@ -236,7 +239,7 @@ creates, drops or resets a database.
 createdb orqestra
 export ORQESTRA_DATABASE_URL=postgresql:///orqestra
 uv run orqestra migrate
-# {"status": "ok", "applied": ["0001_initial_schema", "0002_attempt_leases", "0003_cancellation_grace", "0004_task_availability", "0005_provider_usage", "0006_claim_index", "0007_task_stages", "0008_routing_policies", "0009_job_shared_data"]}
+# {"status": "ok", "applied": ["0001_initial_schema", "0002_attempt_leases", "0003_cancellation_grace", "0004_task_availability", "0005_provider_usage", "0006_claim_index", "0007_task_stages", "0008_routing_policies", "0009_job_shared_data", "0010_call_rungs"]}
 uv run orqestra migrate             # again: {"status": "ok", "applied": []}
 ```
 
