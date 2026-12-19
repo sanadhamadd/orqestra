@@ -621,7 +621,15 @@ def extraction_handler(
     and one call for every later document, else the document goes to review
     (``provider_call_cap_reached``) and no other route is called. A read's tries at any
     rung are at most ``min(retry.tries, 1 + retries_per_call)``, so no retry passes the
-    reservation. Rung 0's calls are recorded rung-less, as today; a call above rung 0
+    reservation. Every check that keeps a later document its call keeps it one call, on
+    rung 0's route and on the attempt, also when ``second_read_on_rung0`` makes rung 0 two
+    reads: a later document short of its second read goes to review
+    (``provider_call_cap_reached``) or ends on its first try's error, never past a cap.
+    An engine review (``reads_disagree``, ``reads_disagree_after_escalation``,
+    ``provider_call_cap_reached`` at a climb, ``no_eligible_route``) keeps the latest
+    read's ``fields``, as a ``field_missing`` review does today, so the harness can still
+    score what was read; its status says it was not accepted. Rung 0's calls are recorded
+    rung-less, as today; a call above rung 0
     carries its rung, the call_seq of the last call of the rung that raised the trigger,
     and the trigger. An item's result gains ``"rung"`` only when the deciding rung is
     above 0. Without a ladder (no policy, or a version 1 one) none of this applies, and

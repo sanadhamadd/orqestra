@@ -1122,6 +1122,25 @@ def test_a_climb_never_takes_the_slot_a_later_document_needs() -> None:
     assert [i.route_id for i in recorder.intents] == [ROUTE, OTHER, ROUTE]
 
 
+def test_a_rung_0_retry_never_takes_a_later_document_s_slot_on_its_route() -> None:
+    # The attempt has room; rung 0's route has exactly 1 + 1 later call: no retry.
+    policy = ladder_policy(caps={ROUTE: 2, OTHER: 10}, attempt=10, retries=1)
+    outcome, recorder = run_ladder(
+        policy, Replies(THROTTLED, "perfect"), count=2, cap=10, retry=DocumentRetry()
+    )
+    assert isinstance(outcome, ProviderTransientError)
+    assert [i.route_id for i in recorder.intents] == [ROUTE]
+    # One more call on the route: the retry fits, and the later document still gets its call.
+    policy = ladder_policy(caps={ROUTE: 3, OTHER: 10}, attempt=10, retries=1)
+    result, recorder = run_ladder(
+        policy, Replies(THROTTLED, "perfect", "perfect"), count=2, cap=10, retry=DocumentRetry()
+    )
+    assert [item["status"] for item in result["results"]] == [
+        d.expected_status.value for d in DOCUMENTS[:2]
+    ]
+    assert [i.route_id for i in recorder.intents] == [ROUTE, ROUTE, ROUTE]
+
+
 def test_a_ladder_route_without_an_extractor_is_never_entered() -> None:
     result, recorder = run_ladder(ladder_policy(), Replies(CUT))  # no rung-1 extractor
     (item,) = result["results"]
