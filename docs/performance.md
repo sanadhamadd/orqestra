@@ -395,6 +395,14 @@ Files: `staged/20261216T150620Z-5742f76-staged-figures.json`
 
 ### Drills
 
+Commit `50a0107fd41d` · machine: Apple M3, 8 cores, 8.0 GiB memory · server: PostgreSQL 16.15 (Debian 16.15-1.pgdg13+2) (fsync on, max_connections 100, shared_buffers 128MB, synchronous_commit on, work_mem 4MB) · Docker VM: not measured
+
+| Drill | Cell | Status | Gate | Worker exit codes | File |
+| --- | --- | --- | --- | --- | --- |
+| d6 | invoice 300 b50 w2 | complete | all passed | -9, 0, 0 | `drills/20261219T223128Z-50a0107-invoice-300-b50-w2-r1.json` |
+
+### Drills
+
 Commit `5742f7689e56` · machine: Apple M3, 8 cores, 8.0 GiB memory · server: PostgreSQL 16.15 (Debian 16.15-1.pgdg13+2) (fsync on, max_connections 100, shared_buffers 128MB, synchronous_commit on, work_mem 4MB) · Docker VM: not measured
 
 | Drill | Cell | Status | Gate | Worker exit codes | File |
@@ -635,6 +643,34 @@ did not wait.
   and `drills/20261216T150751Z-5742f76-supplier_totals-2000-b50-w4-r1.json` (killed).
 - The integration lane runs the same drill at 240 items on two workers
   (`tests/integration/test_bench_drill_live_pg.py`).
+
+### Drill d6: a kill during a climb
+
+**D6, a worker killed between a rung-1 intent and its result (P2c-6, DEC-095).** An invoice job
+with a version 2 policy (ladder `[route-a, route-b]`, `escalate_on: [reply_unusable]`) in which
+the provider double cuts off a marked share of rung-0 replies, so those items climb. Exactly one
+rung-1 call per job is held until the drill has killed its worker (SIGKILL) and reaped it.
+- Checked, beyond d1's: the victim attempt has exactly one unresolved intent, at rung 1,
+  escalated from its item's rung-0 call on `reply_unusable` (`victim_one_unresolved_rung1`); it
+  held the hold; recovery closes it as `incomplete`, read as `lower_bound`
+  (`victim_lower_bound`); the task's next attempt records the item's rung-0 call and then its
+  rung-1 call, both answered, and the task succeeds (`retry_rereads`); no task is lost and no
+  call is duplicated; every route stays within its stored cap (`routes_within_bound`); and the
+  usage report counts each climb once, the victim's retry included (`report_counts_climbs`).
+- Measured, on `50a0107` with 300 invoices at batch 50 on two workers: one worker was killed
+  (exit -9) while its attempt held one unresolved rung-1 call, with 2 ledger rows at the kill.
+  Its attempt was revoked as `lease_expired` 0.011 s after its lease ended, and closed by
+  recovery as `lower_bound`. The next attempt started 10.45 s after the kill, against a 10 s
+  lease, and 0.48 s after the lease ended.
+- Measured: no task was lost and no call was duplicated; the attempt that did not succeed had
+  made 2 calls, repeated after recovery. The report counted 3 `reply_unusable` climbs, one for
+  each of the 2 marked items and one more for the victim's retry, which climbs again. All 22
+  gate checks passed.
+- File: `drills/20261219T223128Z-50a0107-invoice-300-b50-w2-r1.json`
+  ([record](../benchmarks/results/drills/20261219T223128Z-50a0107-invoice-300-b50-w2-r1.json)).
+  Command: `uv run python -m benchmarks.drills d6 --invoices 300 --batch 50 --workers 2
+  --stop-after 300`. The integration lane runs the same drill
+  (`test_d6_kills_between_the_rung1_intent_and_its_result_and_loses_nothing`).
 
 ### The claim index: with and without
 

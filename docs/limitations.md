@@ -73,6 +73,29 @@
 - The call budget check (`--max-provider-calls-per-attempt`, DEC-065) assumes that every
   worker of the job used that cap; for a job without a routing policy the cap is not
   stored, so nothing confirms it.
+- **The escalation ladder** ([usage](usage.md#escalation-ladder-version-2-policies), DEC-095). Its limits:
+  - **Only two handlers climb.** The invoice verification handler and the benchmark extraction handler read the
+    ladder. A custom handler that makes provider calls must read `context.routing_policy.ladder` or refuse a
+    version 2 policy; otherwise it reads at rung 0 only and the ladder is silently ignored.
+  - **The benchmark worker cannot run a ladder.** `benchmarks/worker.py` refuses every policy job at claim in its
+    extract workload and passes no `extractors`, so a ladder runs only in a handler a test or drill builds.
+  - **The by-rung report covers verification jobs only.** `orqestra job usage --by-route`
+    (`report_job_route_usage`) reads `invoice_verification` jobs, so an extraction job's rungs and climbs are not
+    reported there.
+  - **A stored policy that no longer reads back fails the report, with the wrong reason.** If a job's stored policy
+    does not parse, or does not match its stored hash, `orqestra job usage --by-route` exits 1 rather than report
+    the job as if it had no ladder, but its refusal says `job JOB_ID has no tasks`. `orqestra job routing JOB_ID`
+    names the real cause, and `orqestra job usage` without `--by-route` still reports the job.
+  - **No failover, and a short cap is review.** Transient failures never move an item to another route (DEC-055),
+    and a rung whose worst case its route or the attempt cannot pay sends the item to review
+    (`provider_call_cap_reached`).
+  - **Output limits are not judged.** A cut-off reply climbs like any unusable one, even when the next route has
+    the same output limit.
+  - **The replay measures only what the recordings hold.** The rung-1 recording holds 18 of the replay's 100
+    documents. The measured policies climb only within those 18: `python -m benchmarks.routing_eval` prints 0 not
+    measurable, with 8 climbs when `field_missing` and `rule_failed` are opted in. A climb by any of the other 82
+    is counted not measurable and never costed as zero; measuring those needs the paid recordings (owner question
+    A5, not funded).
 - **Routing policy, caps and reporting** ([usage](usage.md#routing-policy-caps-and-reporting),
   DEC-085 to DEC-090) changes no routing decision: the cheapest eligible route is still
   chosen, and a route whose cap is used up sends the invoice to review, never to another

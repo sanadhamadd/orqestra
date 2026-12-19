@@ -1,0 +1,525 @@
+{
+  "cell": {
+    "batch": 50,
+    "profile": "invoice",
+    "repetition": 1,
+    "seed": 20261107,
+    "size": 300,
+    "workers": 2
+  },
+  "claim_gap": {
+    "max": 0.010041952133178711,
+    "n": 4,
+    "p50": 0.006348848342895508,
+    "p95": 0.010041952133178711,
+    "p99": 0.010041952133178711
+  },
+  "contention": null,
+  "database_stats": null,
+  "drill": {
+    "exits_while_running": [
+      {
+        "exit_code": -9,
+        "pid": 40057
+      }
+    ],
+    "injected": true,
+    "injections": [
+      {
+        "attempt_id": "cb6b6bf0-fc13-4762-9a63-dc1b93ed7c39",
+        "killed_at": "2026-12-19T22:31:17.955798+00:00",
+        "ledger_rows_at_kill": 2,
+        "pid": 40057
+      }
+    ],
+    "measured": {
+      "calls_formula": "duplicate: calls beyond the oracle's per invoice in succeeded attempts; repeated: calls of attempts that did not succeed, in tasks that succeeded",
+      "duplicate_calls": 0,
+      "lost_tasks": 0,
+      "recovery_delay_formula": "next attempt's started_at - revoked attempt's lease_expires_at",
+      "recovery_delay_s": {
+        "max": 0.482243,
+        "n": 1,
+        "p50": 0.482243,
+        "p95": 0.482243,
+        "p99": 0.482243
+      },
+      "recovery_from_kill_formula": "next attempt's started_at - the kill (clock_timestamp() read just before it)",
+      "recovery_from_kill_s": {
+        "max": 10.452552,
+        "n": 1,
+        "p50": 10.452552,
+        "p95": 10.452552,
+        "p99": 10.452552
+      },
+      "repeated_calls_after_recovery": 2,
+      "revocation_after_lease_s": {
+        "max": 0.011349,
+        "n": 1,
+        "p50": 0.011349,
+        "p95": 0.011349,
+        "p99": 0.011349
+      },
+      "victims": [
+        {
+          "attempt_id": "cb6b6bf0-fc13-4762-9a63-dc1b93ed7c39",
+          "killed_at": "2026-12-19T22:31:17.955798+00:00",
+          "lease_expires_at": "2026-12-19T22:31:27.926107+00:00",
+          "next_started_at": "2026-12-19T22:31:28.408350+00:00",
+          "revoked_at": "2026-12-19T22:31:27.937456+00:00",
+          "unresolved_calls": 1
+        }
+      ]
+    },
+    "name": "d6",
+    "restarts": 1
+  },
+  "environment": {
+    "compose_project": "not_measured",
+    "cores": 8,
+    "cpu_model": "Apple M3",
+    "docker": "not_measured",
+    "git_dirty": false,
+    "git_sha": "50a0107fd41d988fb9d42cb0a7b90211472664a7",
+    "memory_bytes": 8589934592,
+    "note": "",
+    "platform": "macOS-26.4-arm64-arm-64bit",
+    "postgres": {
+      "fsync": "on",
+      "max_connections": "100",
+      "shared_buffers": "128MB",
+      "synchronous_commit": "on",
+      "version": "PostgreSQL 16.15 (Debian 16.15-1.pgdg13+2) on aarch64-unknown-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit",
+      "work_mem": "4MB"
+    },
+    "python": "3.12.12",
+    "uv_lock_sha256": "843119c60748bc464789268bf124cc18fbe3839bda8e1708320ddb552c139742"
+  },
+  "failures": {
+    "attempts_by_state": {
+      "revoked/lease_expired": 1,
+      "succeeded": 6
+    },
+    "extra_attempts_per_task": 0.16666666666666666,
+    "failed_tasks": 0,
+    "worker_exit_codes": [
+      -9,
+      0,
+      0
+    ]
+  },
+  "format": 1,
+  "gate": [
+    {
+      "detail": {
+        "job_status": "succeeded",
+        "unfinished_tasks": 0
+      },
+      "name": "terminal",
+      "passed": true
+    },
+    {
+      "detail": {
+        "violations": 0
+      },
+      "name": "one_succeeded_attempt",
+      "passed": true
+    },
+    {
+      "detail": {
+        "violations": 0
+      },
+      "name": "no_double_running",
+      "passed": true
+    },
+    {
+      "detail": {
+        "running": 0
+      },
+      "name": "nothing_running",
+      "passed": true
+    },
+    {
+      "detail": {
+        "failed": []
+      },
+      "name": "failed_tasks",
+      "passed": true
+    },
+    {
+      "detail": {
+        "exit_codes": [
+          -9,
+          0,
+          0
+        ]
+      },
+      "name": "worker_exits",
+      "passed": true
+    },
+    {
+      "detail": {
+        "anomalies": {},
+        "complete": true,
+        "oracle": {
+          "malformed": 2,
+          "needs_review": 0,
+          "provider_assisted_items": 15,
+          "rejected": 9,
+          "verified": 289
+        },
+        "outcome": {
+          "malformed": 2,
+          "needs_review": 0,
+          "provider_assisted_items": 15,
+          "rejected": 9,
+          "verified": 289
+        }
+      },
+      "name": "summary",
+      "passed": true
+    },
+    {
+      "detail": {
+        "budget_bound": 288,
+        "budget_verdict": "unknown",
+        "calls": 19,
+        "finality": "lower_bound",
+        "oracle_calls": 17,
+        "oracle_tokens": 157,
+        "succeeded_calls": 17,
+        "succeeded_tokens": "157",
+        "tokens": "170"
+      },
+      "name": "usage",
+      "passed": true
+    },
+    {
+      "detail": {
+        "freezes_not_quiet": 0,
+        "injections": 1
+      },
+      "name": "injected",
+      "passed": true
+    },
+    {
+      "detail": {
+        "victims": [
+          [
+            "revoked",
+            "lease_expired"
+          ]
+        ]
+      },
+      "name": "victims_revoked_lease_expired",
+      "passed": true
+    },
+    {
+      "detail": {
+        "closures": [
+          [
+            "recovery",
+            "t3"
+          ]
+        ]
+      },
+      "name": "victims_closed_by_recovery_t3",
+      "passed": true
+    },
+    {
+      "detail": {
+        "expected": [
+          "lower_bound"
+        ],
+        "read": [
+          "lower_bound"
+        ]
+      },
+      "name": "victims_capture",
+      "passed": true
+    },
+    {
+      "detail": {
+        "rows": [
+          [
+            2,
+            2
+          ]
+        ]
+      },
+      "name": "victims_ledger_kept",
+      "passed": true
+    },
+    {
+      "detail": {
+        "lost_tasks": 0
+      },
+      "name": "no_lost_tasks",
+      "passed": true
+    },
+    {
+      "detail": {
+        "duplicate_calls": 0
+      },
+      "name": "no_duplicate_calls",
+      "passed": true
+    },
+    {
+      "detail": {
+        "unresolved": [
+          [
+            1,
+            "reply_unusable",
+            0,
+            67
+          ]
+        ]
+      },
+      "name": "victim_one_unresolved_rung1",
+      "passed": true
+    },
+    {
+      "detail": {
+        "hold_in_call": [
+          true
+        ]
+      },
+      "name": "victim_held_the_hold",
+      "passed": true
+    },
+    {
+      "detail": {
+        "capture": "lower_bound"
+      },
+      "name": "victim_lower_bound",
+      "passed": true
+    },
+    {
+      "detail": {
+        "calls": [
+          [
+            null,
+            "answered"
+          ],
+          [
+            1,
+            "answered"
+          ]
+        ],
+        "state": "succeeded"
+      },
+      "name": "retry_rereads",
+      "passed": true
+    },
+    {
+      "detail": {
+        "exceeded": []
+      },
+      "name": "routes_within_bound",
+      "passed": true
+    },
+    {
+      "detail": {
+        "escalations": {
+          "reply_unusable": 3
+        },
+        "rung1_unresolved": 1
+      },
+      "name": "report_counts_climbs",
+      "passed": true
+    }
+  ],
+  "idle_claim_rate": null,
+  "ladder": "drill",
+  "latency": {
+    "end_to_end_s": {
+      "max": 10.996296167373657,
+      "n": 6,
+      "p50": 0.4988570213317871,
+      "p95": 10.996296167373657,
+      "p99": 10.996296167373657
+    },
+    "queue_wait_s": {
+      "max": 0.5231320858001709,
+      "n": 6,
+      "p50": 0.46903204917907715,
+      "p95": 0.5231320858001709,
+      "p99": 0.5231320858001709
+    },
+    "service_s": {
+      "max": 0.07556009292602539,
+      "n": 6,
+      "p50": 0.011932134628295898,
+      "p95": 0.07556009292602539,
+      "p99": 0.07556009292602539
+    }
+  },
+  "provider": {
+    "call_timeout": "PT0.1S",
+    "cap": 16,
+    "route": "route-a"
+  },
+  "recorded_at": "20261219T223128Z",
+  "resources": {
+    "harness": {
+      "process_maxrss_bytes": 82477056,
+      "scope": "cell",
+      "sys_s": 0.12255499999999998,
+      "user_s": 0.064666
+    },
+    "sysload": {
+      "cpu_count": 8,
+      "errors": 0,
+      "interval_s": 1.0,
+      "methods": {
+        "db_connections": "pg_stat_activity rows of the run's database, the sampler's own connection excluded",
+        "db_connections_active": "the same rows whose state is 'active'",
+        "load_1m": "the one-minute load average (os.getloadavg)",
+        "machine_memory_used_bytes": "Linux: MemTotal - MemAvailable (/proc/meminfo); macOS: (pages active + wired down + occupied by compressor) x page size (vm_stat)",
+        "worker_cpu_cores": "sum over the worker processes of the growth of their cumulative CPU time (ps time) since the previous sample, divided by the wall time between the samples",
+        "worker_rss_bytes": "sum of the worker processes' resident set size (ps rss, KiB x 1024)"
+      },
+      "metrics": {
+        "db_connections": {
+          "mean": 3.272727272727273,
+          "n": 11,
+          "peak": 4.0
+        },
+        "db_connections_active": {
+          "mean": 0.0,
+          "n": 11,
+          "peak": 0.0
+        },
+        "load_1m": {
+          "mean": 2.1344549005681817,
+          "n": 11,
+          "peak": 2.25048828125
+        },
+        "machine_memory_used_bytes": {
+          "mean": 6302165178.181818,
+          "n": 11,
+          "peak": 6448545792.0
+        },
+        "worker_cpu_cores": {
+          "mean": 0.0762366566987156,
+          "n": 10,
+          "peak": 0.4257169680114258
+        },
+        "worker_rss_bytes": {
+          "mean": 92180852.36363636,
+          "n": 11,
+          "peak": 134938624.0
+        }
+      },
+      "samples": 11
+    },
+    "workers": [
+      {
+        "exit_code": -9,
+        "killed": false,
+        "maxrss_bytes": 64290816,
+        "pid": 40057,
+        "sys_s": 0.031247999999999998,
+        "user_s": 0.37612399999999996
+      },
+      {
+        "exit_code": 0,
+        "killed": false,
+        "maxrss_bytes": 70156288,
+        "pid": 40058,
+        "sys_s": 0.146984,
+        "user_s": 0.6213029999999999
+      },
+      {
+        "exit_code": 0,
+        "killed": false,
+        "maxrss_bytes": 64782336,
+        "pid": 40075,
+        "sys_s": 0.09357,
+        "user_s": 0.524359
+      }
+    ]
+  },
+  "run_id": "425ac4048785",
+  "status": "complete",
+  "throughput": null,
+  "timing": {
+    "items": 300,
+    "makespan_s": 10.996296167373657,
+    "processing_s": 10.5578031539917,
+    "stop_after_s": 300.0,
+    "submission": {
+      "file_bytes": 0,
+      "seconds": 0.015498624998144805,
+      "tasks": 6
+    },
+    "tasks": 6
+  },
+  "usage": {
+    "by_attempt_state": {
+      "cancelled": {
+        "answered": 0,
+        "attempts": 0,
+        "calls": 0,
+        "failed": 0,
+        "unresolved": 0
+      },
+      "failed": {
+        "answered": 0,
+        "attempts": 0,
+        "calls": 0,
+        "failed": 0,
+        "unresolved": 0
+      },
+      "revoked": {
+        "answered": 1,
+        "attempts": 1,
+        "calls": 2,
+        "failed": 0,
+        "unresolved": 1
+      },
+      "running": {
+        "answered": 0,
+        "attempts": 0,
+        "calls": 0,
+        "failed": 0,
+        "unresolved": 0
+      },
+      "succeeded": {
+        "answered": 17,
+        "attempts": 6,
+        "calls": 17,
+        "failed": 0,
+        "unresolved": 0
+      }
+    },
+    "call_budget": {
+      "bound": 288,
+      "cap": 16,
+      "cap_source": "job",
+      "verdict": "unknown"
+    },
+    "calls": 19,
+    "finality": "lower_bound",
+    "reported_totals": {
+      "tokens": {
+        "amount": "170",
+        "calls": 18
+      }
+    }
+  },
+  "worker_settings": {
+    "ORQESTRA_WORKER_DB_OPERATION_TIMEOUT": "PT1S",
+    "ORQESTRA_WORKER_EXECUTION_TIMEOUT": "PT1058S",
+    "ORQESTRA_WORKER_FENCE_MARGIN": "PT2S",
+    "ORQESTRA_WORKER_HEARTBEAT_INTERVAL": "PT2S",
+    "ORQESTRA_WORKER_LEASE": "PT10S",
+    "ORQESTRA_WORKER_LOCK_TIMEOUT": "PT0.5S",
+    "ORQESTRA_WORKER_POLL_INTERVAL": "PT0.05S",
+    "ORQESTRA_WORKER_RECOVERY_BATCH_LIMIT": "10",
+    "ORQESTRA_WORKER_RECOVERY_INTERVAL": "PT2S",
+    "ORQESTRA_WORKER_RETRY_BASE_DELAY": "PT0.5S",
+    "ORQESTRA_WORKER_RETRY_MAX_DELAY": "PT5S",
+    "ORQESTRA_WORKER_SHUTDOWN_TIMEOUT": "PT5S"
+  }
+}

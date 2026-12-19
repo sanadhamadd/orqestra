@@ -74,7 +74,12 @@ flowchart LR
 - **Usage** ([`worker/usage.py`](../src/orqestra/worker/usage.py)): in a worker with a
   `UsageSink`, an intent row commits before
   each provider call and a result row after it; the attempt's capture is closed in the
-  transaction that ends it (DEC-057 to DEC-059).
+  transaction that ends it (DEC-057 to DEC-059). With a version 2 routing policy, an item may
+  climb an escalation ladder of routes (DEC-095, [`calls/escalation.py`](../src/orqestra/calls/escalation.py)):
+  each call records its `rung`, the call it escalated from and the trigger (migration 0010). Rung
+  0 is recorded rung-less, NULL in all three columns, exactly as a call made without a ladder;
+  `rung = 0` is allowed by 0010's CHECKs but never written, which supersedes 0010's header
+  comment. Only the invoice verification and benchmark extraction handlers climb.
 - **Reports** ([`persistence/snapshots.py`](../src/orqestra/persistence/snapshots.py)): every
   read of one report sees the database as of the job-row read and takes no row lock
   (DEC-056, DEC-061).
