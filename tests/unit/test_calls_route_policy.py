@@ -1286,6 +1286,22 @@ def test_the_attempt_must_cover_one_item_climbing_every_reachable_rung() -> None
     )
 
 
+def test_rungs_nothing_can_reach_are_not_counted_toward_the_attempt() -> None:
+    """D's P2c-1 survivor: with nothing to trigger a climb only rung 0 is reachable, so the
+    attempt needs the largest single route's count, not the sum over the ladder's routes."""
+    flat = ladders(ladder_example(escalate_on=[], max_calls_per_attempt=60))  # 4 calls a read
+    climbing = ladders(ladder_example(max_calls_per_attempt=60))
+    assert flat.ladder is not None
+    assert list(flat.ladder.reachable_rungs()) == [0]
+    # 10 items: 40 calls on one route; climbing both rungs would need 80.
+    assert cap_shortfalls(flat, largest_batch=10, calls_per_item=1) == (
+        CapShortfall("hard_reader", 10, 40),
+    )
+    assert cap_shortfalls(climbing, largest_batch=10, calls_per_item=1)[0] == CapShortfall(
+        None, 60, 80
+    )
+
+
 def test_property_no_ladder_walk_within_the_sizing_passes_a_cap() -> None:
     """Caps sized by ``cap_shortfalls`` hold every item climbing every reachable rung."""
     rng = random.Random(20261218)
