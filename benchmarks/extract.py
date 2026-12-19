@@ -34,6 +34,7 @@ A reading is scored against the oracle field by field (``score``); a ``null`` re
 for a field the document leaves out is correct.
 """
 
+import functools
 import hashlib
 import json
 import math
@@ -50,6 +51,8 @@ from typing import Any, Protocol, cast
 from benchmarks.documents import Fields, generate_documents
 from benchmarks.metrics import percentiles
 from benchmarks.ratelimit import LIMITER_MAX_WAIT
+from orqestra.calls import escalation
+from orqestra.calls.escalation import Accept, Read, Review, Signal
 from orqestra.calls.provider import (
     PermanentCode,
     ProviderPermanentError,
@@ -77,6 +80,7 @@ from orqestra.providers.openrouter import (
 )
 from orqestra.worker.handlers import Handler, HandlerCancelled, TaskContext
 from orqestra.workloads.invoice.checks import Verdict, run_checks
+from orqestra.workloads.invoice.handler import policy_caps
 from orqestra.workloads.invoice.model import Invoice, normalize_invoice
 from orqestra.workloads.invoice.verify import (
     Status,
@@ -130,6 +134,11 @@ class Reason(StrEnum):
     REPLY_SCHEMA_INVALID = "reply_schema_invalid"
     FIELD_MISSING = "field_missing"
     PROVIDER_CALL_CAP_REACHED = "provider_call_cap_reached"
+    # The ladder's engine reasons (escalation.ReviewReason and a route the handler does
+    # not serve), only with a ladder (P2c-3b).
+    READS_DISAGREE = "reads_disagree"
+    READS_DISAGREE_AFTER_ESCALATION = "reads_disagree_after_escalation"
+    NO_ELIGIBLE_ROUTE = "no_eligible_route"
 
 
 @dataclass(frozen=True, slots=True)
@@ -562,6 +571,7 @@ def extraction_handler(
     attempt_time: AttemptTime | None = None,
     clock: Callable[[], float] = time.monotonic,
     route_caps: Mapping[str, int] | None = None,
+    extractors: Mapping[str, Extractor] | None = None,
 ) -> Handler:
     """The handler for ``JOB_KIND``: one call per document, every call recorded.
 
@@ -591,13 +601,40 @@ def extraction_handler(
     slot within the wait is a 429 for that document, with no intent and no call.
     Every wait ends at once on cancellation (``HandlerCancelled``).
 
-    ``route_caps``, if given, may name only ``route_id``, with a cap from 0 to
-    ``max_provider_calls_per_attempt``. Every call, retries included, then draws
-    from that cap as well as the attempt's: the smaller of the two is the cap above.
+    ``route_caps``, if given, may name only ``route_id`` (and, with ``extractors``,
+    their routes), with a cap from 0 to ``max_provider_calls_per_attempt``. Every call,
+    retries included, then draws from that cap as well as the attempt's: the smaller of
+    the two is the cap above.
+
+    **With a ladder** (P2c-3b): a version 2 routing policy in ``context.routing_policy``
+    makes each document climb its ``LadderPolicy`` as ``verify_invoice`` does (P2c-3a),
+    driven by ``escalation.next_step``. ``extractors`` serves the ladder's routes other
+    than ``route_id``; a ladder route with no extractor is never entered, and the
+    document goes to review (``no_eligible_route``). Rung ``k`` reads the document
+    ``reads_at(k)`` times on the ladder's route ``k``. A reply is described only by
+    Orqestra's own checks: unusable is ``reply_unusable``, a ``null`` field
+    ``field_missing``, a failed rule ``rule_failed``; no lenient parse exists here, so
+    ``doubtful_value`` is never raised. Running out of tries raises as above and never
+    climbs (DEC-055). The policy's caps then apply as ``policy_caps`` gives them. Rung 0 is
+    entered as without a ladder, needing only its reads; rung ``k > 0`` only when its
+    route can pay ``calls_for(k)``, every read with all its retries, and the attempt that
+    and one call for every later document, else the document goes to review
+    (``provider_call_cap_reached``) and no other route is called. A read's tries at any
+    rung are at most ``min(retry.tries, 1 + retries_per_call)``, so no retry passes the
+    reservation. Rung 0's calls are recorded rung-less, as today; a call above rung 0
+    carries its rung, the call_seq of the last call of the rung that raised the trigger,
+    and the trigger. An item's result gains ``"rung"`` only when the deciding rung is
+    above 0. Without a ladder (no policy, or a version 1 one) none of this applies, and
+    the handler, its caps and its recorded calls are exactly as before.
+
+    The benchmark worker (``benchmarks/worker.py``) refuses every policy job at claim and
+    passes no ``extractors``, so today only a handler built by a test or a drill climbs;
+    wiring the ladder into the CLI is a follow-up.
     """
     attempt_cap = check_call_cap("max_provider_calls_per_attempt", max_provider_calls_per_attempt)
     caps = check_route_caps("route_caps", route_caps, attempt_cap)
-    if caps is not None and not set(caps) <= {route_id}:
+    served = _served(extractor, route_id, extractors)
+    if caps is not None and not set(caps) <= set(served):
         msg = "route_caps names a route that is not the handler's route"
         raise ValueError(msg)
     # One route: its calls are the attempt's calls, so the smaller cap is the only one.
@@ -629,20 +666,27 @@ def extraction_handler(
             if seconds > 0 and context.cancellation.wait(seconds):
                 raise HandlerCancelled
 
-        made = 0
-        results: list[JsonValue] = []
-        for position, document in enumerate(documents):
-            if context.cancellation.is_set():
-                raise HandlerCancelled
-            index = offset + position
-            later = len(documents) - position - 1
-            if made >= cap:
-                judgement = Judgement(Status.NEEDS_REVIEW, Reason.PROVIDER_CALL_CAP_REACHED)
-                results.append(_item_result(index, judgement, None))
-                continue
-            request = ExtractionRequest(route_id=route_id, document=document, timeout=timeout)
+        made = 0  # every call of the attempt, the call_seq of the next one
+        per_route: dict[str, int] = {}
+
+        def call_document(
+            document: str,
+            index: int,
+            later: int,
+            route: str,
+            provider: Extractor,
+            max_tries: int,
+            fits: Callable[[], bool],
+            step: tuple[int, int, Signal] | None = None,
+        ) -> tuple[ExtractionReport, int]:
+            """Try ``document`` until answered: the report and its call_seq; else raise.
+
+            ``fits()`` says whether one more try leaves every later document its call;
+            ``step`` is (rung, origin, trigger) for a call above rung 0.
+            """
+            nonlocal made
+            request = ExtractionRequest(route_id=route, document=document, timeout=timeout)
             tries = 0
-            answer: ExtractionReport
             while True:
                 tries += 1
                 # This slot may use its own allowance; every later document keeps its own.
@@ -656,22 +700,22 @@ def extraction_handler(
                     reply = ProviderTransientError(TransientCode.RATE_LIMITED)
                 else:
                     wait(delay)
-                    checked.record_intent(_intent(context.attempt_id, made, index, route_id))
+                    checked.record_intent(_intent(context.attempt_id, made, index, route, step))
                     seq = made
                     made += 1
-                    reply = _extract(extractor, request)  # a BaseException passes through
+                    per_route[route] = per_route.get(route, 0) + 1
+                    reply = _extract(provider, request)  # a BaseException passes through
                     if isinstance(reply, ExtractionReport):
                         checked.record_result(_answered(context.attempt_id, seq, reply))
-                        answer = reply
-                        break
+                        return reply, seq
                     if isinstance(reply, ProviderTransientError | ProviderPermanentError):
                         checked.record_result(_failed(context.attempt_id, seq, reply.code))
                 if (
                     retry is None
                     or not isinstance(reply, ProviderTransientError)
                     or reply.code not in RETRIED_CODES
-                    or tries >= retry.tries
-                    or made + 1 + later > cap
+                    or tries >= max_tries
+                    or not fits()
                 ):
                     raise reply
                 backoff = retry.wait(context.attempt_id, index, tries)
@@ -680,9 +724,133 @@ def extraction_handler(
                 wait(backoff)
                 if context.cancellation.is_set():
                     raise HandlerCancelled
-            read = parse_reply(answer.content)
-            fields = read.as_json() if isinstance(read, Reading) else None
-            results.append(_item_result(index, judge(read), fields))
+
+        policy = context.routing_policy
+        ladder = None if policy is None else policy.ladder
+        results: list[JsonValue] = []
+        if ladder is None:
+            tries_allowed = DOCUMENT_TRIES if retry is None else retry.tries
+            for position, document in enumerate(documents):
+                if context.cancellation.is_set():
+                    raise HandlerCancelled
+                index = offset + position
+                later = len(documents) - position - 1
+                if made >= cap:
+                    judgement = Judgement(Status.NEEDS_REVIEW, Reason.PROVIDER_CALL_CAP_REACHED)
+                    results.append(_item_result(index, judgement, None))
+                    continue
+                answer, _ = call_document(
+                    document,
+                    index,
+                    later,
+                    route_id,
+                    extractor,
+                    tries_allowed,
+                    lambda later=later: made + 1 + later <= cap,  # type: ignore[misc]
+                )
+                read = parse_reply(answer.content)
+                fields = read.as_json() if isinstance(read, Reading) else None
+                results.append(_item_result(index, judge(read), fields))
+            return {"offset": offset, "results": results}
+
+        assert policy is not None
+        total_cap, route_limits = policy_caps(attempt_cap, caps, tuple(served), policy)
+        tries_cap = min(
+            DOCUMENT_TRIES if retry is None else retry.tries, 1 + ladder.retries_per_call
+        )
+        bottom = ladder.ladder[0]
+
+        def left(route: str) -> int:
+            """The calls ``route`` has left: its own cap's, and the attempt's."""
+            own = route_limits.get(route, 0) - per_route.get(route, 0)
+            return min(own, total_cap - made)
+
+        for position, document in enumerate(documents):
+            if context.cancellation.is_set():
+                raise HandlerCancelled
+            index = offset + position
+            later = len(documents) - position - 1
+
+            def fits(route: str, later: int = later) -> bool:
+                """One more call on ``route`` leaves every later document its call."""
+                spare = later if route == bottom else 0
+                own = route_limits.get(route, 0) - per_route.get(route, 0)
+                return own >= 1 + spare and total_cap - made >= 1 + later
+
+            def rung_read(
+                rung: int,
+                origin: int | None,
+                trigger: Signal | None,
+                *,
+                doc: str = document,
+                at: int = index,
+                rest: int = later,
+            ) -> tuple[Read, Judgement, JsonValue, int]:
+                route = ladder.ladder[rung]
+                provider = served[route]
+                step = (
+                    None
+                    if rung == 0 or origin is None or trigger is None
+                    else (rung, origin, trigger)
+                )
+                outcomes: list[tuple[Read, Judgement, JsonValue]] = []
+                last = -1
+                for _ in range(ladder.reads_at(rung)):
+                    if context.cancellation.is_set():
+                        raise HandlerCancelled
+                    answer, last = call_document(
+                        doc,
+                        at,
+                        rest,
+                        route,
+                        provider,
+                        tries_cap,
+                        functools.partial(fits, route),
+                        step,
+                    )
+                    outcomes.append(_ladder_read(rung, parse_reply(answer.content)))
+                if len(outcomes) == 1:
+                    return (*outcomes[0], last)
+                (a, ja, fa), (b, jb, fb) = outcomes
+                combined = escalation.combine_rung_reads(a, b)
+                chosen = (jb, fb) if (not a.usable and b.usable) else (ja, fa)
+                return combined, chosen[0], chosen[1], last
+
+            if bottom not in served:
+                judgement = Judgement(Status.NEEDS_REVIEW, Reason.NO_ELIGIBLE_ROUTE)
+                results.append(_item_result(index, judgement, None))
+                continue
+            if left(bottom) < ladder.reads_at(0):
+                judgement = Judgement(Status.NEEDS_REVIEW, Reason.PROVIDER_CALL_CAP_REACHED)
+                results.append(_item_result(index, judgement, None))
+                continue
+
+            def calls_left(rung: int, later: int = later) -> bool:
+                route = ladder.ladder[rung]
+                if route not in served:  # no cap question: the route is not eligible here
+                    return True
+                need = ladder.calls_for(rung)
+                own = route_limits.get(route, 0) - per_route.get(route, 0)
+                return own >= need and total_cap - made >= need + later
+
+            got, decided, found, last = rung_read(0, None, None)
+            reads = [got]
+            while True:
+                step_now = escalation.next_step(ladder, reads, calls_left)
+                rung = reads[-1].rung
+                if isinstance(step_now, Accept):
+                    results.append(_item_result(index, decided, found, rung))
+                    break
+                if isinstance(step_now, Review):
+                    review = Judgement(Status.NEEDS_REVIEW, Reason(step_now.reason.value))
+                    results.append(_item_result(index, review, found, rung))
+                    break
+                if ladder.ladder[step_now.to_rung] not in served:
+                    review = Judgement(Status.NEEDS_REVIEW, Reason.NO_ELIGIBLE_ROUTE)
+                    results.append(_item_result(index, review, found, rung))
+                    break
+                got, decided, found, last = rung_read(step_now.to_rung, last, step_now.trigger)
+                reads.append(got)
         return {"offset": offset, "results": results}
 
     return handle
@@ -727,16 +895,84 @@ def _extract(extractor: Extractor, request: ExtractionRequest) -> ExtractionRepo
     return PermanentError(PROTOCOL_VIOLATION)
 
 
-def _intent(attempt_id: uuid.UUID, seq: int, index: int, route_id: str) -> ProviderCallIntent:
+def _intent(
+    attempt_id: uuid.UUID,
+    seq: int,
+    index: int,
+    route_id: str,
+    step: tuple[int, int, Signal] | None = None,
+) -> ProviderCallIntent:
+    """The call's intent; ``step`` (rung, origin, trigger) only for a call above rung 0."""
+    if step is None:  # rung 0, or no ladder: today's intent, rung-less
+        return ProviderCallIntent(
+            attempt_id=attempt_id,
+            call_seq=seq,
+            item_index=index,
+            route_id=route_id,
+            capability=EXTRACT_CAPABILITY,
+            field_kind=None,  # a whole document, not one amount
+            estimated_cost_units=ESTIMATED_COST_UNITS,
+        )
+    rung, origin, trigger = step
     return ProviderCallIntent(
         attempt_id=attempt_id,
         call_seq=seq,
         item_index=index,
         route_id=route_id,
         capability=EXTRACT_CAPABILITY,
-        field_kind=None,  # a whole document, not one amount
+        field_kind=None,
         estimated_cost_units=ESTIMATED_COST_UNITS,
+        rung=rung,
+        escalated_from_seq=origin,
+        escalation_trigger=trigger,
     )
+
+
+def _served(
+    extractor: Extractor, route_id: str, extractors: Mapping[str, Extractor] | None
+) -> dict[str, Extractor]:
+    """Every route the handler serves, ``route_id`` first; checked, never quoting an id."""
+    served: dict[str, Extractor] = {route_id: extractor}
+    if extractors is None:
+        return served
+    given_map: object = extractors  # an untyped caller may pass anything
+    if not isinstance(given_map, Mapping):
+        msg = f"extractors must map route ids to extractors, got {type(given_map).__name__}"
+        raise TypeError(msg)
+    for route, other in extractors.items():
+        given: object = route  # an untyped caller may pass anything
+        if not isinstance(given, str):
+            msg = "extractors must have str route ids"
+            raise TypeError(msg)
+        if re.fullmatch(escalation.ROUTE_ID_PATTERN, route, re.ASCII) is None:
+            msg = "extractors has a route id that is not 1 to 64 letters, digits, '.', '_' or '-'"
+            raise ValueError(msg)
+        if route in served:
+            msg = "extractors names the handler's own route"
+            raise ValueError(msg)
+        if not callable(getattr(other, "extract", None)):
+            msg = "each of extractors must have an extract method"
+            raise TypeError(msg)
+        served[route] = other
+    return served
+
+
+def _ladder_read(rung: int, read: "Reading | Unusable") -> tuple[Read, Judgement, JsonValue]:
+    """The ladder's view of one reply at ``rung``, with today's judgement and fields."""
+    judgement = judge(read)
+    if isinstance(read, Unusable):
+        verdict = escalation.Verdict(escalation.Status.NEEDS_REVIEW, read.reason.value)
+        return Read(rung, frozenset({Signal.REPLY_UNUSABLE}), {}, verdict), judgement, None
+    fields = read.as_json()
+    signals: set[Signal] = set()
+    if judgement.reason is Reason.FIELD_MISSING:
+        signals.add(Signal.FIELD_MISSING)
+    if judgement.status is Status.REJECTED:
+        signals.add(Signal.RULE_FAILED)
+    reason = None if judgement.reason is None else judgement.reason.value
+    verdict = escalation.Verdict(escalation.Status(judgement.status.value), reason)
+    checked = {name: json.dumps(value, sort_keys=True) for name, value in fields.items()}
+    return Read(rung, frozenset(signals), checked, verdict), judgement, fields
 
 
 def _answered(attempt_id: uuid.UUID, seq: int, report: ExtractionReport) -> ProviderCallResult:
@@ -761,14 +997,19 @@ def _failed(
     )
 
 
-def _item_result(index: int, judgement: Judgement, fields: JsonValue) -> JsonValue:
-    return {
+def _item_result(
+    index: int, judgement: Judgement, fields: JsonValue, rung: int | None = None
+) -> JsonValue:
+    result: dict[str, JsonValue] = {
         "index": index,
         "status": judgement.status.value,
         "reason": None if judgement.reason is None else judgement.reason.value,
         "failed_rules": list(judgement.failed_rules),
         "fields": fields,
     }
+    if rung:  # only a deciding rung above 0 is reported (P2c-3a's rule)
+        result["rung"] = rung
+    return result
 
 
 # --- what a cell measures -------------------------------------------------------------------

@@ -1,5 +1,9 @@
 """The per-document retry against PostgreSQL (DEC-073): a provider that throttles for a window.
 
+The last test climbs the escalation ladder (P2c-3b): a real worker with a usage sink over
+two routes runs a job whose stored policy has a ladder, and the ledger and the usage
+report see each rung and the climb.
+
 Two in-process workers run the extraction handler on the real adapter, behind a transport
 that wraps ``CannedTransport`` and answers HTTP 429 to a window of requests. As in
 ``test_worker_usage_pg.py``, the watchdog only records and ``terminate`` raises. No live
@@ -31,7 +35,18 @@ from benchmarks.live import (
     read_budget_file,
 )
 from benchmarks.run import submit
-from orqestra.providers.openrouter import OpenRouterConfig, OpenRouterProvider
+from orqestra.aggregation.usage import RungUsage, fold_escalations, fold_rung_usage
+from orqestra.calls.provider import ProviderTransientError, ProviderUsage, TransientCode
+from orqestra.calls.route_policy import parse_policy
+from orqestra.domain.jobs import JobSubmission, TaskSpec
+from orqestra.persistence.jobs import submit_job
+from orqestra.persistence.snapshots import job_batch_snapshot
+from orqestra.providers.openrouter import (
+    ExtractionReport,
+    ExtractionRequest,
+    OpenRouterConfig,
+    OpenRouterProvider,
+)
 from orqestra.worker.fence import ExitCode, Watchdog
 from orqestra.worker.handlers import HandlerRegistry
 from orqestra.worker.runtime import Worker, connect_supervisor
@@ -214,6 +229,161 @@ def test_a_throttled_window_is_retried_per_document_and_the_cell_completes(
     assert block["calls"]["retried_in_attempt"] == len(REFUSED)
     assert block["transient_errors"]["rate_limited"] == len(REFUSED)
     assert block["calls"]["answered"] == documents
+
+
+# --- the ladder (P2c-3b) ---------------------------------------------------------------------
+
+LADDER_DOCUMENTS = generate_documents(2, DEFAULT_SEED)
+RUNG_1 = "route-b"
+LADDER_POLICY = parse_policy(
+    {
+        "version": 2,
+        "routes": [
+            {"route_id": worker.ROUTE, "max_calls_per_attempt": 4, "timeout_s": 30},
+            {"route_id": RUNG_1, "max_calls_per_attempt": 4, "timeout_s": 30},
+        ],
+        "ladder": [worker.ROUTE, RUNG_1],
+        "escalate_on": ["reply_unusable"],
+        "agreement_triggers": [],
+        "second_read_on_rung0": False,
+        "max_calls_per_attempt": 8,
+        "retries_per_call": 1,
+    },
+    ladders=True,
+)
+
+
+class ByDocument:
+    """An extractor answering each document from its own script: a step is a reply's text
+    (``None``: no text), ``"perfect"`` (the document's canonical reply) or an exception."""
+
+    def __init__(self, steps: dict[str, list[object]]) -> None:
+        self.steps = steps
+        self.lock = threading.Lock()
+
+    def extract(self, request: ExtractionRequest) -> ExtractionReport:
+        with self.lock:
+            step = self.steps[request.document].pop(0)
+        if isinstance(step, BaseException):
+            raise step
+        if step == "perfect":
+            document = next(d for d in LADDER_DOCUMENTS if d.text == request.document)
+            step = extract.canonical_reply(document.expected)
+        return ExtractionReport(
+            content=step,  # type: ignore[arg-type]
+            usage=ProviderUsage("0.0002", "openrouter_credits"),
+            model_served=MODEL,
+            generation_id="gen-1",
+            input_tokens=300,
+            output_tokens=90,
+            latency_ms=800,
+        )
+
+
+def test_a_document_climbs_the_ladder_with_a_retried_rung_1_call(
+    db: psycopg.Connection[TupleRow], schema_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Document 0's rung-0 reply is cut off, so it climbs; rung 1 is throttled once, then
+    answers. Document 1 is answered at rung 0. Calls: 0 (rung 0), 1 and 2 (rung 1, both
+    from call 0), 3 (rung 0)."""
+    for key, value in ENVIRONMENT.items():
+        monkeypatch.setenv(key, value)
+    settings = WorkerSettings(_env_file=None)
+    first, second = (document.text for document in LADDER_DOCUMENTS)
+    rung0 = ByDocument({first: [None], second: ["perfect"]})
+    rung1 = ByDocument(
+        {first: [ProviderTransientError(TransientCode.RATE_LIMITED), "perfect"], second: []}
+    )
+    spec = TaskSpec("batch-0", {"offset": 0, "items": [first, second]}, 3)
+    job_id = submit_job(
+        db, JobSubmission(extract.JOB_KIND, (spec,), routing_policy=LADDER_POLICY)
+    ).job.id
+    sink = UsageSink(
+        [extract.JOB_KIND],
+        {worker.ROUTE: OPENROUTER, RUNG_1: OPENROUTER},
+        prompt_version=extract.PROMPT_VERSION,
+    )
+    call_timeout = timedelta(seconds=1)
+    handler = extract.extraction_handler(
+        rung0,
+        worker.ROUTE,
+        call_timeout,
+        max_provider_calls_per_attempt=8,
+        recorder=sink.recorder,
+        retry=extract.DocumentRetry(
+            base=timedelta(milliseconds=50), maximum=timedelta(milliseconds=200)
+        ),
+        attempt_time=worker.attempt_time(settings, call_timeout),
+        extractors={RUNG_1: rung1},
+    )
+
+    def terminate(code: ExitCode, event: str, message: str, context: Any) -> NoReturn:
+        raise Terminated(event)
+
+    built = Worker(
+        registry=HandlerRegistry({extract.JOB_KIND: handler}),
+        settings=settings,
+        connect=functools.partial(connect_supervisor, schema_url, settings),
+        watchdog=Watchdog(terminate=lambda expiry: None),
+        terminate=terminate,
+        usage=sink,
+        route_timeouts={worker.ROUTE: call_timeout, RUNG_1: call_timeout},
+    )
+    failures: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            built.run()
+        except BaseException as exc:  # reported below
+            failures.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    try:
+        eventually(
+            lambda: db.execute(
+                "SELECT count(*) = 0 FROM tasks WHERE job_id = %s AND state <> 'succeeded'",
+                (job_id,),
+            ).fetchone()[0],  # type: ignore[index]
+            "the task succeeded",
+            timeout=60,
+        )
+    finally:
+        built.request_stop()
+        thread.join(20)
+    assert not thread.is_alive()
+    assert failures == []
+
+    calls = db.execute(
+        "SELECT c.call_seq, c.item_index, c.route_id, c.rung, c.escalated_from_seq, "
+        "c.escalation_trigger, r.outcome FROM provider_calls c JOIN provider_call_results r "
+        "ON r.attempt_id = c.attempt_id AND r.call_seq = c.call_seq "
+        "WHERE c.job_id = %s ORDER BY c.call_seq",
+        (job_id,),
+    ).fetchall()
+    assert calls == [
+        (0, 0, worker.ROUTE, None, None, None, "answered"),
+        (1, 0, RUNG_1, 1, 0, "reply_unusable", "failed"),
+        (2, 0, RUNG_1, 1, 0, "reply_unusable", "answered"),
+        (3, 1, worker.ROUTE, None, None, None, "answered"),
+    ]
+    ((result,),) = db.execute(
+        "SELECT result FROM tasks WHERE job_id = %s",
+        (job_id,),
+    ).fetchall()
+    one, two = result["results"]
+    assert (one["status"], one["rung"]) == (LADDER_DOCUMENTS[0].expected_status.value, 1)
+    assert "rung" not in two
+    # P2c-5's reads (its report takes verification jobs only) count rung 0's rung-less
+    # calls as rung 0, and the retried climb once.
+    with job_batch_snapshot(db, job_id) as snapshot:
+        assert snapshot is not None
+        read = snapshot.route_usage(read_policy=True)
+    assert fold_rung_usage(read.rungs) == {
+        0: RungUsage(0, 2, 2, 0, 0),
+        1: RungUsage(1, 2, 1, 1, 0),
+    }
+    assert fold_escalations(read.escalations) == {"reply_unusable": 1}
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.
