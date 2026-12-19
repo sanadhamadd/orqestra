@@ -505,6 +505,9 @@ class UsageSink:
             field_kind=intent.field_kind,
             item_index=intent.item_index,
             estimated_cost_units=intent.estimated_cost_units,
+            rung=intent.rung,
+            escalated_from_seq=intent.escalated_from_seq,
+            escalation_trigger=intent.escalation_trigger,
         )
 
     # --- the worker's side (supervisor thread) ---------------------------------------

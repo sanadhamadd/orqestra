@@ -21,6 +21,7 @@ import pytest
 from psycopg import errors, sql
 from psycopg.rows import TupleRow
 
+from orqestra.calls.escalation import Signal
 from orqestra.calls.provider import FieldKind
 from orqestra.domain.jobs import Attempt, JobSubmission, Task, TaskSpec
 from orqestra.domain.states import AttemptState
@@ -279,6 +280,105 @@ def test_an_intent_with_different_content_is_a_conflict(
     assert rows(checked, "provider_calls") == before
 
 
+# --- the rung and escalation of a call (0010) ----------------------------------------------
+
+RUNG_1 = {"rung": 1, "escalated_from_seq": 0, "escalation_trigger": Signal.REPLY_UNUSABLE}
+
+# The statements a call without a rung sends, as they were before migration 0010: kept
+# byte for byte, so they still run on a schema without its columns.
+INSERT_BEFORE_0010 = """
+INSERT INTO provider_calls (
+    attempt_id, call_seq, job_id, task_id, provider, route_id, prompt_version, capability,
+    model, field_kind, item_index, estimated_cost_units, attempt_state_at_record
+)
+SELECT a.id, %s::integer, t.job_id, t.id, %s::text, %s::text, %s::text, %s::text,
+    %s::text, %s::text, %s::integer, %s::bigint, a.state
+FROM attempts a JOIN tasks t ON t.id = a.task_id
+WHERE a.id = %s::uuid
+FOR KEY SHARE OF a
+ON CONFLICT (attempt_id, call_seq) DO NOTHING
+RETURNING job_id, task_id, attempt_state_at_record, recorded_at
+"""
+SELECT_BEFORE_0010 = """
+SELECT provider, route_id, prompt_version, capability, model, field_kind, item_index,
+    estimated_cost_units, job_id, task_id, attempt_state_at_record, recorded_at
+FROM provider_calls
+WHERE attempt_id = %s AND call_seq = %s
+"""
+
+
+def sent_statements(conn: Conn) -> list[str]:
+    """Capture every statement ``conn``'s cursors send from now on."""
+    sent: list[str] = []
+
+    class Capturing(psycopg.Cursor[Any]):
+        def execute(self, query: Any, params: Any = None, **kwargs: Any) -> Any:
+            sent.append(query if isinstance(query, str) else repr(query))
+            return super().execute(query, params, **kwargs)
+
+    conn.cursor_factory = Capturing
+    return sent
+
+
+def test_a_call_without_a_rung_sends_the_statements_from_before_0010(checked: Conn) -> None:
+    _, attempt = running(checked)
+    sent = sent_statements(checked)
+    record_call_intent(checked, an_intent(attempt.id))
+    record_call_intent(checked, an_intent(attempt.id))  # a replay: the conflict select
+    ledger = [statement for statement in sent if "provider_calls" in statement]
+    assert ledger == [INSERT_BEFORE_0010, INSERT_BEFORE_0010, SELECT_BEFORE_0010]
+
+
+def test_a_rung_1_call_is_recorded_with_its_escalation_and_replayed(checked: Conn) -> None:
+    _, attempt = running(checked)
+    record_call_intent(checked, an_intent(attempt.id, rung=0))
+    escalated = an_intent(attempt.id, 1, route_id="route-b", **RUNG_1)
+    first = record_call_intent(checked, escalated)
+    again = record_call_intent(checked, escalated)
+    assert (first.created, again.created) == (True, False)
+    assert again.record == first.record
+    assert checked.execute(
+        "SELECT call_seq, rung, escalated_from_seq, escalation_trigger FROM provider_calls "
+        "WHERE attempt_id = %s ORDER BY call_seq",
+        (attempt.id,),
+    ).fetchall() == [(0, 0, None, None), (1, 1, 0, "reply_unusable")]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"rung": 2},
+        {"escalation_trigger": Signal.READS_DISAGREE},
+        {"rung": 0, "escalated_from_seq": None, "escalation_trigger": None},
+        {"rung": None, "escalated_from_seq": None, "escalation_trigger": None},
+    ],
+)
+def test_a_ladder_call_replayed_with_another_escalation_is_a_conflict(
+    checked: Conn, change: dict[str, Any]
+) -> None:
+    _, attempt = running(checked)
+    record_call_intent(checked, an_intent(attempt.id))
+    record_call_intent(checked, an_intent(attempt.id, 1, **RUNG_1))
+    before = rows(checked, "provider_calls")
+    replay = an_intent(attempt.id, 1, **(RUNG_1 | change))
+    if replay.on_ladder:
+        with pytest.raises(UsageReplayConflictError, match=f"attempt {attempt.id} call 1"):
+            record_call_intent(checked, replay)
+    else:  # the documented gap: a repeat without a rung is not compared on the rung columns
+        assert record_call_intent(checked, replay).created is False
+    assert rows(checked, "provider_calls") == before
+
+
+def test_an_escalation_must_name_a_recorded_call_of_its_own_attempt(checked: Conn) -> None:
+    _, attempt = running(checked)
+    _, other = running(checked)
+    record_call_intent(checked, an_intent(other.id))  # call 0 exists, but in another attempt
+    with pytest.raises(errors.ForeignKeyViolation) as refused:
+        record_call_intent(checked, an_intent(attempt.id, 1, **RUNG_1))
+    assert refused.value.diag.constraint_name == "provider_calls_escalated_from_fk"
+    assert count(checked, "provider_calls") == 1
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -534,6 +634,8 @@ def test_provider_calls_is_the_only_reference_to_an_engine_table(checked: Conn) 
         ("job_routing_policies", "job_routing_policies_job_fk", "jobs"),
         # A job's shared data (0009), also the engine's.
         ("job_shared_data", "job_shared_data_job_fk", "jobs"),
+        # The call a ladder call escalated from (0010): the ledger referring to itself.
+        ("provider_calls", "provider_calls_escalated_from_fk", "provider_calls"),
     }
 
 
