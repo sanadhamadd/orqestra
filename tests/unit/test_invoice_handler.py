@@ -5,6 +5,7 @@ from typing import Any
 
 import pytest
 
+from orqestra.calls.escalation import LadderPolicy
 from orqestra.calls.mock import MockProvider
 from orqestra.calls.provider import (
     PermanentCode,
@@ -913,6 +914,61 @@ def test_without_a_policy_the_handler_s_own_caps_apply() -> None:
 def cast_results(outcome: AttemptSucceeded) -> Any:
     result: Any = outcome.result
     return result["results"]
+
+
+# --- a version 2 policy: the ladder (P2c-3a) ----------------------------------------------------
+
+
+def ladder_handler(r1: Provider, r2: Provider, recorder: InMemoryCallRecorder) -> Handler:
+    dearer = RouteOption("r2", frozenset({REQUIRED_CAPABILITY}), 9)
+    return invoice_verification_handler(
+        {"r1": r1, "r2": r2},
+        [ROUTE, dearer],
+        TIMEOUT,
+        max_provider_calls_per_attempt=8,
+        recorder=recorder,
+        non_billable_routes=frozenset({"r1", "r2"}),
+    )
+
+
+LADDER_POLICY = RoutingPolicy(
+    (RoutePolicy("r1", 5, max_calls_per_attempt=4), RoutePolicy("r2", 5, max_calls_per_attempt=4)),
+    8,
+    0,
+    2,
+    LadderPolicy(("r1", "r2")),
+)
+
+
+def test_a_ladder_policy_climbs_and_its_result_names_the_deciding_rung() -> None:
+    recorder = InMemoryCallRecorder()
+    handler = ladder_handler(MockProvider(["five", "5"]), MockProvider(["5"]), recorder)
+    payload = batch(4, ambiguous_unit(), known())
+    results = results_of(run_handler(handler, policy_context(LADDER_POLICY), payload))
+    assert [(r["status"], r["routing"], r.get("rung")) for r in results] == [
+        ("verified", {"route_id": "r2"}, 1),
+        ("verified", None, None),  # decided without a provider: no rung
+    ]
+    assert [(i.route_id, i.rung, i.escalated_from_seq) for i in recorder.intents] == [
+        ("r1", None, None),
+        ("r2", 1, 0),
+    ]
+
+
+def test_a_run_that_never_climbs_returns_todays_results_with_no_rung_key() -> None:
+    v1 = RoutingPolicy((RoutePolicy("r1", 5), RoutePolicy("r2", 5)), 8, 0)
+    one_route = RoutingPolicy(
+        (RoutePolicy("r1", 5, max_calls_per_attempt=4),), 8, 0, 2, LadderPolicy(("r1",))
+    )
+    found = []
+    for ctx in (policy_context(v1), context(), policy_context(one_route)):
+        for reply in ("five", "5"):
+            handler = ladder_handler(MockProvider([reply]), MockProvider(), InMemoryCallRecorder())
+            outcome = run_handler(handler, ctx, batch(0, ambiguous_unit(), known()))
+            found.append(json.dumps(results_of(outcome), sort_keys=True))
+    assert found[0:2] == found[2:4] == found[4:6]
+    assert '"rung"' not in "".join(found)
+    assert [r["reason"] for r in json.loads(found[0])] == ["provider_response_invalid", None]
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

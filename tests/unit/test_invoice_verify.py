@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from orqestra.calls.escalation import LadderPolicy, Signal
 from orqestra.calls.mock import MockProvider
 from orqestra.calls.provider import (
     FieldKind,
@@ -38,7 +39,7 @@ from orqestra.persistence.provider_usage import CallIntent as LedgerIntent
 from orqestra.persistence.provider_usage import CallOutcome as LedgerOutcome
 from orqestra.persistence.provider_usage import CallResult as LedgerResult
 from orqestra.workloads.invoice.checks import Verdict
-from orqestra.workloads.invoice.model import IssueCode
+from orqestra.workloads.invoice.model import Invoice, IssueCode, ambiguous_fields, normalize_invoice
 from orqestra.workloads.invoice.verify import (
     REQUIRED_CAPABILITY,
     ProviderCalls,
@@ -1054,6 +1055,275 @@ def test_h4_an_exhausted_cheap_route_never_moves_the_invoice_to_another_route(
     assert chosen == ["cheap", "cheap"]  # one choice per invoice, never a second one
     assert calls.remaining_for("dear") == 10
     assert calls.made_on("dear") == 0
+
+
+# --- the ladder (P2c-3a) ------------------------------------------------------------------------
+
+R2 = RouteOption("r2", frozenset({REQUIRED_CAPABILITY}), 9)
+R3 = RouteOption("r3", frozenset({REQUIRED_CAPABILITY}), 20)
+LADDER_ROUTES = (ROUTE, R2, R3)
+
+
+class Scripted:
+    """A provider that answers each request with the next value of its script, no cache."""
+
+    def __init__(self, *values: str) -> None:
+        self.values = list(values)
+        self.requests: list[ProviderRequest] = []
+
+    def interpret(self, request: ProviderRequest) -> ProviderResponse:
+        self.requests.append(request)
+        return ProviderResponse(value=self.values[len(self.requests) - 1])
+
+
+def climb(
+    raw: object,
+    ladder: LadderPolicy | None,
+    answers: Mapping[str, Provider],
+    *,
+    calls: ProviderCalls | None = None,
+    cancelled: Callable[[], bool] = lambda: False,
+    max_cost_units: int | None = None,
+) -> VerificationOutcome:
+    return verify_invoice(
+        raw,
+        routes=LADDER_ROUTES,
+        providers={"r1": MockProvider(), "r2": MockProvider(), "r3": MockProvider(), **answers},
+        timeout=TIMEOUT,
+        calls=fresh_calls() if calls is None else calls,
+        item_index=0,
+        max_cost_units=max_cost_units,
+        cancelled=cancelled,
+        ladder=ladder,
+    )
+
+
+def two_rungs(**kwargs: Any) -> LadderPolicy:
+    return LadderPolicy(("r1", "r2"), **kwargs)
+
+
+def at(rung: int, seq: int, route: str, kind: FieldKind, origin: int, why: Signal) -> Any:
+    return ProviderCallIntent(
+        attempt_id=ATTEMPT,
+        call_seq=seq,
+        item_index=0,
+        route_id=route,
+        capability=REQUIRED_CAPABILITY,
+        field_kind=kind,
+        estimated_cost_units={"r1": 3, "r2": 9, "r3": 20}[route],
+        rung=rung,
+        escalated_from_seq=origin,
+        escalation_trigger=why,
+    )
+
+
+def intents(recorder: InMemoryCallRecorder) -> list[ProviderCallIntent]:
+    return [e for e in recorder.events if isinstance(e, ProviderCallIntent)]
+
+
+@pytest.mark.parametrize(
+    "raw", [ambiguous_unit(), ambiguous_quantity_and_unit(), known()], ids=["one", "two", "none"]
+)
+@pytest.mark.parametrize("reply", ["5", "6", "five"])
+def test_a_run_that_never_climbs_is_todays_run_byte_for_byte(raw: object, reply: str) -> None:
+    """Guarantee (d): no ladder, a ladder of one route, or one with nothing to trigger a climb.
+
+    The ladders declare retries and r1's cap is exactly today's need, so a rung 0 that
+    reserved its retries would send the item to review where today calls.
+    """
+    invoice = normalize_invoice(raw)
+    assert isinstance(invoice, Invoice)
+    need = len(ambiguous_fields(invoice))
+    runs = []
+    for ladder in (
+        None,
+        LadderPolicy(("r1",), retries_per_call=2),
+        two_rungs(escalate_on=frozenset(), retries_per_call=2),
+    ):
+        recorder = InMemoryCallRecorder()
+        calls = ProviderCalls(
+            attempt_id=ATTEMPT, cap=CAP, recorder=recorder, route_caps={"r1": need, "r2": 9}
+        )
+        outcome = climb(raw, ladder, {"r1": MockProvider([reply, reply])}, calls=calls)
+        runs.append((outcome, recorder.events))
+    assert runs[0] == runs[1] == runs[2]
+    others = {"r2": MockProvider(), "r3": MockProvider()}
+    today = run(
+        raw,
+        MockProvider(),
+        routes=LADDER_ROUTES,
+        providers={"r1": MockProvider([reply, reply]), **others},
+    )
+    assert runs[0][0] == today
+    assert all(getattr(e, "rung", None) is None for e in runs[1][1])
+
+
+def test_an_unusable_reply_climbs_and_the_stronger_read_decides() -> None:
+    recorder = InMemoryCallRecorder()
+    outcome = climb(
+        ambiguous_unit(),
+        two_rungs(),
+        {"r1": MockProvider(["five"]), "r2": MockProvider(["5"])},
+        calls=fresh_calls(recorder=recorder),
+    )
+    assert (outcome.status, outcome.reason, outcome.rung) == (Status.VERIFIED, None, 1)
+    assert outcome.provider_assisted
+    assert outcome.routing == RoutingAudit("r2", 9, 2)
+    assert intents(recorder) == [
+        intent(0, FieldKind.UNIT_AMOUNT),
+        at(1, 1, "r2", FieldKind.UNIT_AMOUNT, 0, Signal.REPLY_UNUSABLE),
+    ]
+
+
+def test_every_call_above_rung_0_names_the_last_call_of_the_read_that_moved_it() -> None:
+    recorder = InMemoryCallRecorder()
+    ladder = LadderPolicy(("r1", "r2", "r3"))
+    outcome = climb(
+        ambiguous_quantity_and_unit(),
+        ladder,
+        {
+            "r1": MockProvider(["2", "five"]),  # the second call is unusable: call 1
+            "r2": MockProvider(["2", "nope"]),  # calls 2 and 3; call 3 is unusable
+            "r3": MockProvider(["2", "5"]),  # calls 4 and 5
+        },
+        calls=fresh_calls(recorder=recorder),
+    )
+    assert (outcome.status, outcome.rung) == (Status.VERIFIED, 2)
+    q, u, why = FieldKind.QUANTITY, FieldKind.UNIT_AMOUNT, Signal.REPLY_UNUSABLE
+    assert intents(recorder)[2:] == [
+        at(1, 2, "r2", q, 1, why),
+        at(1, 3, "r2", u, 1, why),
+        at(2, 4, "r3", q, 3, why),
+        at(2, 5, "r3", u, 3, why),
+    ]
+
+
+def test_a_stronger_read_that_disagrees_with_a_usable_one_goes_to_review() -> None:
+    raw = ambiguous_unit()
+    raw["total"] = 12  # 2 x 5 + 3 = 13: reading 5 fails the total
+    ladder = two_rungs(agreement_triggers=frozenset({Signal.RULE_FAILED}))
+    outcome = climb(raw, ladder, {"r1": MockProvider(["5"]), "r2": MockProvider(["4"])})
+    assert outcome.status is Status.NEEDS_REVIEW
+    assert outcome.reason is Reason.READS_DISAGREE_AFTER_ESCALATION
+    # The same rung-1 reading agrees, so the rejection stands.
+    agreed = climb(raw, ladder, {"r1": MockProvider(["5"]), "r2": MockProvider(["5"])})
+    assert (agreed.status, agreed.rung) == (Status.REJECTED, 1)
+    # Without the agreement trigger a rejection does not climb at all.
+    alone = climb(raw, two_rungs(), {"r1": MockProvider(["5"]), "r2": Scripted()})
+    assert (alone.status, alone.rung) == (Status.REJECTED, None)
+
+
+def test_two_reads_at_rung_0_that_disagree_climb_and_the_origin_is_the_rungs_last_call() -> None:
+    recorder = InMemoryCallRecorder()
+    ladder = two_rungs(
+        escalate_on=frozenset({Signal.REPLY_UNUSABLE, Signal.READS_DISAGREE}),
+        second_read_on_rung0=True,
+    )
+    outcome = climb(
+        ambiguous_unit(),
+        ladder,
+        {"r1": Scripted("5", "6"), "r2": MockProvider(["5"])},
+        calls=fresh_calls(recorder=recorder),
+    )
+    assert (outcome.status, outcome.rung) == (Status.VERIFIED, 1)
+    assert intents(recorder)[2] == at(1, 2, "r2", FieldKind.UNIT_AMOUNT, 1, Signal.READS_DISAGREE)
+    # Two agreeing reads decide at rung 0, with both calls made.
+    calls = fresh_calls()
+    same = climb(ambiguous_unit(), ladder, {"r1": Scripted("5", "5")}, calls=calls)
+    assert (same.status, same.rung, calls.made) == (Status.VERIFIED, None, 2)
+
+
+def test_a_rung_whose_worst_case_the_route_cannot_pay_is_review_with_no_call() -> None:
+    recorder = InMemoryCallRecorder()
+    ladder = two_rungs(retries_per_call=2)  # rung 1 needs 3 calls per amount
+    calls = ProviderCalls(
+        attempt_id=ATTEMPT, cap=CAP, recorder=recorder, route_caps={"r1": 1, "r2": 2}
+    )
+    outcome = climb(ambiguous_unit(), ladder, {"r1": MockProvider(["five"])}, calls=calls)
+    assert (outcome.status, outcome.reason) == (
+        Status.NEEDS_REVIEW,
+        Reason.PROVIDER_CALL_CAP_REACHED,
+    )
+    assert outcome.routing == RoutingAudit("r1", 3, 1)
+    assert intents(recorder) == [intent(0, FieldKind.UNIT_AMOUNT)]
+    assert calls.made_on("r2") == 0
+    # Three calls left on r2 is exactly enough.
+    calls = ProviderCalls(attempt_id=ATTEMPT, cap=CAP, recorder=None, route_caps={"r1": 1, "r2": 3})
+    paid = climb(
+        ambiguous_unit(),
+        ladder,
+        {"r1": MockProvider(["five"]), "r2": MockProvider(["5"])},
+        calls=calls,
+    )
+    assert (paid.status, paid.rung) == (Status.VERIFIED, 1)
+
+
+def test_the_attempts_cap_binds_a_rung_below_its_routes_cap() -> None:
+    calls = ProviderCalls(attempt_id=ATTEMPT, cap=3, recorder=None, route_caps={"r1": 3, "r2": 3})
+    ladder = two_rungs(retries_per_call=2)
+    outcome = climb(ambiguous_unit(), ladder, {"r1": MockProvider(["five"])}, calls=calls)
+    assert outcome.reason is Reason.PROVIDER_CALL_CAP_REACHED
+    assert calls.made_on("r2") == 0
+
+
+def test_rung_0_is_entered_under_todays_check_without_reserving_retries() -> None:
+    calls = ProviderCalls(attempt_id=ATTEMPT, cap=CAP, recorder=None, route_caps={"r1": 1, "r2": 0})
+    ladder = two_rungs(retries_per_call=5)
+    outcome = climb(ambiguous_unit(), ladder, {"r1": MockProvider(["5"])}, calls=calls)
+    assert (outcome.status, outcome.rung) == (Status.VERIFIED, None)
+    short = climb(ambiguous_quantity_and_unit(), ladder, {}, calls=fresh_calls(cap=1))
+    assert (short.reason, short.routing) == (
+        Reason.PROVIDER_CALL_CAP_REACHED,
+        RoutingAudit("r1", 3, 0),
+    )
+
+
+def test_an_ineligible_rung_is_review_and_never_another_route() -> None:
+    calls = fresh_calls()
+    outcome = climb(
+        ambiguous_unit(),
+        two_rungs(),
+        {"r1": MockProvider(["five"])},
+        calls=calls,
+        max_cost_units=5,  # r2 costs 9
+    )
+    assert (outcome.status, outcome.reason) == (Status.NEEDS_REVIEW, Reason.NO_ELIGIBLE_ROUTE)
+    assert calls.made == 1
+    first = climb(ambiguous_unit(), LadderPolicy(("r2", "r1")), {}, max_cost_units=5)
+    assert (first.reason, first.routing, first.rung) == (Reason.NO_ELIGIBLE_ROUTE, None, None)
+    unknown = climb(
+        ambiguous_unit(), LadderPolicy(("r1", "elsewhere")), {"r1": MockProvider(["five"])}
+    )
+    assert unknown.reason is Reason.NO_ELIGIBLE_ROUTE
+
+
+def test_cancellation_between_rungs_records_no_intent_for_the_next_rung() -> None:
+    recorder = InMemoryCallRecorder()
+    calls = fresh_calls(recorder=recorder)
+    with pytest.raises(VerificationCancelled):
+        climb(
+            ambiguous_unit(),
+            two_rungs(),
+            {"r1": MockProvider(["five"]), "r2": MockProvider(["5"])},
+            calls=calls,
+            cancelled=lambda: len(recorder.events) >= 2,  # set once rung 0's result is in
+        )
+    assert recorder.events == (intent(0, FieldKind.UNIT_AMOUNT), answered(0))
+    assert calls.made_on("r2") == 0
+
+
+def test_a_provider_error_at_a_higher_rung_is_raised_as_today() -> None:
+    class Down:
+        def interpret(self, request: ProviderRequest) -> ProviderResponse:
+            raise ProviderTransientError(TransientCode.TIMEOUT)
+
+    with pytest.raises(TransientError):
+        climb(ambiguous_unit(), two_rungs(), {"r1": MockProvider(["five"]), "r2": Down()})
+
+
+def test_verify_invoice_refuses_a_ladder_that_is_not_a_ladder_policy() -> None:
+    with pytest.raises(TypeError, match="ladder must be a LadderPolicy"):
+        climb(ambiguous_unit(), ("r1", "r2"), {})  # type: ignore[arg-type]
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.
