@@ -46,6 +46,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol, runtime_checkable
 
+from orqestra.calls.escalation import AGREEMENT, ESCALATING, MAX_RUNGS, Signal
 from orqestra.calls.provider import FieldKind, PermanentCode, ProviderUsage, TransientCode
 
 MAX_CALL_SEQ = 2**31 - 1
@@ -116,6 +117,44 @@ def _check_type(name: str, value: object, *kinds: type) -> None:
         raise TypeError(msg)
 
 
+# The signals a call above rung 0 may name as its escalation's trigger: those that move
+# an item up the ladder, on their own or under the agreement rule. transient_exhausted
+# never does (DEC-055). Migration 0010's CHECK holds the same list, pinned by a test.
+ESCALATION_TRIGGERS: frozenset[Signal] = ESCALATING | AGREEMENT
+
+
+def check_escalation(
+    call_seq: int,
+    rung: int | None,
+    escalated_from_seq: int | None,
+    escalation_trigger: Signal | None,
+) -> None:
+    """The rules migration 0010's CHECKs hold a call's rung and escalation to.
+
+    ``rung`` is ``None`` (no ladder) or 0 to ``MAX_RUNGS - 1``. ``escalated_from_seq``
+    and ``escalation_trigger`` are set together, exactly when ``rung`` is above 0;
+    the call escalated from is an earlier one, and the trigger one of
+    ``ESCALATION_TRIGGERS``.
+    """
+    if rung is not None:
+        _check_int("rung", rung, MAX_RUNGS - 1)
+    if (escalated_from_seq is None) != (escalation_trigger is None):
+        msg = "escalated_from_seq and escalation_trigger must be set together"
+        raise ValueError(msg)
+    if (escalated_from_seq is not None) != (rung is not None and rung > 0):
+        msg = "a call is escalated exactly when its rung is above 0"
+        raise ValueError(msg)
+    if escalated_from_seq is not None:
+        _check_int("escalated_from_seq", escalated_from_seq, MAX_CALL_SEQ)
+        if escalated_from_seq >= call_seq:
+            msg = "escalated_from_seq must be an earlier call than call_seq"
+            raise ValueError(msg)
+        _check_type("escalation_trigger", escalation_trigger, Signal)
+        if escalation_trigger not in ESCALATION_TRIGGERS:
+            msg = "escalation_trigger must be a signal that can escalate"
+            raise ValueError(msg)
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ProviderCallIntent:
     """Call ``call_seq`` of attempt ``attempt_id`` is about to be made.
@@ -125,6 +164,14 @@ class ProviderCallIntent:
     ``estimated_cost_units`` the chosen route's estimate, at most
     ``MAX_COST_UNITS``; the estimate is not accounting. ``field_kind`` is ``None``
     for a call about a whole document.
+
+    ``rung`` is the ladder rung the call is made at, ``None`` for a call made
+    without a ladder. A call above rung 0 names the earlier call whose result made
+    the item climb (``escalated_from_seq``) and the signal that did
+    (``escalation_trigger``). Every call at rung k > 0, retries included, names the
+    call whose signal moved the item to rung k, and that signal: a rung-1 retry
+    repeats the first rung-1 call's origin and trigger. The rules are
+    ``check_escalation``'s.
     """
 
     attempt_id: uuid.UUID
@@ -134,6 +181,9 @@ class ProviderCallIntent:
     capability: str
     field_kind: FieldKind | None
     estimated_cost_units: int
+    rung: int | None = None
+    escalated_from_seq: int | None = None
+    escalation_trigger: Signal | None = None
 
     def __post_init__(self) -> None:
         _check_uuid("attempt_id", self.attempt_id)
@@ -144,6 +194,7 @@ class ProviderCallIntent:
         if self.field_kind is not None:
             _check_type("field_kind", self.field_kind, FieldKind)
         _check_int("estimated_cost_units", self.estimated_cost_units, MAX_COST_UNITS)
+        check_escalation(self.call_seq, self.rung, self.escalated_from_seq, self.escalation_trigger)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

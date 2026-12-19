@@ -1,12 +1,15 @@
 import dataclasses
+import re
 import uuid
 from decimal import Decimal
 from typing import Any
 
 import pytest
 
+from orqestra.calls.escalation import MAX_RUNGS, Signal
 from orqestra.calls.provider import FieldKind, PermanentCode, ProviderUsage, TransientCode
 from orqestra.calls.recording import (
+    ESCALATION_TRIGGERS,
     MAX_CALL_SEQ,
     MAX_COST_UNITS,
     CallOutcome,
@@ -15,13 +18,16 @@ from orqestra.calls.recording import (
     ProviderCallRecorder,
     ProviderCallResult,
 )
+from orqestra.persistence.migrate import load_migrations
 from orqestra.persistence.provider_usage import BIGINT_MAX, INTEGER_MAX
+from orqestra.persistence.provider_usage import CallIntent as LedgerIntent
 from orqestra.persistence.provider_usage import CallOutcome as LedgerOutcome
 from orqestra.persistence.provider_usage import CallResult as LedgerResult
 
 pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("no_network")]
 
 A = uuid.UUID(int=1)
+RUNG_1 = {"rung": 1, "escalated_from_seq": 0, "escalation_trigger": Signal.REPLY_UNUSABLE}
 B = uuid.UUID(int=2)
 SECRET = "SENTINEL-recorded-value-9b2e"
 
@@ -333,6 +339,81 @@ def test_the_invoice_verifier_always_names_the_field_kind() -> None:
         )
     assert len(recorder.intents) == 10  # the ambiguous invoices: 5 % of 200
     assert all(isinstance(made.field_kind, FieldKind) for made in recorder.intents)
+
+
+# --- the rung and escalation of a call (migration 0010) ------------------------------------
+
+
+def test_an_intent_has_no_rung_by_default() -> None:
+    plain = intent()
+    assert (plain.rung, plain.escalated_from_seq, plain.escalation_trigger) == (None, None, None)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"rung": 0},
+        {"rung": MAX_RUNGS - 1, "escalated_from_seq": 0, "escalation_trigger": Signal.RULE_FAILED},
+        *({**RUNG_1, "escalation_trigger": signal} for signal in sorted(ESCALATION_TRIGGERS)),
+    ],
+)
+def test_a_ladder_call_is_accepted_by_the_intent_and_the_ledger(fields: dict[str, Any]) -> None:
+    accepted = intent(1, **fields)
+    assert accepted.rung == fields["rung"]
+    LedgerIntent(attempt_id=A, call_seq=1, provider="p", route_id="r1", capability="c", **fields)
+
+
+@pytest.mark.parametrize(
+    ("fields", "error", "message"),
+    [
+        ({"rung": MAX_RUNGS}, ValueError, "rung must be"),
+        ({"rung": -1}, ValueError, "rung must not be negative"),
+        ({"rung": True}, TypeError, "rung must be an integer"),
+        ({"rung": 1}, ValueError, "escalated exactly when its rung is above 0"),
+        ({**RUNG_1, "rung": 0}, ValueError, "escalated exactly when its rung is above 0"),
+        ({**RUNG_1, "rung": None}, ValueError, "escalated exactly when its rung is above 0"),
+        ({**RUNG_1, "escalation_trigger": None}, ValueError, "must be set together"),
+        ({**RUNG_1, "escalated_from_seq": None}, ValueError, "must be set together"),
+        ({**RUNG_1, "escalated_from_seq": 1}, ValueError, "an earlier call"),
+        ({**RUNG_1, "escalated_from_seq": 2}, ValueError, "an earlier call"),
+        (
+            {**RUNG_1, "escalation_trigger": Signal.TRANSIENT_EXHAUSTED},
+            ValueError,
+            "a signal that can escalate",
+        ),
+        ({**RUNG_1, "escalation_trigger": "reply_unusable"}, TypeError, "must be a Signal"),
+    ],
+)
+def test_a_wrong_rung_or_escalation_is_refused_by_the_intent_and_the_ledger(
+    fields: dict[str, Any], error: type[Exception], message: str
+) -> None:
+    with pytest.raises(error, match=message):
+        intent(1, **fields)
+    with pytest.raises(error, match=message):
+        LedgerIntent(
+            attempt_id=A, call_seq=1, provider="p", route_id="r1", capability="c", **fields
+        )
+
+
+def test_the_escalation_triggers_are_every_signal_but_transient_exhausted() -> None:
+    assert set(Signal) - ESCALATION_TRIGGERS == {Signal.TRANSIENT_EXHAUSTED}
+
+
+MIGRATION_0010 = next(m for m in load_migrations() if m.name == "call_rungs").sql
+
+
+def test_the_migrations_trigger_list_is_the_codes() -> None:
+    match = re.search(r"CHECK \(escalation_trigger IN\s*\(([^)]*)\)\)", MIGRATION_0010)
+    assert match is not None
+    listed = re.findall(r"'([a-z_]+)'", match.group(1))
+    assert len(listed) == len(set(listed))
+    assert set(listed) == {signal.value for signal in ESCALATION_TRIGGERS}
+
+
+def test_the_migrations_top_rung_is_the_ladders() -> None:
+    match = re.search(r"CHECK \(rung BETWEEN 0 AND (\d+)\)", MIGRATION_0010)
+    assert match is not None
+    assert int(match.group(1)) == MAX_RUNGS - 1
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

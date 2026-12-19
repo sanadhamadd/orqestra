@@ -69,7 +69,9 @@ from enum import StrEnum
 from psycopg import errors
 from psycopg.rows import TupleRow
 
+from orqestra.calls.escalation import Signal
 from orqestra.calls.provider import FieldKind
+from orqestra.calls.recording import check_escalation
 from orqestra.domain.errors import OrqestraError
 from orqestra.domain.states import AttemptState
 from orqestra.persistence._shared import (
@@ -234,6 +236,9 @@ class CallIntent:
 
     ``estimated_cost_units`` is the caller's route estimate (``RouteOption``), not
     accounting. ``field_kind`` and ``item_index`` say which amount the call is about.
+    ``rung``, ``escalated_from_seq`` and ``escalation_trigger`` place the call on a
+    ladder (migration 0010, ``check_escalation``); all three ``None`` for a call made
+    without one.
     """
 
     attempt_id: uuid.UUID
@@ -246,6 +251,9 @@ class CallIntent:
     field_kind: FieldKind | None = None
     item_index: int | None = None
     estimated_cost_units: int | None = None
+    rung: int | None = None
+    escalated_from_seq: int | None = None
+    escalation_trigger: Signal | None = None
 
     def __post_init__(self) -> None:
         _check_uuid("attempt_id", self.attempt_id)
@@ -263,6 +271,12 @@ class CallIntent:
             _check_int("item_index", self.item_index, INTEGER_MAX)
         if self.estimated_cost_units is not None:
             _check_int("estimated_cost_units", self.estimated_cost_units, BIGINT_MAX)
+        check_escalation(self.call_seq, self.rung, self.escalated_from_seq, self.escalation_trigger)
+
+    @property
+    def on_ladder(self) -> bool:
+        """Whether the call has a rung, so its record carries migration 0010's columns."""
+        return self.rung is not None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -504,9 +518,30 @@ ON CONFLICT (attempt_id, call_seq) DO NOTHING
 RETURNING job_id, task_id, attempt_state_at_record, recorded_at
 """
 
+# A call on a ladder: the same statement with migration 0010's three columns. A call
+# without one sends _INSERT_INTENT, unchanged from before 0010.
+_INSERT_INTENT_RUNG = """
+INSERT INTO provider_calls (
+    attempt_id, call_seq, job_id, task_id, provider, route_id, prompt_version, capability,
+    model, field_kind, item_index, estimated_cost_units, attempt_state_at_record,
+    rung, escalated_from_seq, escalation_trigger
+)
+SELECT a.id, %s::integer, t.job_id, t.id, %s::text, %s::text, %s::text, %s::text,
+    %s::text, %s::text, %s::integer, %s::bigint, a.state,
+    %s::smallint, %s::integer, %s::text
+FROM attempts a JOIN tasks t ON t.id = a.task_id
+WHERE a.id = %s::uuid
+FOR KEY SHARE OF a
+ON CONFLICT (attempt_id, call_seq) DO NOTHING
+RETURNING job_id, task_id, attempt_state_at_record, recorded_at
+"""
+
+# A replay's stored intent, with migration 0010's columns for every call, so a repeat
+# is compared on its rung, its origin and its trigger, rung or none.
 _SELECT_INTENT = """
 SELECT provider, route_id, prompt_version, capability, model, field_kind, item_index,
-    estimated_cost_units, job_id, task_id, attempt_state_at_record, recorded_at
+    estimated_cost_units, rung, escalated_from_seq, escalation_trigger,
+    job_id, task_id, attempt_state_at_record, recorded_at
 FROM provider_calls
 WHERE attempt_id = %s AND call_seq = %s
 """
@@ -583,7 +618,13 @@ _ATTEMPT_EXISTS_CONSTRAINT = "attempt_usage_closures_attempt_exists"
 
 
 def _intent_content(intent: CallIntent) -> tuple[object, ...]:
-    """The fields of an intent the caller supplies, other than its key, as stored."""
+    """The fields of an intent the caller supplies, other than its key, as stored.
+
+    Its rung, the call it escalated from and the trigger follow, ``None`` for a call
+    without a rung: the columns ``_INSERT_INTENT_RUNG`` writes and ``_SELECT_INTENT``
+    reads. ``_INSERT_INTENT`` writes only the fields before them.
+    """
+    trigger = intent.escalation_trigger
     return (
         intent.provider,
         intent.route_id,
@@ -593,7 +634,14 @@ def _intent_content(intent: CallIntent) -> tuple[object, ...]:
         None if intent.field_kind is None else intent.field_kind.value,
         intent.item_index,
         intent.estimated_cost_units,
+        intent.rung,
+        intent.escalated_from_seq,
+        None if trigger is None else trigger.value,
     )
+
+
+# The fields _INSERT_INTENT writes: every one before migration 0010's three columns.
+_COLUMNS_BEFORE_0010 = 8
 
 
 def _result_identity(content: tuple[object, ...]) -> tuple[object, ...]:
@@ -646,10 +694,20 @@ def record_call_intent(conn: Conn, intent: CallIntent) -> Recorded[StoredCall]:
     ``created=False``; different content raises ``UsageReplayConflictError``. Raises
     ``NotFoundError`` if the attempt does not exist, and ``RuntimeError`` if the
     caller already has a transaction open on ``conn``.
+
+    A call without a rung is inserted with the statement from before migration 0010,
+    byte for byte. A replay's comparison reads 0010's columns for every call, so a
+    repeat is refused if its rung, origin or trigger differ, rung or none; a replay
+    therefore needs migration 0010 applied.
     """
     content = _intent_content(intent)
+    insert, written = (
+        (_INSERT_INTENT_RUNG, content)
+        if intent.on_ladder
+        else (_INSERT_INTENT, content[:_COLUMNS_BEFORE_0010])
+    )
     with owned_transaction(conn, "record_call_intent") as cur:
-        row = cur.execute(_INSERT_INTENT, (intent.call_seq, *content, intent.attempt_id)).fetchone()
+        row = cur.execute(insert, (intent.call_seq, *written, intent.attempt_id)).fetchone()
         created = row is not None
         if row is None:
             row = cur.execute(_SELECT_INTENT, (intent.attempt_id, intent.call_seq)).fetchone()
