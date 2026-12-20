@@ -1404,7 +1404,8 @@ needs 2 calls (`calls_per_task`, 2) and, with one retry per call, up to 4.
 has a `route_id` and a `timeout_s` (whole seconds), and optionally its own
 `max_calls_per_attempt` and `prompt_version`. A route's cap may not exceed the attempt's.
 `retries_per_call` is the most retries a call may make. Any other key is refused, and
-`escalate_on` is no exception: there is no escalation.
+`escalate_on` is no exception: a ladder needs version 2
+([Escalation ladder](#escalation-ladder-version-2-policies)).
 
 <!-- routing-example: policy -->
 ```json
@@ -1530,6 +1531,106 @@ invoice verified. The offline double reports its usage as an amount in its own u
 no input or output token counts. So both answered calls are `answered_without_tokens`,
 and the route's token sums are marked partial (`"complete": false`) rather than read as
 zero.
+
+## Escalation ladder (version 2 policies)
+
+A version 2 routing policy adds a ladder of routes: an item whose read fails one of
+Orqestra's own checks may be read again on the next route up, and the stronger read may
+only confirm the verdict or send the item to review (DEC-095). It amends DEC-055 and keeps
+its rule of no failover: a route that is throttled or down never moves an item to
+another route.
+
+**The keys.** Version 2 has version 1's keys, plus:
+- `ladder`: 1 to 3 distinct routes of the policy, cheapest first. Rung 0 is the first.
+- `escalate_on`: the triggers that climb. The default is `["reply_unusable"]`: a reply
+  cut off, not JSON, or of the wrong shape. `reads_disagree` (two reads at rung 0 differ)
+  and `doubtful_value` (a value was accepted only by a lenient parse) are opt-in. `transient_exhausted` is refused: that would be failover.
+- `agreement_triggers`: `field_missing` and `rule_failed`, opt-in and empty by default.
+  An item climbs on them, and the rung above settles it only by agreeing with the read
+  below on every field the checks used and on the verdict; otherwise it goes to review.
+- `second_read_on_rung0`: `false` by default; `true` reads rung 0 twice, which is what
+  `reads_disagree` compares. Each needs the other, so a policy sets both or neither.
+
+Every trigger is computed by Orqestra from the reply and the document; none is reported
+by the model. A ladder also changes what a submission checks. A rung above 0 is entered
+only when its route, and the attempt, can pay every read of the rung with all of
+`retries_per_call`. Otherwise the item goes to review (`provider_call_cap_reached`).
+`orqestra job submit` sizes the worst case over every rung a policy can reach, so each
+route's cap must cover it.
+
+A policy with a two-rung ladder, and a fleet with both routes:
+
+```json
+{
+  "version": 2,
+  "routes": [
+    {"route_id": "reader", "timeout_s": 20, "max_calls_per_attempt": 4},
+    {"route_id": "hard_reader", "timeout_s": 40, "max_calls_per_attempt": 4}
+  ],
+  "ladder": ["reader", "hard_reader"],
+  "escalate_on": ["reply_unusable"],
+  "agreement_triggers": [],
+  "second_read_on_rung0": false,
+  "max_calls_per_attempt": 8,
+  "retries_per_call": 1
+}
+```
+
+```json
+{
+  "version": 1,
+  "routes": {
+    "reader": {"provider": "double", "model": "separator-reader", "timeout_ms": 20000},
+    "hard_reader": {"provider": "double", "model": "separator-reader-strong", "timeout_ms": 40000}
+  },
+  "execution_timeout_ms": 300000,
+  "fence_margin_ms": 1000,
+  "usage_handoff_bound_ms": 2400,
+  "db_operation_timeout_ms": 800
+}
+```
+
+Submitted with the one-invoice tasks file of [Routing policy, caps and
+reporting](#routing-policy-caps-and-reporting), the worst case covers both rungs: the
+invoice's two ambiguous amounts, each with one retry, on each route.
+
+```sh
+uv run orqestra job submit --kind invoice_verification \
+    --routing-policy policy-v2.json --routes fleet-v2.json tasks.json
+# {"status": "ok", "job_id": "…", "kind": "invoice_verification", "idempotency_key": null, "created": true, "created_at": "…", "routing": {"policy_sha256": "15cb656438e6ff4fb535e6ef7554fe0de8c3fdb07330ac9984323e1e6d63cf27", "worst_case_calls": {"attempt": 8, "routes": {"hard_reader": 4, "reader": 4}}, "estimate": null}}
+```
+
+The same policy with `hard_reader` capped at 2 is refused: rung 1 could need 4 calls. The
+refusal names only the route and the count.
+
+```sh
+uv run orqestra job submit --kind invoice_verification \
+    --routing-policy policy-v2-short.json --routes fleet-v2.json tasks.json
+# {"status": "error", "error": "the fleet in --routes cannot serve the routing policy: cap_below_worst_case (route hard_reader, needs 4)"}
+```
+
+**Which handlers climb.** Only the invoice verification handler and the benchmark
+extraction handler read the ladder. A custom handler that makes provider calls must read
+`context.routing_policy.ladder` or refuse a version 2 policy: one that does neither reads
+at rung 0 only. `orqestra worker run` and the benchmark worker's `extract` workload
+cannot serve a policy job ([Known limitations](limitations.md)).
+
+**Reading it back.** For a job whose stored policy has a ladder, `orqestra job usage
+--by-route` adds `by_rung`, the calls at each rung, and `escalations`, the climbs by
+trigger. A climb counts once for each attempt, origin call and rung, so retries at a
+rung do not count it again. Rung 0 is the calls recorded with no rung: a call made
+without a ladder is recorded the same way. For a job that made one rung-0 call and
+climbed on an unusable reply to two rung-1 calls (a call and its retry), the report ends:
+
+```sh
+uv run orqestra job usage JOB_ID --by-route
+# {"status": "ok", …, "calls": 3, "answered": 3, …, "by_route": [{"route_id": "hard_reader", …, "calls": 2, …}, {"route_id": "reader", …, "calls": 1, …}], "by_rung": [{"rung": 0, "calls": 1, "answered": 1, "failed": 0, "unresolved": 0}, {"rung": 1, "calls": 2, "answered": 2, "failed": 0, "unresolved": 0}], "escalations": {"reply_unusable": 1}}
+```
+
+A job without a ladder has `"by_rung": []` and `"escalations": {}`. `--by-route` reads the
+stored policy in the same snapshot as the rest, so a stored policy that no longer reads
+back fails the command ([Known limitations](limitations.md)). `orqestra job usage` without
+`--by-route` does not read the policy.
 
 ## Fleet health
 

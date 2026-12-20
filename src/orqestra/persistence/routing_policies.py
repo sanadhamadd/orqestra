@@ -8,7 +8,9 @@ canonical text: a label, never the comparison (FINAL-AUDIT-P2 H2).
 - ``insert_routing_policy`` writes on the caller's cursor and opens no transaction,
   so ``submit_job`` can write the policy in the job's own transaction (P2-5). It
   raises what PostgreSQL raises: a second policy for a job is a unique violation,
-  and a policy without its job a foreign-key violation.
+  and a policy without its job a foreign-key violation. A version 2 policy (a
+  ladder) is stored like any other since P2c-3a, when the verification handler
+  learned to climb it.
 - ``same_stored_policy`` compares by ``jsonb`` equality on the caller's cursor, for
   an idempotent resubmission (DEC-025): a missing policy on one side is a difference.
 - ``read_routing_policy`` reads and parses a job's policy in one statement, or
@@ -73,7 +75,7 @@ def read_routing_policy(conn: Conn, job_id: uuid.UUID) -> RoutingPolicy | None:
         row = cur.execute(_READ, (job_id,)).fetchone()
     if row is None:
         return None
-    policy = parse_policy(row[0])
+    policy = parse_policy(row[0], ladders=True)
     if policy_sha256(policy) != row[1]:
         msg = f"the stored routing policy of job {job_id} does not match its hash"
         raise ValueError(msg)

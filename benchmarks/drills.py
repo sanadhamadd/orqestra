@@ -31,6 +31,10 @@ drill     injection, once the succeeded tasks reach 30 %
           (stage 0 at 30 %), then one running a combine step of a released
           stage, each chosen at random among the running attempts (``--seed``);
           the answer must equal an uninterrupted run's byte for byte (R7)
+``d6``    a version 2 policy's ladder on workers with ``benchmarks.faults``: marked
+          totals climb from rung 0 on an unusable reply, and the job's first rung-1
+          call holds; SIGKILL its worker between the rung-1 intent and its result
+          (not at 30 %, and not at a call boundary), then release the hold
 ========  =========================================================================
 
 The job is submitted before any worker starts, and the harness polls every
@@ -81,6 +85,7 @@ each ambiguous invoice is asked about exactly once.
 import argparse
 import contextlib
 import copy
+import dataclasses
 import itertools
 import json
 import math
@@ -112,7 +117,14 @@ from benchmarks.database import (
     schema_url,
 )
 from benchmarks.documents import Document, generate_documents
-from benchmarks.faults import Fault, create_fault_table, poison_total
+from benchmarks.faults import (
+    FAULT_TABLE,
+    HOLD_KEY,
+    Fault,
+    create_fault_table,
+    poison_total,
+    release_hold,
+)
 from benchmarks.generate import (
     DEFAULT_SEED,
     POISON_KEY_PREFIX,
@@ -173,8 +185,9 @@ from benchmarks.run import (
 )
 from benchmarks.sysload import SysloadSampler
 from benchmarks.worker import DEFAULT_CALL_TIMEOUT, DEFAULT_CAP
+from orqestra.aggregation.budget import BudgetVerdict, CallBudgetCheck, read_job_route_budget
 from orqestra.aggregation.usage import AttemptCapture, attempt_capture
-from orqestra.calls.route_policy import RoutingPolicy
+from orqestra.calls.route_policy import RoutingPolicy, parse_policy
 from orqestra.domain.jobs import JobProgress, JobStatus, JobSubmission, JsonValue, TaskSpec
 from orqestra.domain.retry import RetryPolicy, retry_delay
 from orqestra.domain.stages import stage_widths
@@ -867,6 +880,172 @@ def expected_calls_by_item(count: int, batch_size: int, cap: int) -> dict[int, i
     return calls
 
 
+# d6: the running attempts holding an unresolved rung-1 intent (migration 0010).
+_HELD_RUNG1 = (
+    "SELECT a.id, a.worker_id FROM provider_calls c "
+    "JOIN attempts a ON a.id = c.attempt_id JOIN tasks t ON t.id = a.task_id "
+    "WHERE t.job_id = %s AND a.state = 'running' AND c.rung = 1 AND NOT EXISTS "
+    "(SELECT 1 FROM provider_call_results r "
+    "WHERE r.attempt_id = c.attempt_id AND r.call_seq = c.call_seq) "
+    "ORDER BY c.recorded_at, a.id"
+)
+_UNRESOLVED_CALLS = (
+    "SELECT c.rung, c.escalation_trigger, c.escalated_from_seq, c.item_index "
+    "FROM provider_calls c WHERE c.attempt_id = %s AND NOT EXISTS "
+    "(SELECT 1 FROM provider_call_results r "
+    "WHERE r.attempt_id = c.attempt_id AND r.call_seq = c.call_seq) ORDER BY c.call_seq"
+)
+_ITEM_CALLS = (
+    "SELECT c.rung, r.outcome FROM attempts a "
+    "JOIN provider_calls c ON c.attempt_id = a.id "
+    "LEFT JOIN provider_call_results r ON r.attempt_id = c.attempt_id AND r.call_seq = c.call_seq "
+    "WHERE a.task_id = %s AND a.attempt_number = %s AND c.item_index = %s ORDER BY c.call_seq"
+)
+_NEXT_STATE = "SELECT state FROM attempts WHERE task_id = %s AND attempt_number = %s"
+# Whether the job's hold was claimed inside the victim's unresolved rung-1 call: after its
+# intent was recorded (the claim is made in the call, after the intent commits).
+_HOLD_IN_VICTIM_CALL = (
+    f"SELECT f.faulted_at >= c.recorded_at FROM {FAULT_TABLE} f, provider_calls c "
+    "WHERE f.raw = %s AND c.attempt_id = %s AND c.rung = 1 AND NOT EXISTS "
+    "(SELECT 1 FROM provider_call_results r "
+    "WHERE r.attempt_id = c.attempt_id AND r.call_seq = c.call_seq)"
+)
+RELEASE_DEADLINE = 30.0  # seconds without a held call before d6 releases and gives up
+CLIMB_CALL_TIMEOUT = "PT60S"  # far above any hold: the held call never times out first
+
+
+def exceeded_routes(budget: CallBudgetCheck) -> list[str | None]:
+    """The routes of a policy budget check over their bound; ``None`` is the whole job."""
+    over: list[str | None] = [
+        r.route_id for r in budget.routes if r.verdict is BudgetVerdict.EXCEEDED
+    ]
+    if budget.verdict is BudgetVerdict.EXCEEDED:
+        over.append(None)
+    return over
+
+
+class RungKillDrill(KillDrill):
+    """d6: SIGKILL the worker whose attempt holds the job's one rung-1 call in flight.
+
+    The fault worker holds the job's first rung-1 call (``benchmarks.faults``) until
+    the release row exists, so the intent is recorded and its result is not when the
+    worker dies. The drill writes the release row after the kill and the reaping, at
+    ``deadline`` if no held call has appeared (then ``injected`` fails), and in
+    ``release`` before the workers stop. ``climbs`` is the number of marked items.
+    """
+
+    name = "d6"
+
+    def __init__(
+        self,
+        url: str,
+        climbs: int,
+        *,
+        expected_calls: Mapping[int, int],
+        deadline: float = RELEASE_DEADLINE,
+    ) -> None:
+        super().__init__(1, expected_calls=expected_calls)
+        self.url = url
+        self.climbs = climbs
+        self.deadline = deadline
+        self.began: float | None = None
+        self.gave_up = False
+
+    def step(self, poll: Poll) -> None:
+        if self.injected or self.gave_up:
+            return
+        now = time.monotonic()
+        if self.began is None:
+            self.began = now
+        held = poll.conn.execute(_HELD_RUNG1, (poll.job_id,)).fetchone()
+        pid = None if held is None else worker_pid(str(held[1]))
+        handle = None if pid is None else poll.fleet.handle(pid)
+        if handle is None or held is None:
+            if now - self.began >= self.deadline:  # no held call: fail on injected, no hang
+                self.gave_up = True
+                release_hold(poll.conn)
+            return
+        os.kill(handle.process.pid, signal.SIGKILL)
+        self.killed.add(handle.process.pid)
+        bound = time.monotonic() + STOP_BOUND
+        while handle.running() and time.monotonic() < bound:  # reaped: no write follows
+            time.sleep(0.01)
+        attempt_id = held[0]
+        self.injections.append(
+            {
+                "pid": handle.process.pid,
+                "attempt_id": str(attempt_id),
+                "killed_at": _iso(poll.harness.clock()),
+                "ledger_rows_at_kill": _one(poll.conn, _LEDGER_ROWS, attempt_id)[0],
+            }
+        )
+        self.injected = True
+        release_hold(poll.conn)
+
+    def release(self) -> None:
+        with psycopg.connect(self.url, autocommit=True, connect_timeout=5) as conn:
+            release_hold(conn)
+
+    def checks(self, conn: Conn, job_id: uuid.UUID, fleet: DrillFleet) -> list[Check]:
+        return [*super().checks(conn, job_id, fleet), *self._rung_checks(conn, job_id)]
+
+    def _rung_checks(self, conn: Conn, job_id: uuid.UUID) -> list[Check]:
+        victims = self._victims(conn)
+        if len(victims) != 1:
+            return [_check("victim_one_unresolved_rung1", False, {"victims": len(victims)})]
+        attempt_id = uuid.UUID(victims[0]["attempt_id"])
+        unresolved = [tuple(row) for row in conn.execute(_UNRESOLVED_CALLS, (attempt_id,))]
+        one_rung1 = (
+            len(unresolved) == 1
+            and unresolved[0][:2] == (1, "reply_unusable")
+            and unresolved[0][2] is not None
+        )
+        captures = _captures(conn, job_id)
+        task_id, number = _one(conn, _VICTIM_ATTEMPT, attempt_id)[4:6]
+        item = unresolved[0][3] if unresolved else None
+        reread = [tuple(row) for row in conn.execute(_ITEM_CALLS, (task_id, number + 1, item))]
+        following = conn.execute(_NEXT_STATE, (task_id, number + 1)).fetchone()
+        in_call = [row[0] for row in conn.execute(_HOLD_IN_VICTIM_CALL, (HOLD_KEY, attempt_id))]
+        read = read_job_route_budget(conn, job_id, cap=DEFAULT_CAP)
+        assert read is not None
+        _, routes, budget = read
+        over = exceeded_routes(budget)
+        by_rung = dict(routes.by_rung or {})
+        escalations = dict(routes.escalations or {})
+        return [
+            _check("victim_one_unresolved_rung1", one_rung1, {"unresolved": unresolved}),
+            # Killed in the held call, not by chance in another rung-1 call's flight.
+            _check("victim_held_the_hold", in_call == [True], {"hold_in_call": in_call}),
+            _check(
+                "victim_lower_bound",
+                captures.get(attempt_id) is AttemptCapture.LOWER_BOUND,
+                {"capture": str(captures.get(attempt_id))},
+            ),
+            _check(
+                "retry_rereads",
+                reread == [(None, "answered"), (1, "answered")]
+                and following is not None
+                and following[0] == "succeeded",
+                {"calls": reread, "state": None if following is None else following[0]},
+            ),
+            _check(
+                "routes_within_bound",
+                not over,
+                {"exceeded": over},
+            ),
+            _check(
+                "report_counts_climbs",
+                escalations == {"reply_unusable": self.climbs + 1}
+                and 1 in by_rung
+                and by_rung[1].unresolved == 1,
+                {
+                    "escalations": escalations,
+                    "rung1_unresolved": by_rung[1].unresolved if 1 in by_rung else None,
+                },
+            ),
+        ]
+
+
 class FreezeDrill(Drill):
     """D2: SIGSTOP one busy worker for ``seconds``, then SIGCONT it."""
 
@@ -1375,6 +1554,73 @@ def retry_workload(invoices: Sequence[JsonValue], batch: int) -> tuple[DrillWork
     )
     workload = DrillWorkload(tasks, expected, JobStatus.FAILED, (poison.always_key,))
     return workload, poison
+
+
+CLIMB_ROUTES = ("route-a", "route-b")
+CLIMB_POLICY = parse_policy(
+    {
+        "version": 2,
+        "routes": [
+            {"route_id": route, "timeout_s": 60, "max_calls_per_attempt": DEFAULT_CAP}
+            for route in CLIMB_ROUTES
+        ],
+        "ladder": list(CLIMB_ROUTES),
+        "escalate_on": ["reply_unusable"],
+        "agreement_triggers": [],
+        "second_read_on_rung0": False,
+        "max_calls_per_attempt": DEFAULT_CAP,
+        "retries_per_call": 0,
+    },
+    ladders=True,
+)
+CLIMB_COMMAND = (
+    sys.executable,
+    "-m",
+    "benchmarks.faults",
+    "--cap",
+    str(DEFAULT_CAP),
+    "--call-timeout",
+    CLIMB_CALL_TIMEOUT,
+    *(flag for route in CLIMB_ROUTES for flag in ("--route", route)),
+)
+
+
+def climb_workload(
+    invoices: Sequence[JsonValue], batch: int, climbs: int = 2
+) -> tuple[DrillWorkload, dict[int, int]]:
+    """d6's job: the first ambiguous total of the first ``climbs`` batches climb-marked.
+
+    Each marked item's succeeded attempt reads it twice, rung 0 then rung 1, with one
+    token per character of the raw string each time; the oracle and the expected calls
+    per item count both. Submitted with ``CLIMB_POLICY``.
+    """
+    if climbs < 1 or -(-len(invoices) // batch) < climbs + 1:
+        msg = "d6 needs a climb and one more batch than it marks"
+        raise ValueError(msg)
+    marked = copy.deepcopy(list(invoices))
+    indexes = [_first_ambiguous(batch_index, batch, len(marked)) for batch_index in range(climbs)]
+    raws = []
+    for index in indexes:
+        invoice = marked[index]
+        assert isinstance(invoice, dict)
+        invoice["total"] = poison_total(_line_total(invoice), Fault.CLIMB)
+        raws.append(str(invoice["total"]))
+    expected = expected_outcome(marked, batch, DEFAULT_CAP)
+    expected = dataclasses.replace(
+        expected,
+        calls=expected.calls + climbs,
+        tokens=expected.tokens + sum(len(raw) for raw in raws),
+    )
+    calls = expected_calls_by_item(len(marked), batch, DEFAULT_CAP)
+    for index in indexes:
+        calls[index] = calls.get(index, 0) + 1
+    tasks = build_tasks(marked, batch, MAX_ATTEMPTS)
+    return DrillWorkload(tasks, expected, routing_policy=CLIMB_POLICY), calls
+
+
+def climb_worker_settings() -> Mapping[str, str]:
+    """``BENCH_WORKER_SETTINGS`` with an execution timeout that fits d6's long call timeout."""
+    return provider_worker_settings(BENCH_WORKER_SETTINGS, DEFAULT_CAP, CLIMB_CALL_TIMEOUT)
 
 
 def retry_policy(worker_settings: Mapping[str, str]) -> RetryPolicy:
@@ -2155,7 +2401,7 @@ def run_d5(
     return records
 
 
-DRILLS = ("d1", "d2", "d3a", "d3b", "d4", "d5")
+DRILLS = ("d1", "d2", "d3a", "d3b", "d4", "d5", "d6")
 
 
 def _jobs(
@@ -2171,6 +2417,9 @@ def _jobs(
             (RetryDrill(retry.oracle, poison, policy), retry, FAULTS_COMMAND),
         ]
     drill: Drill
+    if name == "d6":
+        climb, calls = climb_workload(invoices, args.batch)
+        return [(RungKillDrill(url_for_proxy, 2, expected_calls=calls), climb, CLIMB_COMMAND)]
     if name == "d1" and args.workload == EXTRACT_WORKLOAD:
         workload = extract_workload(drill_cell(args))
         # The extraction workload asks about every document exactly once.
@@ -2232,7 +2481,7 @@ def run_named(name: str, args: argparse.Namespace, url: str) -> list[tuple[dict[
         try:
             migrate(target)
             drill, workload, command = _jobs(name, args, target)[number]
-            if name == "d4":
+            if name in {"d4", "d6"}:
                 with psycopg.connect(target, autocommit=True) as conn:
                     create_fault_table(conn)
             record = run_drill(
@@ -2248,7 +2497,11 @@ def run_named(name: str, args: argparse.Namespace, url: str) -> list[tuple[dict[
                 provider=choice_of(args),
                 call_timeout=drill_call_timeout(args),
                 prices=prices,
-                worker_settings=drill_worker_settings(choice_of(args)),
+                worker_settings=(
+                    climb_worker_settings()
+                    if name == "d6"
+                    else drill_worker_settings(choice_of(args))
+                ),
             )
             written.append(
                 (record, write_result(record, args.out_dir, allow_dirty=args.allow_dirty))

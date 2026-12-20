@@ -27,6 +27,11 @@ It follows the engine's contracts and adds none:
   is chosen (DEC-088). That 0 is the only thing that keeps such a route uncalled: the
   worker's claim-time check (``policy_fits_worker``) looks only at the policy's own
   routes. Without a policy the caps are the handler's own, as before;
+- with a version 2 policy, each invoice climbs the policy's ladder (P2c-3a,
+  ``verify_invoice``): rung ``k`` reads on the ladder's route ``k``, under the same
+  caps, and a ladder route the handler does not serve is never eligible. The
+  item result also carries ``rung`` when a rung above 0 decided, so a run that never
+  climbs returns today's results exactly;
 - with a ``recorder``, every call is recorded (DEC-057). A billable provider
   requires one. Whatever the recorder raises fails the task like any handler error.
   The worker's durable sink (``orqestra.worker.usage``, DEC-059) raises only for an
@@ -157,8 +162,10 @@ def invoice_verification_handler(
     def handle(context: TaskContext, payload: JsonValue) -> JsonValue:
         offset, items = _batch(payload)
         attempt_cap, attempt_caps = cap, caps
+        ladder = None
         if context.routing_policy is not None:
             attempt_cap, attempt_caps = policy_caps(cap, caps, route_ids, context.routing_policy)
+            ladder = context.routing_policy.ladder
         calls = ProviderCalls(
             attempt_id=context.attempt_id,
             cap=attempt_cap,
@@ -179,6 +186,7 @@ def invoice_verification_handler(
                     item_index=offset + position,
                     max_cost_units=max_cost_units,
                     cancelled=context.cancellation.is_set,
+                    ladder=ladder,
                 )
             except VerificationCancelled:
                 raise HandlerCancelled from None
@@ -236,7 +244,7 @@ def _item_result(index: int, outcome: VerificationOutcome) -> JsonValue:
     routing: JsonValue = None
     if outcome.routing is not None:
         routing = {"route_id": outcome.routing.route_id}
-    return {
+    result: dict[str, JsonValue] = {
         "index": index,
         "status": outcome.status.value,
         "provider_assisted": outcome.provider_assisted,
@@ -245,6 +253,9 @@ def _item_result(index: int, outcome: VerificationOutcome) -> JsonValue:
         "reason": None if outcome.reason is None else outcome.reason.value,
         "routing": routing,
     }
+    if outcome.rung is not None:  # only above rung 0, so a run that never climbs is unchanged
+        result["rung"] = outcome.rung
+    return result
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

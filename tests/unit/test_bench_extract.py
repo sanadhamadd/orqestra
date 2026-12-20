@@ -4,9 +4,10 @@ import json
 import threading
 import uuid
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -36,6 +37,7 @@ from benchmarks.extract import (
     score_all,
 )
 from benchmarks.ratelimit import LIMITER_MAX_WAIT
+from orqestra.calls.escalation import Signal
 from orqestra.calls.provider import (
     PermanentCode,
     ProviderPermanentError,
@@ -44,6 +46,7 @@ from orqestra.calls.provider import (
     TransientCode,
 )
 from orqestra.calls.recording import CallOutcome, InMemoryCallRecorder
+from orqestra.calls.route_policy import RoutingPolicy, parse_policy
 from orqestra.domain.errors import PermanentError
 from orqestra.domain.jobs import JsonValue
 from orqestra.providers.openrouter import ExtractionReport, ExtractionRequest
@@ -191,6 +194,10 @@ def test_every_needs_review_reason_is_a_closed_code() -> None:
         "reply_schema_invalid",
         "field_missing",
         "provider_call_cap_reached",
+        # A ladder's (P2c-3b): only a handler that climbs one uses them.
+        "reads_disagree",
+        "reads_disagree_after_escalation",
+        "no_eligible_route",
     }
 
 
@@ -859,6 +866,383 @@ def test_the_extraction_handler_refuses_bad_route_caps(
             recorder=InMemoryCallRecorder(),
             route_caps=route_caps,  # type: ignore[arg-type]
         )
+
+
+# --- the ladder (P2c-3b) ---------------------------------------------------------------------
+
+OTHER = "route-b"  # the ladder's rung 1
+
+
+@dataclass(frozen=True)
+class Content:
+    """A reply's text as the extractor returns it (``None``: no text at all)."""
+
+    text: str | None
+
+
+class Replies:
+    """Answers from a script, whatever the document: a ``Content``, ``"perfect"`` (the clean
+    document's reply), an exception, or a callable run first (which gives one of those)."""
+
+    def __init__(self, *steps: object) -> None:
+        self.steps = list(steps)
+        self.requests: list[ExtractionRequest] = []
+
+    def extract(self, request: ExtractionRequest) -> ExtractionReport:
+        self.requests.append(request)
+        step = self.steps.pop(0)
+        if callable(step):
+            step = step()
+        if isinstance(step, BaseException):
+            raise step
+        text = canonical_reply(CLEAN.expected) if step == "perfect" else cast(Content, step).text
+        return ExtractionReport(
+            content=text,
+            usage=ProviderUsage("0.0002", "openrouter_credits"),
+            model_served="vendor/model-a",
+            generation_id="gen-1",
+            input_tokens=300,
+            output_tokens=90,
+            latency_ms=800,
+        )
+
+
+CUT = Content(None)  # reply_incomplete
+NOT_JSON = Content("not json")
+WRONG_SHAPE = Content('{"vendor_name": "x"}')
+MISSING = Content(reply(vendor_name=None))  # field_missing
+OFF_TOTAL = Content(amounts([line()], "20.00", "2.00", "22.01"))  # rejected
+CONSISTENT = Content(amounts([line()], "20.00", "2.00", "22.00"))  # verified
+
+
+def ladder_policy(
+    *,
+    ladder: tuple[str, ...] = (ROUTE, OTHER),
+    caps: Mapping[str, int] | None = None,
+    attempt: int = 100,
+    retries: int = 0,
+    escalate_on: tuple[str, ...] = ("reply_unusable",),
+    agreement: tuple[str, ...] = (),
+    second: bool = False,
+) -> RoutingPolicy:
+    route_caps = caps if caps is not None else {route: 50 for route in ladder}
+    return parse_policy(
+        {
+            "version": 2,
+            "routes": [
+                {"route_id": route, "max_calls_per_attempt": cap, "timeout_s": 30}
+                for route, cap in route_caps.items()
+            ],
+            "ladder": list(ladder),
+            "escalate_on": list(escalate_on),
+            "agreement_triggers": list(agreement),
+            "second_read_on_rung0": second,
+            "max_calls_per_attempt": attempt,
+            "retries_per_call": retries,
+        },
+        ladders=True,
+    )
+
+
+def run_ladder(
+    policy: RoutingPolicy | None,
+    rung0: Replies,
+    rung1: Replies | None = None,
+    count: int = 1,
+    *,
+    cap: int = 100,
+    retry: DocumentRetry | None = None,
+    event: Waits | None = None,
+) -> tuple[Any, InMemoryCallRecorder]:
+    """Run one batch of ``count`` documents under ``policy``; the result (or the exception)."""
+    event = event or Waits(Clock())
+    recorder = InMemoryCallRecorder()
+    handle = extraction_handler(
+        rung0,
+        ROUTE,
+        CALL_TIMEOUT,
+        max_provider_calls_per_attempt=cap,
+        recorder=recorder,
+        retry=retry,
+        attempt_time=ROOMY,
+        clock=event.clock,
+        extractors=None if rung1 is None else {OTHER: rung1},
+    )
+    context = TaskContext(
+        uuid.UUID(int=1),
+        ATTEMPT,
+        1,
+        JOB_KIND,
+        CancellationSignal(event),
+        routing_policy=policy,
+    )
+    payload: JsonValue = {"offset": 0, "items": [d.text for d in DOCUMENTS[:count]]}
+    try:
+        outcome: Any = handle(context, payload)
+    except BaseException as exc:  # the test inspects it
+        outcome = exc
+    return outcome, recorder
+
+
+def climbs(recorder: InMemoryCallRecorder) -> list[tuple[Any, ...]]:
+    return [
+        (i.call_seq, i.route_id, i.rung, i.escalated_from_seq, i.escalation_trigger)
+        for i in recorder.intents
+    ]
+
+
+def test_a_version_1_policy_changes_nothing() -> None:
+    # Its caps (1 call) would bind if applied; without a ladder they are not.
+    policy = parse_policy(
+        {
+            "version": 1,
+            "routes": [{"route_id": ROUTE, "max_calls_per_attempt": 1, "timeout_s": 30}],
+            "max_calls_per_attempt": 1,
+            "retries_per_call": 0,
+        }
+    )
+    script = ("perfect", "perfect", "perfect")
+    with_policy, recorded = run_ladder(policy, Replies(*script), count=3, cap=5)
+    without, plain = run_ladder(None, Replies(*script), count=3, cap=5)
+    assert with_policy == without
+    assert recorded.intents == plain.intents
+    assert len(recorded.intents) == 3
+
+
+def test_a_one_route_ladder_is_today_byte_for_byte() -> None:
+    # Every unusable reason, a missing field, a 429 retried then answered, and the cap
+    # exactly at today's need (6 documents, one retry): rung 0 reserves only its reads.
+    script = (CUT, NOT_JSON, WRONG_SHAPE, MISSING, THROTTLED, "perfect", "perfect")
+    policy = ladder_policy(ladder=(ROUTE,), caps={ROUTE: 7}, attempt=7, retries=1)
+    laddered, recorded = run_ladder(
+        policy, Replies(*script), count=6, cap=7, retry=DocumentRetry(tries=2)
+    )
+    today, plain = run_ladder(None, Replies(*script), count=6, cap=7, retry=DocumentRetry(tries=2))
+    assert laddered == today  # no "rung" key: rung 0 is never reported
+    assert [item["reason"] for item in today["results"]] == [
+        "reply_incomplete",
+        "reply_not_json",
+        "reply_schema_invalid",
+        "field_missing",
+        None,
+        None,
+    ]
+    assert recorded.intents == plain.intents  # rung 0 recorded rung-less
+    assert recorded.results == plain.results
+    assert len(plain.intents) == 7
+
+
+def test_an_unusable_reply_climbs_from_the_rung_s_last_call() -> None:
+    policy = ladder_policy(retries=1)
+    rung0 = Replies(THROTTLED, CUT)
+    rung1 = Replies("perfect")
+    result, recorder = run_ladder(policy, rung0, rung1, retry=DocumentRetry())
+    (item,) = result["results"]
+    assert (item["status"], item["reason"], item["rung"]) == ("verified", None, 1)
+    assert item["fields"] is not None
+    # The origin is call 1, the rung's last call after its retry, not call 0.
+    assert climbs(recorder) == [
+        (0, ROUTE, None, None, None),
+        (1, ROUTE, None, None, None),
+        (2, OTHER, 1, 1, Signal.REPLY_UNUSABLE),
+    ]
+
+
+def test_a_retried_call_at_rung_1_keeps_its_rung_and_origin() -> None:
+    policy = ladder_policy(retries=1)
+    result, recorder = run_ladder(
+        policy, Replies(CUT), Replies(THROTTLED, "perfect"), retry=DocumentRetry()
+    )
+    assert result["results"][0]["rung"] == 1
+    assert climbs(recorder) == [
+        (0, ROUTE, None, None, None),
+        (1, OTHER, 1, 0, Signal.REPLY_UNUSABLE),
+        (2, OTHER, 1, 0, Signal.REPLY_UNUSABLE),
+    ]
+
+
+def test_running_out_of_tries_ends_the_attempt_and_never_climbs() -> None:
+    rung1 = Replies("perfect")
+    outcome, recorder = run_ladder(
+        ladder_policy(retries=1), Replies(THROTTLED, THROTTLED), rung1, retry=DocumentRetry()
+    )
+    assert isinstance(outcome, ProviderTransientError)  # transient_exhausted: no failover
+    assert rung1.requests == []
+    assert [i.route_id for i in recorder.intents] == [ROUTE, ROUTE]
+
+
+def test_tries_at_a_rung_are_the_smaller_of_the_retry_s_and_the_reservation_s() -> None:
+    # More tries than reserved are cut to the reservation: 1 + 1 retry, not 6.
+    outcome, recorder = run_ladder(
+        ladder_policy(retries=1),
+        Replies(CUT),
+        Replies(THROTTLED, THROTTLED, "perfect"),
+        retry=DocumentRetry(),
+    )
+    assert isinstance(outcome, ProviderTransientError)
+    assert [i.route_id for i in recorder.intents] == [ROUTE, OTHER, OTHER]
+    # Fewer tries than reserved stay fewer: 2 tries, though 1 + 3 are reserved.
+    outcome, recorder = run_ladder(
+        ladder_policy(retries=3),
+        Replies(CUT),
+        Replies(THROTTLED, THROTTLED, "perfect"),
+        retry=DocumentRetry(tries=2),
+    )
+    assert isinstance(outcome, ProviderTransientError)
+    assert [i.route_id for i in recorder.intents] == [ROUTE, OTHER, OTHER]
+
+
+def test_a_rung_is_entered_only_when_its_route_can_pay_every_retry() -> None:
+    # Rung 1's worst case is 1 read x (1 + 2 retries) = 3 calls; its route has 2.
+    rung1 = Replies("perfect")
+    policy = ladder_policy(caps={ROUTE: 50, OTHER: 2}, retries=2)
+    result, recorder = run_ladder(policy, Replies(CUT), rung1, retry=DocumentRetry())
+    (item,) = result["results"]
+    assert (item["status"], item["reason"]) == ("needs_review", "provider_call_cap_reached")
+    assert "rung" not in item
+    assert rung1.requests == []
+    assert [i.route_id for i in recorder.intents] == [ROUTE]
+
+
+def test_a_climb_never_takes_the_slot_a_later_document_needs() -> None:
+    # The attempt has 2 calls for 2 documents: a climb on the first would take the second's.
+    rung1 = Replies("perfect")
+    policy = ladder_policy(caps={ROUTE: 2, OTHER: 2}, attempt=2)
+    result, recorder = run_ladder(policy, Replies(CUT, "perfect"), rung1, count=2, cap=2)
+    first, second = result["results"]
+    assert first["reason"] == "provider_call_cap_reached"
+    assert second["status"] == DOCUMENTS[1].expected_status.value
+    assert rung1.requests == []
+    # With a third call the climb fits, and the second document still gets its call.
+    policy = ladder_policy(caps={ROUTE: 2, OTHER: 2}, attempt=3)
+    result, recorder = run_ladder(
+        policy, Replies(CUT, "perfect"), Replies("perfect"), count=2, cap=3
+    )
+    assert [item.get("rung") for item in result["results"]] == [1, None]
+    assert [i.route_id for i in recorder.intents] == [ROUTE, OTHER, ROUTE]
+
+
+def test_a_rung_0_retry_never_takes_a_later_document_s_slot_on_its_route() -> None:
+    # The attempt has room; rung 0's route has exactly 1 + 1 later call: no retry.
+    policy = ladder_policy(caps={ROUTE: 2, OTHER: 10}, attempt=10, retries=1)
+    outcome, recorder = run_ladder(
+        policy, Replies(THROTTLED, "perfect"), count=2, cap=10, retry=DocumentRetry()
+    )
+    assert isinstance(outcome, ProviderTransientError)
+    assert [i.route_id for i in recorder.intents] == [ROUTE]
+    # One more call on the route: the retry fits, and the later document still gets its call.
+    policy = ladder_policy(caps={ROUTE: 3, OTHER: 10}, attempt=10, retries=1)
+    result, recorder = run_ladder(
+        policy, Replies(THROTTLED, "perfect", "perfect"), count=2, cap=10, retry=DocumentRetry()
+    )
+    assert [item["status"] for item in result["results"]] == [
+        d.expected_status.value for d in DOCUMENTS[:2]
+    ]
+    assert [i.route_id for i in recorder.intents] == [ROUTE, ROUTE, ROUTE]
+
+
+def test_a_ladder_route_without_an_extractor_is_never_entered() -> None:
+    result, recorder = run_ladder(ladder_policy(), Replies(CUT))  # no rung-1 extractor
+    (item,) = result["results"]
+    assert (item["status"], item["reason"]) == ("needs_review", "no_eligible_route")
+    assert [i.route_id for i in recorder.intents] == [ROUTE]
+    # A ladder whose rung 0 is not served makes no call at all.
+    result, recorder = run_ladder(ladder_policy(ladder=(OTHER, ROUTE)), Replies())
+    assert result["results"][0]["reason"] == "no_eligible_route"
+    assert recorder.intents == ()
+
+
+def test_an_agreeing_stronger_read_decides_and_a_disagreeing_one_goes_to_review() -> None:
+    policy = ladder_policy(escalate_on=(), agreement=("rule_failed",))
+    result, recorder = run_ladder(policy, Replies(OFF_TOTAL), Replies(OFF_TOTAL))
+    (item,) = result["results"]
+    assert (item["status"], item["rung"]) == ("rejected", 1)
+    assert climbs(recorder)[1] == (1, OTHER, 1, 0, Signal.RULE_FAILED)
+    # A stronger read never turns a rejected invoice into a verified one.
+    result, _ = run_ladder(policy, Replies(OFF_TOTAL), Replies(CONSISTENT))
+    (item,) = result["results"]
+    assert (item["status"], item["reason"], item["rung"]) == (
+        "needs_review",
+        "reads_disagree_after_escalation",
+        1,
+    )
+
+
+def test_a_missing_field_climbs_only_when_opted_in() -> None:
+    result, recorder = run_ladder(ladder_policy(), Replies(MISSING), Replies("perfect"))
+    assert result["results"][0]["reason"] == "field_missing"
+    assert len(recorder.intents) == 1
+    policy = ladder_policy(agreement=("field_missing",))
+    result, recorder = run_ladder(policy, Replies(MISSING), Replies(MISSING))
+    assert (result["results"][0]["reason"], result["results"][0]["rung"]) == ("field_missing", 1)
+    assert climbs(recorder)[1][4] is Signal.FIELD_MISSING
+
+
+def test_two_reads_at_rung_0_that_disagree_climb_or_go_to_review() -> None:
+    policy = ladder_policy(escalate_on=("reads_disagree",), second=True)
+    result, recorder = run_ladder(policy, Replies(CONSISTENT, OFF_TOTAL), Replies(CONSISTENT))
+    assert (result["results"][0]["status"], result["results"][0]["rung"]) == ("verified", 1)
+    # The origin is the second read's call.
+    assert climbs(recorder)[2] == (2, OTHER, 1, 1, Signal.READS_DISAGREE)
+    # At the top rung there is nowhere to climb: review.
+    top = ladder_policy(ladder=(ROUTE,), escalate_on=("reads_disagree",), second=True)
+    result, _ = run_ladder(top, Replies(CONSISTENT, OFF_TOTAL))
+    assert result["results"][0]["reason"] == "reads_disagree"
+    assert "rung" not in result["results"][0]
+
+
+def test_a_cancellation_during_rung_0_s_call_records_no_rung_1_intent() -> None:
+    event = Waits(Clock())
+
+    def cancel_then_cut() -> Content:
+        event.set()
+        return CUT
+
+    rung1 = Replies("perfect")
+    outcome, recorder = run_ladder(ladder_policy(), Replies(cancel_then_cut), rung1, event=event)
+    assert isinstance(outcome, HandlerCancelled)
+    assert [i.route_id for i in recorder.intents] == [ROUTE]
+    assert rung1.requests == []
+
+
+@pytest.mark.parametrize(
+    ("extractors", "error"),
+    [
+        ({ROUTE: Replies()}, ValueError),  # the handler's own route
+        ({"no spaces": Replies()}, ValueError),
+        ({1: Replies()}, TypeError),
+        ({OTHER: object()}, TypeError),
+        ([OTHER], TypeError),
+    ],
+)
+def test_extractors_are_checked_when_the_handler_is_built(extractors: Any, error: type) -> None:
+    with pytest.raises(error) as raised:
+        extraction_handler(
+            Replies(),
+            ROUTE,
+            CALL_TIMEOUT,
+            max_provider_calls_per_attempt=5,
+            recorder=InMemoryCallRecorder(),
+            extractors=extractors,
+        )
+    assert "no spaces" not in str(raised.value)
+
+
+def test_route_caps_may_name_a_route_of_extractors_and_no_other() -> None:
+    def build(caps: Mapping[str, int]) -> Any:
+        return extraction_handler(
+            Replies(),
+            ROUTE,
+            CALL_TIMEOUT,
+            max_provider_calls_per_attempt=5,
+            recorder=InMemoryCallRecorder(),
+            route_caps=caps,
+            extractors={OTHER: Replies()},
+        )
+
+    build({OTHER: 2})
+    with pytest.raises(ValueError, match="not the handler's route"):
+        build({"route-c": 2})
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

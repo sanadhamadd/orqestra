@@ -60,9 +60,11 @@ from orqestra.persistence.provider_usage import CaptureState
 from orqestra.persistence.snapshots import (
     DEFAULT_FETCH_SIZE,
     AttemptUsageRow,
+    EscalationRow,
     JobBatchSnapshot,
     RouteCallRow,
     RouteUnitRow,
+    RungCallRow,
     UsageTotalRow,
     job_batch_snapshot,
 )
@@ -278,15 +280,66 @@ def calls_by_route(by_route: Mapping[RouteKey, RouteUsage]) -> Mapping[str, int]
 
 
 @dataclass(frozen=True, slots=True)
+class RungUsage:
+    """One ladder rung's calls. ``calls == answered + failed + unresolved``."""
+
+    rung: int
+    calls: int
+    answered: int
+    failed: int
+    unresolved: int
+
+
+def fold_rung_usage(rows: Iterable[RungCallRow]) -> Mapping[int, RungUsage]:
+    """``by_rung``: every rung with calls, in rung order. ``ValueError`` for a rung given twice."""
+    folded: dict[int, RungUsage] = {}
+    for row in rows:
+        if row.rung in folded:
+            msg = "a rung appears twice"
+            raise ValueError(msg)
+        folded[row.rung] = RungUsage(row.rung, row.calls, row.answered, row.failed, row.unresolved)
+    return MappingProxyType(dict(sorted(folded.items())))
+
+
+def fold_escalations(rows: Iterable[EscalationRow]) -> Mapping[str, int]:
+    """``escalations``: climbs by trigger, in trigger order. ``ValueError`` for one given twice."""
+    folded: dict[str, int] = {}
+    for row in rows:
+        if row.trigger in folded:
+            msg = "a trigger appears twice"
+            raise ValueError(msg)
+        folded[row.trigger] = row.climbs
+    return MappingProxyType(dict(sorted(folded.items())))
+
+
+def rung_sum_mismatches(
+    by_rung: Mapping[int, RungUsage], *, calls: int, answered: int, failed: int, unresolved: int
+) -> list[str]:
+    """The names of the job totals that ``by_rung`` does not add up to; empty when all do."""
+    rungs = list(by_rung.values())
+    expected = {"calls": calls, "answered": answered, "failed": failed, "unresolved": unresolved}
+    return [
+        name for name, total in expected.items() if sum(getattr(r, name) for r in rungs) != total
+    ]
+
+
+@dataclass(frozen=True, slots=True)
 class RouteUsageReport:
     """``by_route``: one job's usage per route and model, read with its ``JobUsageReport``.
 
     It is a separate value so the report's own fields, and every output built from
     them, are unchanged. Its routes add up to the report's calls, answered,
     failed, unresolved and reported totals; the builder refuses them otherwise.
+
+    For a job whose stored routing policy has a ladder, ``by_rung`` holds its calls
+    by rung, a call recorded without a rung counting as rung 0, and adds up to the
+    same totals; ``escalations`` holds its climbs by trigger, each climb once
+    however many calls it made. Both are ``None`` for a job without a ladder.
     """
 
     by_route: Mapping[RouteKey, RouteUsage]
+    by_rung: Mapping[int, RungUsage] | None = None
+    escalations: Mapping[str, int] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -429,8 +482,23 @@ class UsageReportBuilder:
     _route_calls: tuple[RouteCallRow, ...] | None = None
     _route_units: tuple[RouteUnitRow, ...] = ()
     _route_report: RouteUsageReport | None = None
+    _ladder: tuple[tuple[RungCallRow, ...], tuple[EscalationRow, ...]] | None = None
     stored_policy: RoutingPolicy | None = None
     """The job's stored routing policy, parsed, when ``read_job_usage`` was asked for it."""
+
+    def add_ladder_usage(
+        self, rungs: Iterable[RungCallRow], escalations: Iterable[EscalationRow]
+    ) -> None:
+        """Record a ladder job's calls by rung and climbs by trigger, given once.
+
+        After ``finish``, ``route_report`` holds them as ``by_rung`` and
+        ``escalations``; a job never given them has neither.
+        """
+        self._check_open()
+        if self._ladder is not None:
+            msg = "ladder usage is given once"
+            raise RuntimeError(msg)
+        self._ladder = (tuple(rungs), tuple(escalations))
 
     def add_route_usage(self, calls: Iterable[RouteCallRow], units: Iterable[RouteUnitRow]) -> None:
         """Record the job's calls by route and model, given once; folded at ``finish``.
@@ -521,6 +589,25 @@ class UsageReportBuilder:
                 msg = "by_route does not add up to the job's totals: " + ", ".join(mismatched)
                 raise ValueError(msg)
             self._route_report = RouteUsageReport(by_route)
+        if self._ladder is not None:
+            if self._route_report is None:
+                msg = "ladder usage needs route usage"
+                raise RuntimeError(msg)
+            rung_rows, escalation_rows = self._ladder
+            by_rung = fold_rung_usage(rung_rows)
+            missing = rung_sum_mismatches(
+                by_rung,
+                calls=sum(t.calls for t in tallies),
+                answered=sum(t.answered for t in tallies),
+                failed=sum(t.failed for t in tallies),
+                unresolved=sum(t.unresolved for t in tallies),
+            )
+            if missing:
+                msg = "by_rung does not add up to the job's totals: " + ", ".join(missing)
+                raise ValueError(msg)
+            self._route_report = RouteUsageReport(
+                self._route_report.by_route, by_rung, fold_escalations(escalation_rows)
+            )
         self._finished = True
         return JobUsageReport(
             job=self.job,
@@ -613,13 +700,14 @@ def report_job_route_usage(
 ) -> tuple[JobUsageReport, RouteUsageReport] | None:
     """Job ``job_id``'s usage report and its usage by route, from one snapshot.
 
-    ``None`` if there is no such job; otherwise it raises as ``report_job_usage``
-    does.
+    The stored routing policy is read in the same snapshot, so a ladder job's report
+    has its calls by rung and its climbs. ``None`` if there is no such job;
+    otherwise it raises as ``report_job_usage`` does.
     """
     with job_batch_snapshot(conn, job_id, fetch_size=fetch_size) as snapshot:
         if snapshot is None:
             return None
-        builder = read_job_usage(snapshot)
+        builder = read_job_usage(snapshot, read_policy=True)
     return builder.finish(), builder.route_report()
 
 
@@ -639,6 +727,8 @@ def read_job_usage(snapshot: JobBatchSnapshot, *, read_policy: bool = False) -> 
     builder.add_totals(snapshot.usage_totals())
     routes = snapshot.route_usage(read_policy=read_policy)
     builder.add_route_usage(routes.calls, routes.units)
+    if routes.policy is not None and routes.policy.ladder is not None:
+        builder.add_ladder_usage(routes.rungs, routes.escalations)
     builder.stored_policy = routes.policy
     for attempt in snapshot.attempt_usage():
         builder.add_attempt(attempt)

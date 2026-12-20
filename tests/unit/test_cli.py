@@ -40,6 +40,7 @@ from orqestra.aggregation.usage import (
     ProvenanceUsage,
     RouteUsage,
     RouteUsageReport,
+    RungUsage,
     TokenTotal,
     UnitTotal,
     UsageAnomaly,
@@ -47,7 +48,12 @@ from orqestra.aggregation.usage import (
     UsageFinality,
 )
 from orqestra.calls.recording import MAX_CALL_SEQ
-from orqestra.calls.route_policy import ESTIMATE_LABEL, parse_policy, policy_sha256
+from orqestra.calls.route_policy import (
+    ESTIMATE_LABEL,
+    cap_shortfalls,
+    parse_policy,
+    policy_sha256,
+)
 from orqestra.cli import main
 from orqestra.config import Settings
 from orqestra.domain.jobs import Job, JobProgress, JobStatus, JobSubmission, JsonValue
@@ -1691,6 +1697,73 @@ def test_a_routing_policy_is_checked_then_stored_with_the_job(
     assert submission.routing_policy == parse_policy(POLICY)
 
 
+# A version 2 policy (P2c-5): a ladder from cheap to strong, with a second read at rung 0.
+# The largest task makes 2 calls per read with 1 retry: cheap at rung 0 reads twice, so
+# 2 x 2 x 2 = 8; strong at rung 1 reads once, so 2 x 1 x 2 = 4. An item climbing both
+# makes 8 + 4 = 12 in one attempt, more than either route alone.
+LADDER_POLICY: dict[str, Any] = {
+    "version": 2,
+    "routes": [
+        {"route_id": "cheap", "timeout_s": 20, "max_calls_per_attempt": 8},
+        {"route_id": "strong", "timeout_s": 30, "max_calls_per_attempt": 4},
+    ],
+    "ladder": ["cheap", "strong"],
+    "escalate_on": ["reads_disagree", "reply_unusable"],
+    "agreement_triggers": [],
+    "second_read_on_rung0": True,
+    "max_calls_per_attempt": 12,
+    "retries_per_call": 1,
+}
+# The ladder's 12 calls need a longer execution timeout than the version 1 fleet's.
+LADDER_FLEET: dict[str, Any] = {**FLEET, "execution_timeout_ms": 1_200_000}
+
+
+def test_a_version_2_policy_is_stored_with_each_routes_worst_case_and_the_climbs(
+    job_env: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = Database(job_env)
+    out = job_output(capsys, policy_argv(tmp_path, policy=LADDER_POLICY, fleet=LADDER_FLEET), 0)
+    policy = parse_policy(LADDER_POLICY, ladders=True)
+    assert out["routing"] == {
+        "policy_sha256": policy_sha256(policy),
+        "worst_case_calls": {"attempt": 12, "routes": {"cheap": 8, "strong": 4}},
+        "estimate": None,
+    }
+    ((submission,),) = [tuple(db.submissions)]
+    assert submission.routing_policy == policy
+    # The attempt's figure is the one the cap check needs: below it, the cap falls short.
+    capped = [{**route, "max_calls_per_attempt": 1} for route in LADDER_POLICY["routes"]]
+    short = parse_policy(
+        {**LADDER_POLICY, "routes": capped, "max_calls_per_attempt": 1}, ladders=True
+    )
+    (attempt, *_) = cap_shortfalls(short, largest_batch=1, calls_per_item=2)
+    assert (attempt.route_id, attempt.needed) == (None, 12)
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"ladder": ["cheap", "SECRET-ROUTE"]}, "ladder[1]: ladder_route_unknown"),
+        # A second read at rung 0 is only for reads_disagree (P2c-1).
+        ({"escalate_on": ["reply_unusable"]}, "ladder: invalid_ladder"),
+        ({"version": 3, "note": "SECRET-ROUTE"}, "version: unsupported_version"),
+    ],
+)
+def test_an_invalid_version_2_policy_is_refused_naming_no_value(
+    job_env: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    change: dict[str, Any],
+    reason: str,
+) -> None:
+    db = Database(job_env)
+    policy = {**LADDER_POLICY, **change}
+    out = job_output(capsys, policy_argv(tmp_path, policy=policy, fleet=LADDER_FLEET), 1)
+    assert out == {"status": "error", "error": f"--routing-policy is refused: refused at {reason}"}
+    assert "SECRET-ROUTE" not in json.dumps(out)
+    assert db.submissions == []
+
+
 def test_a_submission_without_a_policy_prints_and_sends_exactly_what_it_did(
     job_env: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -2157,6 +2230,28 @@ def test_job_usage_by_route_adds_every_route_and_model(
     out = job_output(capsys, ["job", "usage", str(JOB_ID), "--by-route"], 0)
     assert out == EXPECTED_USAGE | {"by_route": EXPECTED_BY_ROUTE}
     assert reads == [JOB_ID]
+
+
+def test_job_usage_by_route_adds_rungs_and_climbs_for_a_ladder_job(
+    job_env: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    Database(job_env)
+    ladder = dataclasses.replace(
+        ROUTES,
+        by_rung={0: RungUsage(0, 2, 1, 0, 1), 1: RungUsage(1, 1, 0, 1, 0)},
+        escalations={"reply_unusable": 1},
+    )
+    job_env.setattr(cli, "report_job_route_usage", lambda conn, job_id: (REPORT, ladder))
+    out = job_output(capsys, ["job", "usage", str(JOB_ID), "--by-route"], 0)
+    assert out == EXPECTED_USAGE | {
+        "by_route": EXPECTED_BY_ROUTE,
+        "by_rung": [
+            {"rung": 0, "calls": 2, "answered": 1, "failed": 0, "unresolved": 1},
+            {"rung": 1, "calls": 1, "answered": 0, "failed": 1, "unresolved": 0},
+        ],
+        "escalations": {"reply_unusable": 1},
+    }
+    assert list(out) == [*EXPECTED_USAGE, "by_route", "by_rung", "escalations"]
 
 
 def test_job_usage_by_route_with_a_cap_reads_report_routes_and_check_together(

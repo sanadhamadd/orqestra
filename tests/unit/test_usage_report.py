@@ -20,6 +20,7 @@ from orqestra.aggregation.usage import (
     JobUsageReport,
     ProvenanceUsage,
     RouteUsageReport,
+    RungUsage,
     UnitTotal,
     UsageAnomaly,
     UsageAnomalyCode,
@@ -36,8 +37,10 @@ from orqestra.persistence.provider_usage import CaptureState, CaptureTier, Close
 from orqestra.persistence.snapshots import (
     AttemptUsageRow,
     BatchTaskRow,
+    EscalationRow,
     RouteCallRow,
     RouteUnitRow,
+    RungCallRow,
     UsageTotalRow,
 )
 from orqestra.workloads.invoice.handler import JOB_KIND
@@ -756,6 +759,9 @@ ROUTED_UNITS = [
 ]
 
 
+ROUTED = (ROUTED_ATTEMPTS, ROUTED_TASKS, ROUTED_TOTALS)
+
+
 def test_by_route_adds_up_to_the_job_totals() -> None:
     report, routes = build_routed(
         ROUTED_ATTEMPTS, ROUTED_TASKS, ROUTED_TOTALS, ROUTED_CALLS, ROUTED_UNITS
@@ -848,6 +854,74 @@ def test_route_usage_is_given_once_and_before_the_report_is_finished() -> None:
     builder.add_route_usage([], [])
     with pytest.raises(RuntimeError, match="once"):
         builder.add_route_usage([], [])
+
+
+# --- a ladder job: calls by rung and climbs by trigger (P2c-5) ----------------------------
+
+# The routed job's 6 calls on a ladder: cheap at rung 0 (4 calls), dear at rung 1 (2).
+ROUTED_RUNGS = [RungCallRow(0, 4, 3, 0, 1), RungCallRow(1, 2, 1, 1, 0)]
+
+
+def build_ladder(
+    rungs: list[RungCallRow], escalations: list[EscalationRow]
+) -> tuple[JobUsageReport, RouteUsageReport]:
+    builder = UsageReportBuilder(JOB, NOW)
+    builder.add_totals(ROUTED_TOTALS)
+    builder.add_route_usage(ROUTED_CALLS, ROUTED_UNITS)
+    builder.add_ladder_usage(rungs, escalations)
+    for attempt_row in ROUTED_ATTEMPTS:
+        builder.add_attempt(attempt_row)
+    for task_row in ROUTED_TASKS:
+        builder.add_task(task_row)
+    return builder.finish(), builder.route_report()
+
+
+def test_a_ladder_jobs_rungs_and_climbs_are_folded_in_order() -> None:
+    escalations = [EscalationRow("rule_failed", 1), EscalationRow("reply_unusable", 2)]
+    _, routes = build_ladder(list(reversed(ROUTED_RUNGS)), escalations)
+    assert routes.by_rung == {
+        0: RungUsage(0, 4, 3, 0, 1),
+        1: RungUsage(1, 2, 1, 1, 0),
+    }
+    assert list(routes.by_rung or {}) == [0, 1]
+    assert list((routes.escalations or {}).items()) == [("reply_unusable", 2), ("rule_failed", 1)]
+    assert routes.by_route == build_routed(*ROUTED, ROUTED_CALLS, ROUTED_UNITS)[1].by_route
+
+
+def test_a_job_without_a_ladder_has_neither_rungs_nor_climbs() -> None:
+    _, routes = build_routed(*ROUTED, ROUTED_CALLS, ROUTED_UNITS)
+    assert (routes.by_rung, routes.escalations) == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("rungs", "message"),
+    [
+        ([RungCallRow(0, 5, 3, 1, 1), RungCallRow(1, 2, 1, 1, 0)], "calls, failed"),
+        ([RungCallRow(0, 4, 3, 0, 1), RungCallRow(0, 2, 1, 1, 0)], "a rung appears twice"),
+    ],
+)
+def test_rungs_that_do_not_add_up_or_repeat_are_refused(
+    rungs: list[RungCallRow], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        build_ladder(rungs, [])
+
+
+def test_a_trigger_given_twice_is_refused() -> None:
+    twice = [EscalationRow("reply_unusable", 1), EscalationRow("reply_unusable", 1)]
+    with pytest.raises(ValueError, match="a trigger appears twice"):
+        build_ladder(ROUTED_RUNGS, twice)
+
+
+def test_ladder_usage_is_given_once_and_needs_route_usage() -> None:
+    builder = UsageReportBuilder(JOB, NOW)
+    builder.add_ladder_usage([], [])
+    with pytest.raises(RuntimeError, match="once"):
+        builder.add_ladder_usage([], [])
+    builder.add_attempt(closed())
+    builder.add_task(task())
+    with pytest.raises(RuntimeError, match="ladder usage needs route usage"):
+        builder.finish()
 
 
 # Copyright (c) 2026 Sanad Hamad. All rights reserved. See LICENSE.

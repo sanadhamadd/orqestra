@@ -13,7 +13,7 @@ What is here:
 - **Parsing and validation** (``parse_policy``, ``parse_policy_text``): closed
   error codes at a location built from the schema's own key names and list
   indexes, so an error never quotes a value from the document, not even an
-  unknown key. Unknown keys (``escalate_on`` among them), duplicate keys,
+  unknown key. Unknown keys (in version 1, ``escalate_on`` among them), duplicate keys,
   booleans, floats, non-finite numbers, out-of-range integers, duplicate routes
   and a route cap above the attempt cap are refused.
 - **The canonical text** (``canonical_policy_text``, ``policy_sha256``): routes
@@ -39,6 +39,18 @@ What is here:
   ceiling per call per route, times each route's bound (G5). Printed, never
   stored, and never a cost (DEC-062).
 
+**Version 2** (P2c-1, A-ROUTING-NEXT §3) adds an escalation ladder: version 1's
+keys plus ``ladder`` and the optional ``escalate_on``, ``agreement_triggers`` and
+``second_read_on_rung0``, checked by ``orqestra.calls.escalation``. The ladder
+shares the policy's ``retries_per_call``. ``parse_policy`` reads version 2 only
+when asked (``ladders=True``), so no reader that would ignore a ladder can accept
+one; and ``orqestra.persistence.routing_policies`` stores only version 1, since
+a stored ladder would stop every worker that claims its job. P2c-3a lifts both.
+Version 1's documents, canonical text and hash are unchanged. Sizing a ladder
+counts, per route, the reads of the rung it sits on for every rung an item can
+reach (``LadderPolicy.reachable_rungs``), and the attempt one item climbing all
+of them.
+
 ``retries_per_call`` is declared for sizing, not enforced (H5). A handler that
 retries more than it says makes the caps bind sooner, so items go to review
 (``provider_call_cap_reached``); the caps still hold.
@@ -54,9 +66,13 @@ from decimal import Decimal, Inexact, localcontext
 from enum import StrEnum
 from types import MappingProxyType
 
+from orqestra.calls.escalation import MAX_RETRIES_PER_CALL as _LADDER_RETRIES
+from orqestra.calls.escalation import LadderPolicy, parse_ladder_policy
 from orqestra.calls.recording import MAX_CALL_SEQ, MODEL_MAX_LENGTH
 
 POLICY_VERSION = 1
+LADDER_POLICY_VERSION = 2
+LADDER_MAX_RETRIES_PER_CALL = _LADDER_RETRIES  # a ladder's retries, at most
 FLEET_VERSION = 1
 PRICES_VERSION = 1
 MAX_ROUTES = 64
@@ -73,6 +89,7 @@ _IDENTIFIER = re.compile(r"[A-Za-z0-9._-]{1,64}", re.ASCII)
 _DECIMAL_TEXT = re.compile(r"[0-9]{1,32}(?:\.[0-9]{1,32})?", re.ASCII)
 
 _POLICY_KEYS = frozenset({"version", "routes", "max_calls_per_attempt", "retries_per_call"})
+_LADDER_KEYS = frozenset({"ladder", "escalate_on", "agreement_triggers", "second_read_on_rung0"})
 _ROUTE_KEYS = frozenset({"route_id", "max_calls_per_attempt", "timeout_s", "prompt_version"})
 _ROUTE_REQUIRED = frozenset({"route_id", "timeout_s"})
 _FLEET_TIMING = (
@@ -109,6 +126,9 @@ class PolicyErrorCode(StrEnum):
     HANDOFF_BELOW_DATABASE_BOUNDS = "handoff_below_database_bounds"
     INVALID_CEILING = "invalid_ceiling"
     MISSING_CEILING = "missing_ceiling"
+    INVALID_LADDER = "invalid_ladder"
+    LADDER_ROUTE_UNKNOWN = "ladder_route_unknown"
+    LADDER_ROUTE_UNCAPPED = "ladder_route_uncapped"
 
 
 class PolicyError(ValueError):
@@ -248,17 +268,29 @@ class RoutingPolicy:
     allows no call at all. Route caps may add up to
     more than the attempt's cap (PLAN-P2's example has 60 and 10 under 60): the
     attempt's cap still binds, so all routes' calls together never pass it.
+
+    ``ladder`` is set exactly when ``version`` is 2. Its routes are routes of this
+    policy, each with a cap of its own, and its ``retries_per_call`` is the
+    policy's, at most ``LADDER_MAX_RETRIES_PER_CALL``.
     """
 
     routes: tuple[RoutePolicy, ...]
     max_calls_per_attempt: int
     retries_per_call: int
     version: int = POLICY_VERSION
+    ladder: LadderPolicy | None = None
     _by_id: Mapping[str, RoutePolicy] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        if isinstance(self.version, bool) or self.version != POLICY_VERSION:
+        if isinstance(self.version, bool) or self.version not in {
+            POLICY_VERSION,
+            LADDER_POLICY_VERSION,
+        }:
             raise PolicyError(PolicyErrorCode.UNSUPPORTED_VERSION, "version")
+        if self.version == POLICY_VERSION and self.ladder is not None:
+            raise PolicyError(PolicyErrorCode.UNKNOWN_KEY, "policy")
+        if self.version == LADDER_POLICY_VERSION and self.ladder is None:
+            raise PolicyError(PolicyErrorCode.MISSING_KEY, "ladder")
         _integer(self.max_calls_per_attempt, "max_calls_per_attempt", 0, MAX_CALL_SEQ)
         _integer(self.retries_per_call, "retries_per_call", 0, MAX_RETRIES_PER_CALL)
         if not isinstance(self.routes, tuple):
@@ -281,9 +313,25 @@ class RoutingPolicy:
                     f"{location}.max_calls_per_attempt",
                 )
             by_id[route.route_id] = route
+        if self.ladder is not None:
+            self._check_ladder(self.ladder, by_id)
         ordered = tuple(by_id[route_id] for route_id in sorted(by_id))
         object.__setattr__(self, "routes", ordered)
         object.__setattr__(self, "_by_id", MappingProxyType({r.route_id: r for r in ordered}))
+
+    def _check_ladder(self, ladder: object, by_id: Mapping[str, RoutePolicy]) -> None:
+        if not isinstance(ladder, LadderPolicy):
+            raise PolicyError(PolicyErrorCode.INVALID_LADDER, "ladder")
+        if self.retries_per_call > LADDER_MAX_RETRIES_PER_CALL:
+            raise PolicyError(PolicyErrorCode.OUT_OF_RANGE, "retries_per_call")
+        if ladder.retries_per_call != self.retries_per_call:
+            raise PolicyError(PolicyErrorCode.INVALID_LADDER, "ladder")
+        for index, route_id in enumerate(ladder.ladder):
+            route = by_id.get(route_id)
+            if route is None:
+                raise PolicyError(PolicyErrorCode.LADDER_ROUTE_UNKNOWN, f"ladder[{index}]")
+            if route.max_calls_per_attempt is None:
+                raise PolicyError(PolicyErrorCode.LADDER_ROUTE_UNCAPPED, f"ladder[{index}]")
 
     @property
     def route_ids(self) -> frozenset[str]:
@@ -333,16 +381,48 @@ def _parse_route(value: object, index: int) -> RoutePolicy:
     return RoutePolicy(route_id, timeout_s, cap, prompt_version)
 
 
-def parse_policy(data: object) -> RoutingPolicy:
+def _policy_version(data: Mapping[object, object], *, ladders: bool) -> int:
+    if not ladders:
+        _version(data, POLICY_VERSION)
+        return POLICY_VERSION
+    if "version" not in data:
+        raise PolicyError(PolicyErrorCode.MISSING_KEY, "version")
+    version = data["version"]
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise PolicyError(PolicyErrorCode.NOT_AN_INTEGER, "version")
+    if version not in {POLICY_VERSION, LADDER_POLICY_VERSION}:
+        raise PolicyError(PolicyErrorCode.UNSUPPORTED_VERSION, "version")
+    return version
+
+
+def _parse_ladder(policy: Mapping[object, object], retries: int) -> LadderPolicy:
+    if retries > LADDER_MAX_RETRIES_PER_CALL:
+        raise PolicyError(PolicyErrorCode.OUT_OF_RANGE, "retries_per_call")
+    section: dict[str, object] = {str(k): v for k, v in policy.items() if k in _LADDER_KEYS}
+    section["retries_per_call"] = retries
+    try:
+        return parse_ladder_policy(section)
+    except (TypeError, ValueError):  # escalation's messages are not closed codes
+        raise PolicyError(PolicyErrorCode.INVALID_LADDER, "ladder") from None
+
+
+def parse_policy(data: object, *, ladders: bool = False) -> RoutingPolicy:
     """A ``RoutingPolicy`` from a decoded JSON value; ``PolicyError`` with a closed code otherwise.
 
     The version is checked first, so a later version's document is refused as
     an unsupported version rather than by its keys. In version 1 every key
     outside the schema, ``escalate_on`` included, is an unknown key.
+
+    Version 2 (a ladder) is read only with ``ladders=True``. Without it, a
+    version 2 document is an unsupported version, exactly as before version 2
+    existed, so a reader that would run a ladder as a plain policy refuses it.
     """
     policy = _object(data, "policy")
-    _version(policy, POLICY_VERSION)
-    _check_keys(policy, "policy", _POLICY_KEYS)
+    version = _policy_version(policy, ladders=ladders)
+    if version == POLICY_VERSION:
+        _check_keys(policy, "policy", _POLICY_KEYS)
+    else:
+        _check_keys(policy, "policy", _POLICY_KEYS | _LADDER_KEYS, _POLICY_KEYS | {"ladder"})
     cap = _integer(policy["max_calls_per_attempt"], "max_calls_per_attempt", 0, MAX_CALL_SEQ)
     retries = _integer(policy["retries_per_call"], "retries_per_call", 0, MAX_RETRIES_PER_CALL)
     raw_routes = policy["routes"]
@@ -353,12 +433,14 @@ def parse_policy(data: object) -> RoutingPolicy:
     if len(raw_routes) > MAX_ROUTES:
         raise PolicyError(PolicyErrorCode.TOO_MANY_ROUTES, "routes")
     routes = tuple(_parse_route(value, index) for index, value in enumerate(raw_routes))
-    return RoutingPolicy(routes, cap, retries)
+    if version == POLICY_VERSION:
+        return RoutingPolicy(routes, cap, retries)
+    return RoutingPolicy(routes, cap, retries, version, _parse_ladder(policy, retries))
 
 
-def parse_policy_text(text: str | bytes) -> RoutingPolicy:
+def parse_policy_text(text: str | bytes, *, ladders: bool = False) -> RoutingPolicy:
     """``parse_policy`` of JSON text, as read from ``--routing-policy FILE``."""
-    return parse_policy(_load(text))
+    return parse_policy(_load(text), ladders=ladders)
 
 
 # --- The canonical text ----------------------------------------------------------------
@@ -377,12 +459,19 @@ def policy_document(policy: RoutingPolicy) -> dict[str, object]:
         if route.prompt_version is not None:
             entry["prompt_version"] = route.prompt_version
         routes.append(entry)
-    return {
+    document: dict[str, object] = {
         "version": policy.version,
         "routes": routes,
         "max_calls_per_attempt": policy.max_calls_per_attempt,
         "retries_per_call": policy.retries_per_call,
     }
+    ladder = policy.ladder
+    if ladder is not None:  # version 1 gains no key: its text and hash are unchanged
+        document["ladder"] = list(ladder.ladder)
+        document["escalate_on"] = sorted(signal.value for signal in ladder.escalate_on)
+        document["agreement_triggers"] = sorted(s.value for s in ladder.agreement_triggers)
+        document["second_read_on_rung0"] = ladder.second_read_on_rung0
+    return document
 
 
 def canonical_policy_text(policy: RoutingPolicy) -> str:
@@ -433,6 +522,10 @@ def worst_case_calls(
     ``items * calls_per_item * (1 + retries_per_call)``: any route may be chosen
     for every item. ``calls_per_item`` is the workload's rule, 1 for extraction
     and, for verification, the most ambiguous amounts an item can carry.
+    On a version 2 policy, a route at a rung an item can reach
+    (``LadderPolicy.reachable_rungs``) counts that rung's reads instead:
+    ``items * calls_per_item * ladder.calls_for(rung)``. A route off the ladder,
+    or at a rung nothing can reach, keeps version 1's count.
     ``ValueError`` for a route the policy does not allow.
     """
     _check_policy(policy)
@@ -440,7 +533,28 @@ def worst_case_calls(
     return (
         _count("items", items)
         * _count("calls_per_item", calls_per_item)
-        * (1 + policy.retries_per_call)
+        * _calls_per_read(policy, route_id)
+    )
+
+
+def _calls_per_read(policy: RoutingPolicy, route_id: str) -> int:
+    """The calls one of the workload's reads can cost on ``route_id``, with every retry."""
+    ladder = policy.ladder
+    if ladder is not None:
+        for rung in ladder.reachable_rungs():
+            if ladder.ladder[rung] == route_id:
+                return ladder.calls_for(rung)
+    return 1 + policy.retries_per_call
+
+
+def _ladder_calls(policy: RoutingPolicy, *, items: int, calls_per_item: int) -> int:
+    """The most calls one attempt can make climbing the ladder: every reachable rung's."""
+    ladder = policy.ladder
+    if ladder is None:
+        return 0
+    return sum(
+        worst_case_calls(policy, ladder.ladder[rung], items=items, calls_per_item=calls_per_item)
+        for rung in ladder.reachable_rungs()
     )
 
 
@@ -462,6 +576,11 @@ def cap_shortfalls(
     """Every cap below the largest batch's worst case: the attempt's first, then routes by id.
 
     An uncapped route is covered by the attempt's cap, so it never appears.
+    On a version 2 policy the attempt must also cover one item climbing every
+    reachable rung: the sum of their worst cases, not the largest. The attempt
+    needs the larger of that sum and the largest single route's count; every
+    term is linear in the items, so this also covers a batch where some items
+    climb and others go to a route off the ladder.
     """
     _check_policy(policy)
     found: list[CapShortfall] = []
@@ -474,6 +593,10 @@ def cap_shortfalls(
         cap = route.max_calls_per_attempt
         if cap is not None and cap < needed:
             found.append(CapShortfall(route.route_id, cap, needed))
+    attempt_needed = max(
+        attempt_needed,
+        _ladder_calls(policy, items=largest_batch, calls_per_item=calls_per_item),
+    )
     if policy.max_calls_per_attempt < attempt_needed:
         found.insert(0, CapShortfall(None, policy.max_calls_per_attempt, attempt_needed))
     return tuple(found)

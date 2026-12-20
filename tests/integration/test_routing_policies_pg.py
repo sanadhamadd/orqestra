@@ -5,12 +5,14 @@ Writes go through ``insert_routing_policy`` on a test transaction's cursor, as
 """
 
 import uuid
+from dataclasses import replace
 
 import psycopg
 import pytest
 from psycopg import errors
 from psycopg.rows import TupleRow, tuple_row
 
+from orqestra.calls.escalation import LadderPolicy
 from orqestra.calls.route_policy import (
     RoutePolicy,
     RoutingPolicy,
@@ -309,6 +311,42 @@ def test_a_staged_job_carries_its_policy_and_the_two_do_not_interact(db: Conn) -
     assert (again.job, again.created) == (with_it, False)
     with pytest.raises(IdempotencyConflictError):
         submit_job(db, staged("staged-policy", None))
+    assert count(db) == 1
+
+
+# --- Version 2, a ladder, is stored and read back (P2c-3a lifted P2c-1's refusal) -----------
+
+LADDER = RoutingPolicy(
+    (RoutePolicy("reader", 20, 60), RoutePolicy("hard_reader", 40, 10)),
+    70,
+    3,
+    2,
+    LadderPolicy(("reader", "hard_reader"), retries_per_call=3),
+)
+
+
+def test_a_ladder_policy_round_trips_through_the_store(db: Conn) -> None:
+    job_id = new_job(db)
+    store(db, job_id, LADDER)
+    assert read_routing_policy(db, job_id) == LADDER
+    assert same(db, job_id, LADDER)
+    assert not same(db, job_id, POLICY)
+    assert count(db) == 1
+
+
+def test_a_job_submitted_with_a_ladder_keeps_it_and_its_replay_compares_it(db: Conn) -> None:
+    job = submit_job(db, with_policy(LADDER, key="ladder", keys=("t0", "t1"))).job
+    assert read_routing_policy(db, job.id) == LADDER
+    assert len(list_tasks(db, job.id)) == 2
+    replay = submit_job(db, with_policy(LADDER, key="ladder", keys=("t0", "t1")))
+    assert (replay.job.id, replay.created) == (job.id, False)
+    with pytest.raises(IdempotencyConflictError):
+        submit_job(db, with_policy(POLICY, key="ladder", keys=("t0", "t1")))
+    # The same routes with another ladder rule is another policy: jsonb equality sees it.
+    assert LADDER.ladder is not None
+    other = replace(LADDER, ladder=replace(LADDER.ladder, escalate_on=frozenset()))
+    with pytest.raises(IdempotencyConflictError):
+        submit_job(db, with_policy(other, key="ladder", keys=("t0", "t1")))
     assert count(db) == 1
 
 

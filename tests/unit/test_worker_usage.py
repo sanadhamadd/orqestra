@@ -5,6 +5,7 @@ on real threads against a fake clock. The PostgreSQL behaviour is in
 ``tests/integration/test_worker_usage_pg.py``.
 """
 
+import dataclasses
 import json
 import logging
 import threading
@@ -19,6 +20,7 @@ import psycopg
 import pytest
 from psycopg import errors
 
+from orqestra.calls.escalation import Signal
 from orqestra.calls.provider import FieldKind, PermanentCode, ProviderUsage, TransientCode
 from orqestra.calls.recording import (
     MAX_CALL_SEQ,
@@ -468,6 +470,21 @@ def test_an_intent_gets_the_wiring_and_keeps_its_fields() -> None:
         item_index=13,
         estimated_cost_units=5,
     )
+
+
+def test_an_intent_keeps_its_rung_and_escalation() -> None:
+    climbed = dataclasses.replace(
+        intent(3), rung=2, escalated_from_seq=1, escalation_trigger=Signal.READS_DISAGREE
+    )
+    converted = new_sink().ledger_intent(climbed)
+    assert (converted.rung, converted.escalated_from_seq, converted.escalation_trigger) == (
+        2,
+        1,
+        Signal.READS_DISAGREE,
+    )
+    assert dataclasses.replace(
+        converted, rung=None, escalated_from_seq=None, escalation_trigger=None
+    ) == new_sink().ledger_intent(intent(3))
 
 
 @pytest.mark.parametrize(
