@@ -10,10 +10,11 @@ Orqestra is a general-purpose engine for running large-scale data analytics and 
 
 ## Watch the film
 
-https://github.com/user-attachments/assets/4a91c42d-ecd5-44c0-8815-b536cd8fad36
+https://github.com/user-attachments/assets/340d8cd6-416a-411b-aee4-ab6353de7dba
 
-A 1:15 narrated explainer: how Orqestra splits a job into tasks, how workers claim them, how a failed worker's task is
-recovered, and what a 10-hour test with a real AI model measured.
+A 1:36 narrated explainer: how Orqestra splits a job into tasks, how workers claim them, how a failed worker's task is
+recovered, what a 10-hour test with a real AI model measured, and what is now built in: staged jobs with shared data,
+per-route model routing with spending caps, opt-in model ladders, fleet health and read-only observers.
 
 ## What it does
 
