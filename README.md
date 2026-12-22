@@ -26,6 +26,11 @@ per-route model routing with spending caps, opt-in model ladders, fleet health a
   before it can run again, and a cancellation gives the running handler a grace period.
 - **A worker stops rather than guess.** A database call that stalls, or ownership it cannot confirm, ends the process
   with a specific exit code; SIGTERM finishes the running task and then stops.
+- **Big jobs run in stages, sharing one copy of their data.** A staged job splits its items, processes the parts
+  and combines the results stage by stage, and every worker reads the job's shared data once.
+- **You set the rules for model calls.** A job can carry a routing policy with a call cap and timeout per route,
+  checked before every call. An escalation ladder is opt-in per job: a task starts on the low-cost route and climbs
+  a rung only when a check the job turned on fails.
 - **Every model call is accounted for.** An append-only ledger records each provider call's intent before it is
   sent and its result after, and a job's usage report checks the ledger against the job's results.
 - **Measured, not claimed.** A benchmark harness with correctness gates and failure drills, and every published table
@@ -97,17 +102,22 @@ summarises the measured throughput; every table, the latency and the measured li
   `supplier_totals` workload), `job submit` (a task list or a staged job's plan, either with optional shared data), `job status` (per stage for a
   staged job, or with a routing policy), `job result`, `job routing`, `job summary`, `job usage` (per route with
   `--by-route`, and per rung for a ladder), `fleet status` and `fleet metrics`.
+- Staged jobs: a job planned as split, process and combine stages, with a blocked state and a stage barrier in the
+  database, so a stage starts only when the one before it has finished
+  ([docs/usage.md](docs/usage.md#submitting-a-staged-job), DEC-077 to DEC-084).
 - Fleet health from one read-only snapshot: queue depth and age per kind, recovery lag, deadline pressure, failures
   and revocations, with findings that `orqestra fleet status --check` turns into an exit code and metrics text for a
-  scraper, without a service ([docs/observability.md](docs/observability.md), DEC-091).
+  scraper, without a service ([docs/observability.md](docs/observability.md), DEC-091). An optional read-only
+  observer role can run these checks from a monitoring host and change nothing
+  ([docs/database-roles.md](docs/database-roles.md#an-optional-read-only-observer), DEC-094).
 - A synthetic invoice workload: verification rules, a batch handler, a job summary, an append-only provider usage
   ledger with a durable worker usage sink, and a usage report that cross-checks the summary.
 - Routing policy, caps and reporting: an invoice job can carry a stored policy of per-route call caps and timeouts,
   checked against a stated fleet at submission and by each worker at claim, enforced per route and reported per
   route ([docs/usage.md](docs/usage.md#routing-policy-caps-and-reporting), DEC-085 to DEC-090). It changes no
   routing decision: the cheapest eligible route is still chosen.
-- An escalation ladder (version 2 policies): an item whose read fails Orqestra's own checks may be read again on a
-  stronger route, reserved in full in advance; a later read only confirms or sends the item to review, and there is
+- An escalation ladder (version 2 policies), opt-in per job: an item starts on the ladder's first, lowest-cost route,
+  and only when it fails a check the job turned on may it be read again on a stronger route, reserved in full in advance; a later read only confirms or sends the item to review, and there is
   still no failover ([docs/usage.md](docs/usage.md#escalation-ladder-version-2-policies), DEC-095).
 - Shared job data: one immutable JSON object per job, up to 1 MiB, stored with the job and read once per worker
   into a byte-bounded cache; a kind opts in, and any other kind refuses such a task
@@ -118,12 +128,15 @@ summarises the measured throughput; every table, the latency and the measured li
 - CI: a fast lane (format, lint, strict typing, unit tests) and a PostgreSQL lane with an 80% coverage gate, plus
   CodeQL code scanning and Dependabot.
 
-**What's next**
+**What's next** (in progress, not yet on `main`)
 
-- Registering the invoice handler, with its usage sink and a provider, in a packaged worker.
-- Prices, currencies and cost accounting in the package; today they live in the benchmarks, and the package only
-  prints a price-ceiling estimate before a routing policy job is stored.
-- A load lane in CI.
+- A packaged, ready-to-run invoice worker: the invoice handler registered with its usage sink and a provider, with
+  its key handling, and the offline provider refused in production.
+- Prices and cost accounting in the package, with price files in EUR, USD or GBP and no currency conversion; today
+  prices live in the benchmarks, and the package only prints a price-ceiling estimate before a routing policy job is
+  stored.
+- Erasing a job's data on request, so a customer's real documents can be removed after a job.
+- A load lane in CI: a nightly stress run that reports only when something fails.
 
 ## Architecture
 
@@ -170,9 +183,10 @@ By default no model is called. The workers use the offline double, or a replay o
 model answers recorded once, when those recordings are present. Real model calls on the
 sample company's 100 invoices need your own OpenRouter key, set as your own Codespaces
 secret `ORQESTRA_OPENROUTER_API_KEY`. They are capped at 100 calls a run and 300 a
-Codespace, and the key is never shown. Without a key, the offline double runs. The model
-router the dashboard shows is a planned feature, not part of Orqestra: its figures are
-simulated from recorded answers.
+Codespace, and the key is never shown. Without a key, the offline double runs. The
+dashboard's Router preview runs nothing: its figures are worked out from recorded answers.
+Orqestra's own routing (per-route caps and the opt-in ladder) is described under
+[What's built](#whats-built--whats-next).
 
 The dashboard listens on 127.0.0.1 only, and only its port, 8765, is forwarded, privately
 to you, once the dashboard is listening. Never make a port public: PostgreSQL in the
